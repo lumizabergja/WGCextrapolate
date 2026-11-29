@@ -1,8 +1,8 @@
-name: FG WGC 320 Input Aware
+name: DraFG Warp Only
 on:
   workflow_dispatch:
   push:
-    branches: ['fg-wgc-320-earlyflow-input-aware']
+    branches: [drafg-warp-only-wgc]
 permissions:
   contents: read
 jobs:
@@ -10,22 +10,11 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile with MSVC x64
+      - name: Compile MSVC x64
         shell: cmd
-        run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSROOT=%%i"
-          if not defined VSROOT exit /b 1
-          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat"
-          if errorlevel 1 exit /b 1
-          echo Windows SDK: %WindowsSDKVersion%
-          call Build.cmd
-          if errorlevel 1 exit /b 1
-          if not exist bin\FG.exe exit /b 1
+        run: call Build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-WGC-320-EarlyFlow-InputAware-Windows-x64
-          path: |
-            bin/FG.exe
-            README.md
-            INPUT-AWARE.md
+          name: DraFG-Warp-Only-Windows-x64
+          path: bin/DraFGWarp.exe
           if-no-files-found: error

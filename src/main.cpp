@@ -19,6 +19,7 @@
 #include <array>
 #include <algorithm>
 #include <utility>
+#include <iterator>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -27,15 +28,12 @@
 #include <dwmapi.h>
 #include <uxtheme.h>
 #include <commctrl.h>
-#include <nvOpticalFlowD3D11.h>
 #include "warp_presenter.h"
 #include "wgc_capture.h"
-#include "late_input.h"
 
 using Microsoft::WRL::ComPtr;
 namespace {
 constexpr int kNumCapture = 4; // at most two active, two retiring
-constexpr int kOpticalFlowGrid = 4; // This app has a fixed NvOFA FAST 4x4 path.
 constexpr UINT kIconId = 101;
 constexpr UINT kEmergencyHotkey = 0x5240;
 constexpr int kTarget = 101, kRefresh = 102, kMultiplier = 103, kStart = 104, kStop = 105,
@@ -57,11 +55,8 @@ std::atomic<bool> g_engineFinished{true};
 std::atomic<bool> g_lastGameExited{false};
 constexpr UINT_PTR kLauncherLifecycleTimer = 0xF615;
 // 0=Dynamic (target refresh), 1=Off, 2..6=static x2..x6.
-std::atomic<int> g_fgMode{0};
+std::atomic<int> g_fgMode{1};
 std::atomic<int> g_targetHz{320};
-std::atomic<bool> g_lateInput{true};
-thread_local fglate::History mouseHistory;
-thread_local DWORD inputGamePid=0;
 // Center-only protection; zero radius and zero feather disable protection.
 std::atomic<unsigned> g_centerRadiusPx{0},g_centerFeatherPx{0};
 std::thread g_worker;
@@ -71,7 +66,7 @@ struct Game {HWND window;DWORD pid;std::wstring name;};
 std::vector<Game> g_games;
 
 struct SessionState{
-    HWND game;DWORD pid;LONG warp;volatile LONG stop,mode,target,radius,feather,lateInput;
+    HWND game;DWORD pid;LONG warp;volatile LONG stop,mode,target,radius,feather;
     wchar_t error[512],stage[96];
 };
 SessionState* session{};
@@ -85,15 +80,33 @@ std::runtime_error Error(const std::string& what,HRESULT hr=0) {
     return std::runtime_error(b);
 }
 void Check(HRESULT hr,const char* what) {if(FAILED(hr)) throw Error(what,hr);}
-void NvCheck(NV_OF_STATUS s,const char* what) {if(s!=NV_OF_SUCCESS)throw Error(what,static_cast<HRESULT>(s));}
 struct DisplayChanged {};
 std::wstring Wide(const std::string& s) {int n=MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,nullptr,0);if(n<1)return L"Error";std::wstring w(size_t(n),L'\0');MultiByteToWideChar(CP_UTF8,0,s.c_str(),-1,w.data(),n);w.pop_back();return w;}
+bool CoversMonitor(HWND h,HMONITOR monitor){
+    if(!h||!IsWindowVisible(h)||IsIconic(h))return false;
+    RECT r{}; MONITORINFO mi{sizeof(mi)};
+    if(!GetWindowRect(h,&r)||!GetMonitorInfoW(monitor,&mi))return false;
+    const RECT m=mi.rcMonitor;
+    return r.left<=m.left+8 && r.top<=m.top+8 && r.right>=m.right-8 && r.bottom>=m.bottom-8;
+}
+bool IsDraFG(DWORD pid){
+    HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+    if(!process)return false;
+    wchar_t path[32768]{};DWORD length=DWORD(std::size(path));
+    const BOOL ok=QueryFullProcessImageNameW(process,0,path,&length);
+    CloseHandle(process);
+    if(!ok||length>=std::size(path))return false;
+    path[length]=0;
+    const wchar_t* name=wcsrchr(path,L'\\');
+    return _wcsicmp(name?name+1:path,L"drafg.exe")==0;
+}
 BOOL CALLBACK FindWindows(HWND h,LPARAM) {
-    if(!IsWindowVisible(h)||h==g_control||h==g_overlay||GetWindow(h,GW_OWNER))return TRUE;
-    wchar_t title[256]{};GetWindowTextW(h,title,256);if(!title[0])return TRUE;
-    DWORD pid=0;GetWindowThreadProcessId(h,&pid);if(!pid||pid==GetCurrentProcessId())return TRUE;
-    RECT r{};GetWindowRect(h,&r);if(r.right-r.left<320||r.bottom-r.top<200)return TRUE;
-    g_games.push_back({h,pid,title});return TRUE;
+    if(h==g_control||h==g_overlay)return TRUE;
+    DWORD pid=0;GetWindowThreadProcessId(h,&pid);
+    if(!pid||!IsDraFG(pid)||!CoversMonitor(h,MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST)))return TRUE;
+    wchar_t title[100]{},cls[70]{},label[250]{};GetWindowTextW(h,title,100);GetClassNameW(h,cls,70);
+    swprintf_s(label,L"%ls [%ls / %p]",title[0]?title:L"DraFG output",cls,static_cast<void*>(h));
+    g_games.push_back({h,pid,label});return TRUE;
 }
 void RefreshGames(){
     SendMessageW(g_targets,CB_RESETCONTENT,0,0);g_games.clear();EnumWindows(FindWindows,0);
@@ -182,11 +195,9 @@ struct DxDevices {
     LARGE_INTEGER captureFrequency{},lastCaptureStamp{};
     ComPtr<ID3D11Texture2D> backBuffer;
     ComPtr<ID3D11RenderTargetView> rtv;
-    ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps,realPS;
+    ComPtr<ID3D11PixelShader> realPS;
     ComPtr<ID3D11VertexShader> realVS;
     ComPtr<ID3D11SamplerState> sampler;
-    ComPtr<ID3D11Buffer> constants;
     // A WGC frame lease owns the original surface until GPU retirement.
     wgc::Direct3D11CaptureFrame leases[kNumCapture]{nullptr,nullptr,nullptr,nullptr};
     ComPtr<ID3D11Texture2D> history[kNumCapture];
@@ -202,7 +213,7 @@ struct DxDevices {
     WgcCapture capture;
     DXGI_OUTPUT_DESC desktop{};
     ~DxDevices(){
-        // Flow11 has already retired GPU work and unregistered OFA resources.
+        DrainForShutdown();
         capture.StopSession();
         for(int i=0;i<kNumCapture;++i)ReleaseLease(i);
         if(retireEvent)CloseHandle(retireEvent);
@@ -225,7 +236,7 @@ struct DxDevices {
         Check(fenceContext->Signal(retirementFence.Get(),value),"Signal WGC retirement fence");
         for(int i=0;i<kNumCapture;++i)
             if(leases[i]&&!retiring[i]&&i!=current&&i!=previous)retiring[i]=value;
-        // Let the next real Present or OFA submission flush this batch.
+        // Flush this retirement batch before waiting for capture capacity.
         retirementNeedsSubmit=true;
     }
     void SubmitRetirement(){if(retirementNeedsSubmit){ctx11->Flush();retirementNeedsSubmit=false;}}
@@ -304,89 +315,9 @@ struct DxDevices {
         frameReady=lowLatencySwap->GetFrameLatencyWaitableObject();
         if(!frameReady)throw Error("Swapchain frame latency waitable object unavailable");
         Check(swap->GetBuffer(0,IID_PPV_ARGS(&backBuffer)),"GetBuffer");
-        if(fgwarp::requested.load())warp.open(dev11.Get(),ctx11.Get(),screenW,screenH,srcW,srcH);
+        warp.open(dev11.Get(),ctx11.Get(),screenW,screenH,srcW,srcH);
         Check(dev11->CreateRenderTargetView(backBuffer.Get(),nullptr,&rtv),"CreateRenderTargetView");
-        // Fullscreen triangle: PS renders input or extrapolated source directly into the swapchain RTV.
-        // Port of the uploaded FG-Fast-Crosshair extrapolator.h HLSL; see PROVENANCE.md.
-        static const char* shader=R"HLSL(
-Texture2D<float4> currentFrame:register(t0);
-Texture2D<int2> rawFlow:register(t1);
-Texture2D<float4> previousFrame:register(t2);
-SamplerState samp:register(s0);
-cbuffer Settings:register(b0){float horizon;float2 motionInv;float maxMotion;float2 gridExtent;float gridSize;float _padding1;float centerRadiusPx;float centerFeatherPx;float2 outputSize;float2 cameraActual;float2 cameraResidual;float2 cameraTan;float cameraActive;float cameraPad;};
-struct V{float4 p:SV_Position;float2 uv:TEXCOORD0;nointerpolation float scene:TEXCOORD1;};
-// Use native block centers, including partial cells on odd-sized captures.
-float2 flow(float2 uv){
-    uint fw,fh;rawFlow.GetDimensions(fw,fh);
-    float2 pos=uv/(motionInv*gridSize*gridExtent)*float2(fw,fh)-0.5;
-    int2 base=int2(floor(pos));float2 f=frac(pos);
-    int2 edge=int2(int(fw)-1,int(fh)-1);
-    int2 a=clamp(base,int2(0,0),edge),b=clamp(base+int2(1,0),int2(0,0),edge);
-    int2 c=clamp(base+int2(0,1),int2(0,0),edge),d=clamp(base+int2(1,1),int2(0,0),edge);
-    float2 v00=float2(rawFlow.Load(int3(a,0)))*(1.0/32.0);
-    float2 v10=float2(rawFlow.Load(int3(b,0)))*(1.0/32.0);
-    float2 v01=float2(rawFlow.Load(int3(c,0)))*(1.0/32.0);
-    float2 v11=float2(rawFlow.Load(int3(d,0)))*(1.0/32.0);
-    return lerp(lerp(v00,v10,f.x),lerp(v01,v11,f.x),f.y)*motionInv;
-}
-float cutSample(float2 uv){float2 q=uv+flow(uv);if(any(q<0)||any(q>1))return 0;return dot(abs(currentFrame.SampleLevel(samp,uv,0).rgb-previousFrame.SampleLevel(samp,q,0).rgb),float3(.333333,.333333,.333333));}
-V VS(uint id:SV_VertexID){
-    V o;float2 p=float2(id==2?3.0:-1.0,id==1?3.0:-1.0);
-    o.p=float4(p,0,1);o.uv=float2((p.x+1)*0.5,1-(p.y+1)*0.5);o.scene=0;
-    [branch] if(horizon>0.00001){float e=cutSample(float2(.2,.3))+cutSample(float2(.8,.3))+cutSample(float2(.5,.5))+cutSample(float2(.2,.7))+cutSample(float2(.8,.7));o.scene=smoothstep(.19,.32,e*.2);}
-    return o;
-}
-float centerMask(float2 uv){
-    // The center mask affects only predicted pixels, never real captured frames.
-    // 0px radius + 0px feather is a full bypass (no center protection).
-    if(centerRadiusPx<=0.0 && centerFeatherPx<=0.0)return 1.0;
-    float distancePx=length((uv-float2(.5,.5))*outputSize);
-    if(centerFeatherPx<=0.0)return distancePx>centerRadiusPx?1.0:0.0;
-    return smoothstep(centerRadiusPx,centerRadiusPx+centerFeatherPx,distancePx);
-}
-// Inverse rotational camera mapping, in source-camera UV coordinates.
-// First-order rotation is bounded to four degrees on CPU.
-float2 cameraUV(float2 uv,float2 a){
-    float2 ray=(uv-.5)*2*cameraTan;
-    float z=max(.25,1-dot(ray,a));
-    return .5+(ray+a)/(2*cameraTan*z);
-}
-float4 PS(V i):SV_Target {
-    // NVIDIA's stretched scanout is already scaled into native game-size textures.
-    float2 uv=i.uv;
-    float4 base=currentFrame.SampleLevel(samp,uv,0);
-    [branch] if(horizon<=0.00001 || i.scene>0.9)return base;
-    float mask=centerMask(uv);
-    [branch] if(mask==0.0)return base;
-    float2 v=flow(uv),q=uv+horizon*v;
-    float4 fallback=base;
-    [branch] if(cameraActive>0.5){
-        // Actual input can still move the camera when object-flow confidence is low.
-        float2 inputUV=cameraUV(uv,cameraActual);
-        float edge=min(min(inputUV.x,inputUV.y),min(1-inputUV.x,1-inputUV.y));
-        float fade=smoothstep(0,.025,edge);
-        if(edge>0)fallback=lerp(base,currentFrame.SampleLevel(samp,inputUV,0),mask*fade);
-        // Remove the historical camera extrapolation already in NvOFA, then
-        // replace it with fresh measured input (estimated source input time).
-        q=cameraUV(q,cameraResidual);
-    }
-    if(any(q<0)||any(q>1))return fallback;
-    float2 mv=flow(q),old=q+mv;
-    if(any(old<0)||any(old>1)||length(mv)>maxMotion)return fallback;
-    float4 next=currentFrame.SampleLevel(samp,q,0);
-    float3 prev=previousFrame.SampleLevel(samp,old,0).rgb;
-    float residual=dot(abs(next.rgb-prev),float3(.333333,.333333,.333333));
-    float confidence=(1-smoothstep(.045,.20,residual))*(1-smoothstep(.003,.025,length(mv-v)));
-    return lerp(fallback,next,saturate(confidence*mask));
-}
-)HLSL";
         ComPtr<ID3DBlob> vsBlob,psBlob,errs;
-        HRESULT hr=D3DCompile(shader,strlen(shader),"FG",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vsBlob,&errs);
-        if(FAILED(hr))throw Error(errs?std::string((char*)errs->GetBufferPointer(),errs->GetBufferSize()):"VS compile",hr);
-        Check(dev11->CreateVertexShader(vsBlob->GetBufferPointer(),vsBlob->GetBufferSize(),nullptr,&vs),"VertexShader");
-        errs.Reset();hr=D3DCompile(shader,strlen(shader),"FG",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&psBlob,&errs);
-        if(FAILED(hr))throw Error(errs?std::string((char*)errs->GetBufferPointer(),errs->GetBufferSize()):"PS compile",hr);
-        Check(dev11->CreatePixelShader(psBlob->GetBufferPointer(),psBlob->GetBufferSize(),nullptr,&ps),"PixelShader");
         static const char* realShader=R"HLSL(
 Texture2D<float4> src:register(t0);
 SamplerState s:register(s0);
@@ -403,8 +334,7 @@ float4 PS(V v):SV_Target{return src.SampleLevel(s,v.uv,0);}
         D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.MaxLOD=D3D11_FLOAT32_MAX;
         Check(dev11->CreateSamplerState(&sd,&sampler),"Sampler");
-        D3D11_BUFFER_DESC bd{};bd.ByteWidth=sizeof(Params);bd.Usage=D3D11_USAGE_DEFAULT;bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-        Check(dev11->CreateBuffer(&bd,nullptr,&constants),"Constants");
+
     }
     bool Grab(HWND game,int slot,UINT timeout,LARGE_INTEGER& timestamp){
         if(!IsWindow(game))return false;
@@ -434,51 +364,6 @@ float4 PS(V v):SV_Target{return src.SampleLevel(s,v.uv,0);}
         leases[slot]=frame;
         lastCaptureStamp=timestamp;
         return true;
-    }
-    // 80-byte constant buffer: motion, center protection and camera correction.
-    struct Params{
-        float horizon, invW, invH, maxMotion;
-        float flowW, flowH, grid, padding1;
-        float centerRadiusPx,centerFeatherPx,outputW,outputH;
-        float actualX,actualY,residualX,residualY;
-        float tanX,tanY,cameraActive,cameraPad;
-    };
-    static_assert(sizeof(Params)==80);
-    void Draw(UINT current,UINT previous,ID3D11ShaderResourceView* rawFlow,
-              float horizon,int grid,ID3D11Fence* motionReadFence,UINT64 motionReadValue,
-              const fglate::Correction& camera){
-        ID3D11ShaderResourceView* views[3]{frameSRV[current].Get(),rawFlow,frameSRV[previous].Get()};
-        // Optical flow and extrapolation use the captured client resolution;
-        // presentation covers the full monitor, with no selectable letterboxing.
-        const Params p{horizon,1.0f/float(srcW),1.0f/float(srcH),0.12f,
-              float((srcW+UINT(grid)-1)/UINT(grid)),
-              float((srcH+UINT(grid)-1)/UINT(grid)),
-              float(grid),0.0f,
-              float(g_centerRadiusPx.load(std::memory_order_relaxed)),
-              float(g_centerFeatherPx.load(std::memory_order_relaxed)),
-              float(screenW),float(screenH),camera.actual.x,camera.actual.y,
-              camera.residual.x,camera.residual.y,.75f*float(srcW)/float(srcH),.75f,
-              camera.valid?1.f:0.f,0.f};
-        ctx11->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
-        D3D11_VIEWPORT vp{0,0,float(screenW),float(screenH),0,1};
-        ctx11->RSSetViewports(1,&vp);
-        ID3D11RenderTargetView* target=(warp.initialized&&horizon==0.f)?warp.inputRTV.Get():rtv.Get();
-        ctx11->OMSetRenderTargets(1,&target,nullptr);
-        ctx11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        ctx11->VSSetShader(vs.Get(),nullptr,0);ctx11->PSSetShader(ps.Get(),nullptr,0);
-        ctx11->PSSetConstantBuffers(0,1,constants.GetAddressOf());
-        ctx11->VSSetConstantBuffers(0,1,constants.GetAddressOf());
-        ctx11->PSSetShaderResources(0,3,views);
-        ctx11->VSSetShaderResources(0,3,views); // source's scene-cut detector runs in VS
-        ctx11->PSSetSamplers(0,1,sampler.GetAddressOf());
-        ctx11->VSSetSamplers(0,1,sampler.GetAddressOf());
-        ctx11->Draw(3,0);
-        ID3D11ShaderResourceView* nullViews[3]{};
-        ctx11->PSSetShaderResources(0,3,nullViews);
-        ctx11->VSSetShaderResources(0,3,nullViews);
-        // Retire the motion SRV after its final shader read, before Present submits the batch.
-        Check(fenceContext->Signal(motionReadFence,motionReadValue),"Signal motion shader read completion");
-        Present(horizon==0.f,UINT(p.centerRadiusPx),UINT(p.centerFeatherPx));
     }
     void PresentReal(UINT current,int /*grid*/){
         D3D11_VIEWPORT vp{0,0,float(screenW),float(screenH),0,1};
@@ -517,155 +402,6 @@ float4 PS(V v):SV_Target{return src.SampleLevel(s,v.uv,0);}
     }
 };
 
-struct Flow11 {
-    DxDevices* owner{};
-    HMODULE library{};
-    NV_OF_D3D11_API_FUNCTION_LIST funcs{};
-    NvOFHandle handle{};
-    NvOFGPUBufferHandle frames[kNumCapture]{};
-    struct MotionSlot{
-        NvOFGPUBufferHandle output{};
-        ComPtr<ID3D11Texture2D> texture;
-        ComPtr<ID3D11ShaderResourceView> srv;
-        winrt::handle completionEvent;
-        UINT64 submitted{},lastRead{},completionArmed{};
-        uint64_t pairSerial{};
-        int current{-1},previous{-1};
-    };
-#ifndef FG_OFA_SLOT_COUNT
-#define FG_OFA_SLOT_COUNT 2
-#endif
-    static_assert(FG_OFA_SLOT_COUNT == 1 || FG_OFA_SLOT_COUNT == 2);
-    MotionSlot slots[FG_OFA_SLOT_COUNT];
-    ComPtr<ID3D11Fence> flowFence;
-    UINT64 fenceSerial{},inputUse[kNumCapture]{};
-    int active{-1};
-    void Init(DxDevices& d,int grid){
-        owner=&d;
-        ComPtr<ID3D11Device5> fenceDevice;
-        Check(d.dev11.As(&fenceDevice),"Query NvOFA completion fence device");
-        Check(fenceDevice->CreateFence(0,D3D11_FENCE_FLAG_NONE,IID_PPV_ARGS(&flowFence)),"Create NvOFA completion fence");
-        library=LoadLibraryW(L"nvofapi64.dll");if(!library)throw Error("nvofapi64.dll missing");
-        auto entry=(decltype(&NvOFAPICreateInstanceD3D11))GetProcAddress(library,"NvOFAPICreateInstanceD3D11");
-        if(!entry)throw Error("NvOFAPICreateInstanceD3D11 missing");
-        NvCheck(entry(NV_OF_API_VERSION,&funcs),"NVOFA D3D11 API initialization");
-        if(!funcs.nvCreateOpticalFlowD3D11||!funcs.nvOFInit||!funcs.nvOFExecute||
-            !funcs.nvOFRegisterResourceD3D11||!funcs.nvOFUnregisterResourceD3D11)
-            throw Error("NVOFA DX11 function list incomplete");
-        NvCheck(funcs.nvCreateOpticalFlowD3D11(d.dev11.Get(),d.ctx11.Get(),&handle),"NVOFA Create D3D11");
-        NV_OF_INIT_PARAMS init{};init.width=d.srcW;init.height=d.srcH;
-        init.outGridSize=grid==1?NV_OF_OUTPUT_VECTOR_GRID_SIZE_1:
-            grid==2?NV_OF_OUTPUT_VECTOR_GRID_SIZE_2:NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
-        init.mode=NV_OF_MODE_OPTICALFLOW;init.perfLevel=NV_OF_PERF_LEVEL_FAST;
-        init.enableOutputCost=NV_OF_FALSE;
-        init.enableExternalHints=NV_OF_FALSE;init.inputBufferFormat=NV_OF_BUFFER_FORMAT_ABGR8;
-        NvCheck(funcs.nvOFInit(handle,&init),"NVOFA init (selected grid FAST, ABGR8)");
-        // Sharing is only valid if OFA accepts this exact D3D11 texture format.
-        // The history texture is registered once and sampled directly.
-        UINT count=0;
-        NvCheck(funcs.nvOFGetSurfaceFormatCountD3D11(handle,NV_OF_BUFFER_USAGE_INPUT,NV_OF_MODE_OPTICALFLOW,&count),"NVOFA query input format count");
-        if(!count||count>32)throw Error("NVOFA input formats unavailable");
-        std::vector<DXGI_FORMAT> formats(count);
-        NvCheck(funcs.nvOFGetSurfaceFormatD3D11(handle,NV_OF_BUFFER_USAGE_INPUT,NV_OF_MODE_OPTICALFLOW,formats.data()),"NVOFA query input formats");
-        if(std::find(formats.begin(),formats.end(),DXGI_FORMAT_B8G8R8A8_UNORM)==formats.end())
-            throw Error("NVOFA cannot accept BGRA capture history");
-        const UINT fw=(d.srcW+UINT(grid)-1)/UINT(grid),fh=(d.srcH+UINT(grid)-1)/UINT(grid);
-        D3D11_TEXTURE2D_DESC desc{};desc.Width=fw;desc.Height=fh;desc.MipLevels=1;desc.ArraySize=1;
-        desc.Format=DXGI_FORMAT_R16G16_SINT;desc.SampleDesc.Count=1;
-        desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
-        for(auto& slot:slots){
-            slot.completionEvent.attach(CreateEventW(nullptr,FALSE,FALSE,nullptr));
-            if(!slot.completionEvent)throw Error("Create NvOFA completion event",GetLastError());
-            Check(d.dev11->CreateTexture2D(&desc,nullptr,&slot.texture),"Create independent NvOFA output texture");
-            NvCheck(funcs.nvOFRegisterResourceD3D11(handle,slot.texture.Get(),&slot.output),"NVOFA register motion output");
-            Check(d.dev11->CreateShaderResourceView(slot.texture.Get(),nullptr,&slot.srv),"NvOFA motion SRV");
-        }
-    }
-    void Reap(){
-        const UINT64 done=owner->Completed(),flowDone=Completed();
-        for(int i=0;i<kNumCapture;++i){
-            if(!owner->retiring[i]||owner->retiring[i]>done||inputUse[i]>flowDone)continue;
-            if(frames[i]){
-                NvCheck(funcs.nvOFUnregisterResourceD3D11(frames[i]),"Unregister retired WGC surface");
-                frames[i]=nullptr;
-            }
-            inputUse[i]=0;
-            owner->ReleaseLease(i);
-        }
-    }
-    void Register(int slot){
-        if(frames[slot])return;
-        if(!owner->leases[slot]||!owner->history[slot])throw Error("Missing WGC lease");
-        // Register only a live lease; never cache a WGC texture after check-in.
-        NvCheck(funcs.nvOFRegisterResourceD3D11(handle,owner->history[slot].Get(),&frames[slot]),
-            "Zero-copy rejected: NvOFA direct WGC registration");
-    }
-    UINT64 Completed() const {
-        const UINT64 complete=flowFence->GetCompletedValue();
-        if(complete==UINT64_MAX)throw Error("NvOFA device removed",owner->dev11->GetDeviceRemovedReason());
-        return complete;
-    }
-    bool Matches(uint64_t pairSerial,int current,int previous)const{
-        return active>=0&&slots[active].pairSerial==pairSerial&&slots[active].current==current&&slots[active].previous==previous;
-    }
-    bool Ready(uint64_t pairSerial,int current,int previous)const{
-        return Matches(pairSerial,current,previous)&&Completed()>=slots[active].submitted;
-    }
-    HANDLE ArmCompletionEvent(){
-        auto& slot=slots[active];
-        if(slot.completionArmed!=slot.submitted){
-            Check(flowFence->SetEventOnCompletion(slot.submitted,slot.completionEvent.get()),
-                "Arm NvOFA completion event");
-            slot.completionArmed=slot.submitted;
-        }
-        return slot.completionEvent.get();
-    }
-    ID3D11ShaderResourceView* MotionFor(uint64_t pairSerial,int current,int previous)const{
-        if(!Ready(pairSerial,current,previous))throw Error("NvOFA motion pair is not ready");
-        return slots[active].srv.Get();
-    }
-    UINT64 ReserveShaderRead(){
-        if(active<0)throw Error("NvOFA active motion missing");
-        return slots[active].lastRead=++fenceSerial;
-    }
-    bool Calculate(int current,int previous,bool continuous,uint64_t pairSerial){
-        active=-1;
-        const UINT64 complete=Completed();
-        int chosen=-1;
-        for(int i=0;i<FG_OFA_SLOT_COUNT;++i){
-            // Never overwrite pending OFA work OR a motion texture still read by graphics.
-            if(slots[i].submitted<=complete&&slots[i].lastRead<=complete){chosen=i;break;}
-        }
-        if(chosen<0)return false; // Drop prediction when all motion outputs are busy.
-        auto& slot=slots[chosen];
-        Register(current);Register(previous);
-        NV_OF_EXECUTE_INPUT_PARAMS in{};
-        in.inputFrame=frames[current];in.referenceFrame=frames[previous];
-        in.disableTemporalHints=continuous?NV_OF_FALSE:NV_OF_TRUE;
-        NV_OF_EXECUTE_OUTPUT_PARAMS out{};out.outputBuffer=slot.output;
-        NvCheck(funcs.nvOFExecute(handle,&in,&out),"NvOFA D3D11 Execute");
-        const UINT64 value=++fenceSerial;
-        Check(owner->fenceContext->Signal(flowFence.Get(),value),"Signal flow completion");
-        slot.submitted=value;slot.lastRead=0;slot.pairSerial=pairSerial;
-        slot.current=current;slot.previous=previous;
-        inputUse[current]=inputUse[previous]=value;
-        active=chosen;
-        // Same immediate context and temporal history. Driver may serialize execution;
-        // no CPU-side completion gate for the second submission.
-        owner->ctx11->Flush();owner->retirementNeedsSubmit=false;
-        return true;
-    }
-    ~Flow11(){
-        if(owner)owner->DrainForShutdown();
-        if(handle){
-            for(auto &f:frames)if(f&&funcs.nvOFUnregisterResourceD3D11)funcs.nvOFUnregisterResourceD3D11(f);
-            for(auto& slot:slots)if(slot.output&&funcs.nvOFUnregisterResourceD3D11)funcs.nvOFUnregisterResourceD3D11(slot.output);
-            if(funcs.nvOFDestroy)funcs.nvOFDestroy(handle);
-        }
-        if(library)FreeLibrary(library);
-    }
-};
-
 // A user may Alt+Tab or minimize; neither is an exit. Check the original
 // HWND/PID identity and, when permitted, the process termination signal.
 struct TrackedGame {
@@ -684,264 +420,67 @@ struct TrackedGame {
 };
 enum class SessionOutcome { Stop, Recreate };
 
-// One session owns ALL WGC capture, D3D11, and NvOFA resources. Returning from
+// One session owns WGC capture and D3D11 warp resources. Returning from
 // this function destroys them in reverse lifetime order before another attempt.
 SessionOutcome EngineSession(const Game& game,const TrackedGame& tracked){
     try {
         if(tracked.Exited())return SessionOutcome::Stop;
-        // D3D11 resources are created on this single render thread.
+        if(!IsDraFG(game.pid))throw Error("Selected window is not owned by DraFG");
         OverlayWindow overlay;overlay.Init(game.window);
         WgcApartment apartment;
         const auto item=WgcCapture::ItemForWindow(game.window);
         const auto size=item.Size();
-        const UINT gameW=UINT(size.Width),gameH=UINT(size.Height);
-        MONITORINFOEXW monitorInfo{};monitorInfo.cbSize=sizeof(monitorInfo);
-        UINT monitorHz=320;
-        if(GetMonitorInfoW(MonitorFromWindow(game.window,MONITOR_DEFAULTTONEAREST),&monitorInfo)){
-            DEVMODEW dm{};dm.dmSize=sizeof(dm);
-            if(EnumDisplaySettingsW(monitorInfo.szDevice,ENUM_CURRENT_SETTINGS,&dm)&&dm.dmDisplayFrequency>=30)
-                monitorHz=dm.dmDisplayFrequency;
-        }
-        // Capture the selected window directly (full WGC content extent).
-        const UINT sourceW=gameW,sourceH=gameH;
-        if(sourceW<16||sourceH<16||sourceW>8192||sourceH>8192)
-            throw Error("Invalid game native capture resolution");
-        if(session)lstrcpynW(session->stage,L"Strict zero-copy WGC initialization",96);
-        inputGamePid=game.pid;
-        {
-            RAWINPUTDEVICE mouse{1,2,RIDEV_INPUTSINK,overlay.hwnd};
-            if(!RegisterRawInputDevices(&mouse,1,sizeof(mouse)))throw Error("Register mouse input",GetLastError());
-        }
-        DxDevices dx;dx.Init(overlay.hwnd,item,sourceW,sourceH,overlay.width,overlay.height);
-        if(session)lstrcpynW(session->stage,L"GPU capture and presentation",96);
-        Status(dx.warp.initialized?L"Running - WGC direct + Native DX11 NGX Frame Warp":L"Running - WGC direct surfaces");
-
-        constexpr int ofGrid=kOpticalFlowGrid;
-        Flow11 flow;flow.Init(dx,ofGrid);
-        // One graphics owner; WGC notification thread only signals a handle.
-        // Keep source timestamps for motion and arrival/presentation clocks for pacing.
-        LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);
-        if(freq.QuadPart<=0)throw Error("QPC frequency unavailable");
-        auto now=[]()->LONGLONG{LARGE_INTEGER q{};QueryPerformanceCounter(&q);return q.QuadPart;};
-        auto ticks=[&](double ms)->LONGLONG{return static_cast<LONGLONG>(ms*double(freq.QuadPart)/1000.0);};
-        auto ms=[&](LONGLONG t)->double{return 1000.0*double(t)/double(freq.QuadPart);};
-        struct Timer {
-            HANDLE handle{CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS)};
-            Timer(){if(!handle)handle=CreateWaitableTimerExW(nullptr,nullptr,0,TIMER_ALL_ACCESS);}
-            ~Timer(){if(handle)CloseHandle(handle);}
-        } timer;
-        if(!timer.handle)throw Error("Prediction timer creation failed",GetLastError());
-        const int originalPriority=GetThreadPriority(GetCurrentThread());
-        struct PriorityRestore {int prior;~PriorityRestore(){if(prior!=THREAD_PRIORITY_ERROR_RETURN)SetThreadPriority(GetCurrentThread(),prior);}} priority{originalPriority};
-        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-        LocationWatch locationWatch(game);
-        LONGLONG nextMonitorCheck=0;
-        winrt::handle capacityEvent{CreateEventW(nullptr,FALSE,FALSE,nullptr)};
-        if(!capacityEvent)throw Error("Create capture capacity event",GetLastError());
-        UINT64 armedGraphics=0,armedFlow=0;
-        bool slotHeld=false;
-        auto waitActivity=[&](LONGLONG deadline,bool needSlot,HANDLE flowCompletion=nullptr){
-            dx.SubmitRetirement();
-            const LONGLONG remaining=deadline-now();
-            if(remaining<=0)return;
-            LARGE_INTEGER due{};
-            due.QuadPart=-std::max<LONGLONG>(1,static_cast<LONGLONG>(double(remaining)*10000000.0/double(freq.QuadPart)));
-            if(!SetWaitableTimer(timer.handle,&due,0,nullptr,nullptr,FALSE))throw Error("Set prediction timer",GetLastError());
-            HANDLE handles[5]{dx.capture.event.get(),timer.handle};
-            DWORD count=2;
-            const bool watchSlot=needSlot&&!slotHeld;
-            if(watchSlot)handles[count++]=dx.frameReady;
-            if(flowCompletion)handles[count++]=flowCompletion;
-            if(dx.FreeSlot()<0){
-                int oldest=-1;
-                for(int i=0;i<kNumCapture;++i)
-                    if(dx.retiring[i]&&(oldest<0||dx.retiring[i]<dx.retiring[oldest]))oldest=i;
-                if(oldest>=0){
-                    const UINT64 graphics=dx.retiring[oldest],motion=flow.inputUse[oldest];
-                    if(dx.Completed()<graphics){
-                        if(armedGraphics!=graphics){
-                            Check(dx.retirementFence->SetEventOnCompletion(graphics,capacityEvent.get()),"Arm capture retirement");
-                            armedGraphics=graphics;
-                        }
-                    }else if(flow.Completed()<motion){
-                        if(armedFlow!=motion){
-                            Check(flow.flowFence->SetEventOnCompletion(motion,capacityEvent.get()),"Arm capture motion retirement");
-                            armedFlow=motion;
-                        }
-                    }else return;
-                    handles[count++]=capacityEvent.get();
-                }
-            }
-            const DWORD r=MsgWaitForMultipleObjectsEx(count,handles,20,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
-            if(watchSlot&&r==WAIT_OBJECT_0+2)slotHeld=true;
-            if(r==WAIT_FAILED)throw Error("WGC scheduler wait",GetLastError());
-            CancelWaitableTimer(timer.handle);
-        };
-        auto acquireSlot=[&]()->bool{
-            if(slotHeld)return true;
-            const DWORD r=WaitForSingleObject(dx.frameReady,0);
-            if(r==WAIT_OBJECT_0){slotHeld=true;return true;}
-            if(r==WAIT_TIMEOUT)return false;
-            throw Error("DXGI frame latency wait failed",GetLastError());
-        };
-        LONGLONG priorSource=0,previousSource=0,arrival=0,realSubmitted=0,lastSubmitted=0;
-        LONGLONG dynamicPeriod=0,dynamicDeadline=0;
-        double interval=16.667,pair=0.0,slotMs=3.125;
-        int current=-1,previous=-1;
-        uint64_t captureSerial=0,lastFlowSerial=0;
-        bool flowReady=false,realPending=false,wasFocused=false;
-        unsigned nextPrediction=1,maxPredictions=0;
-        int measurements=0,warmup=0;
-        auto advanceDynamicDeadline=[&](LONGLONG submitted){
-            if(dynamicDeadline<=submitted)
-                dynamicDeadline+=((submitted-dynamicDeadline)/dynamicPeriod+1)*dynamicPeriod;
-        };
-        auto grabLatest=[&]{
-            const int next=dx.FreeSlot();
-            LARGE_INTEGER stamp{};
-            if(next<0||!dx.Grab(game.window,next,0,stamp))return false;
-            arrival=now();++captureSerial;
-            if(dx.warp.initialized)dx.warp.sourcePose();
-            previous=current;current=next;pair=0.0;
-            dx.RetireExcept(current,previous);
-            if(priorSource>0&&stamp.QuadPart>priorSource){
-                const double measured=ms(stamp.QuadPart-priorSource);
-                if(measured>=1.0&&measured<=80.0){
-                    pair=measured;
-                    interval=measurements++==0?measured:std::clamp(interval*.60+measured*.40,1.0,80.0);
-                }
-            }
-            previousSource=priorSource;priorSource=stamp.QuadPart;
-            realPending=true;flowReady=false;maxPredictions=0;nextPrediction=1;
-            if(warmup>0)--warmup;
-            return true;
-        };
+        if(size.Width<=0||size.Height<=0||UINT(size.Width)!=overlay.width||UINT(size.Height)!=overlay.height)
+            throw Error("Select DraFG fullscreen output, not the control window (native output size required)");
+        RAWINPUTDEVICE mouse{1,2,RIDEV_INPUTSINK,overlay.hwnd};
+        if(!RegisterRawInputDevices(&mouse,1,sizeof(mouse)))throw Error("Register warp mouse",GetLastError());
+        if(session)lstrcpynW(session->stage,L"DraFG window WGC and native NGX initialization",96);
+        DxDevices dx;dx.Init(overlay.hwnd,item,UINT(size.Width),UINT(size.Height),overlay.width,overlay.height);
+        if(!dx.warp.initialized)throw Error("Native NGX unavailable; no fallback");
+        Status(L"Running - DraFG WGC to native NGX, warp only");
+        int pending=-1;bool slotHeld=false;
+        ULONGLONG lastFrame=GetTickCount64();
+        bool wasActive=false;
         while(g_running.load(std::memory_order_acquire)){
-            if(session){g_fgMode.store(session->mode);g_targetHz.store(session->target);g_centerRadiusPx.store(session->radius);g_centerFeatherPx.store(session->feather);g_lateInput.store(session->lateInput!=0);}
-            MSG message{};
-            while(PeekMessageW(&message,nullptr,0,0,PM_REMOVE)){
-                TranslateMessage(&message);DispatchMessageW(&message);
-            }
-            if(tracked.Exited()){g_running.store(false,std::memory_order_release);break;}
-            DWORD foregroundPid=0;
-            HWND foreground=GetForegroundWindow();
+            MSG msg{};while(PeekMessageW(&msg,nullptr,0,0,PM_REMOVE)){TranslateMessage(&msg);DispatchMessageW(&msg);}
+            if(tracked.Exited())break;
+            if(session){g_centerRadiusPx.store(session->radius);g_centerFeatherPx.store(session->feather);}
+            HMONITOR monitor=MonitorFromWindow(game.window,MONITOR_DEFAULTTONEAREST);
+            if(monitor!=dx.desktop.Monitor||overlay.SyncToMonitor(monitor))throw DisplayChanged{};
+            HWND foreground=GetForegroundWindow();DWORD foregroundPid=0;
             if(foreground)GetWindowThreadProcessId(foreground,&foregroundPid);
-            const bool focused=!IsIconic(game.window)&&foregroundPid==game.pid;
-            if(focused&&(!wasFocused||monitorDirty||now()>=nextMonitorCheck)){
-                monitorDirty=false;
-                nextMonitorCheck=now()+ticks(250);
-                HMONITOR monitor=MonitorFromWindow(game.window,MONITOR_DEFAULTTONEAREST);
-                if(monitor!=dx.desktop.Monitor||overlay.SyncToMonitor(monitor))throw DisplayChanged{};
-            }
-            flow.Reap();
-            if(!focused){
-                overlay.SetVisible(false);wasFocused=false;flowReady=false;realPending=false;
-                dx.RetireExcept(-1,-1);
-                // Release queued WGC frames while unfocused so resume starts fresh.
+            const bool active=foregroundPid&&foregroundPid!=GetCurrentProcessId()&&
+                CoversMonitor(game.window,monitor)&&CoversMonitor(foreground,monitor);
+            const UINT64 completed=dx.Completed();
+            for(int i=0;i<kNumCapture;++i)if(dx.retiring[i]&&dx.retiring[i]<=completed)dx.ReleaseLease(i);
+            if(!active){
+                overlay.SetVisible(false);pending=-1;dx.RetireExcept(-1,-1);dx.SubmitRetirement();
                 if(auto dropped=dx.capture.Latest(0))dropped.Close();
-                waitActivity(now()+ticks(8),false);
-                continue;
+                wasActive=false;lastFrame=GetTickCount64();
+                MsgWaitForMultipleObjectsEx(0,nullptr,10,QS_ALLINPUT,MWMO_INPUTAVAILABLE);continue;
             }
-            if(!wasFocused){
-                wasFocused=true;warmup=2;measurements=0;current=-1;previous=-1;
-                captureSerial=lastFlowSerial=0;priorSource=previousSource=0;interval=16.667;pair=0;
-                mouseHistory.reset(now());
-                flowReady=false;realPending=false;maxPredictions=0;nextPrediction=1;
-                realSubmitted=lastSubmitted=0;
-                dynamicPeriod=dynamicDeadline=0;
+            if(!wasActive){lastFrame=GetTickCount64();wasActive=true;}
+            const int next=dx.FreeSlot();LARGE_INTEGER stamp{};
+            if(next>=0&&dx.Grab(game.window,next,0,stamp)){
+                pending=next;dx.warp.sourcePose();dx.RetireExcept(pending,-1);lastFrame=GetTickCount64();
             }
-            if(dx.FreeSlot()<0){dx.SubmitRetirement();flow.Reap();}
-
-            // New real frames always win the mailbox, including when a present slot
-            // becomes available while we were waiting on the timer.
-            const bool grabbed=grabLatest();
-            if(realPending){
-                if(!acquireSlot()){waitActivity(now()+ticks(8.0),true);continue;}
-                // If the mailbox was already read this iteration, only drain it
-                // again when WGC reports more work. Submit a pending real once
-                // the slot is available, even if captures keep arriving.
-                if(!grabbed||WaitForSingleObject(dx.capture.event.get(),0)==WAIT_OBJECT_0)grabLatest();
-                realSubmitted=lastSubmitted=now();
-                dx.PresentReal(UINT(current),ofGrid);slotHeld=false;
-                overlay.SetVisible(true);realPending=false;
-                const int mode=std::clamp(g_fgMode.load(std::memory_order_relaxed),0,6);
-                const int configured=g_targetHz.load(std::memory_order_relaxed);
-                const int target=std::clamp(configured==0?int(monitorHz):configured,30,1000);
-                // Dynamic target can exceed x6 when the real FPS is very low.
-                // Bound the maximum prediction horizon to one measured source interval.
-                slotMs=mode==0?1000.0/target:interval/double(std::max(1,mode));
-                if(mode==0){
-                    const LONGLONG period=std::max<LONGLONG>(1,ticks(slotMs));
-                    if(dynamicPeriod!=period){
-                        dynamicPeriod=period;
-                        dynamicDeadline=realSubmitted;
-                    }
-                    // Real frames can present between deadlines. Keep the output
-                    // clock in phase and skip any deadline they already passed.
-                    advanceDynamicDeadline(realSubmitted);
-                }else{
-                    dynamicPeriod=dynamicDeadline=0;
-                }
-                maxPredictions=mode==0?std::min(12u,unsigned(std::max(0.0,std::ceil(interval/slotMs)-1.0))):
-                    (mode>1?unsigned(mode-1):0u);
-                if(mode==0&&interval<=1.05*slotMs)maxPredictions=0;
-                nextPrediction=1;
-                const LONGLONG expiry=arrival+ticks(interval*1.10);
-                if(maxPredictions>0&&previous>=0&&pair>0&&warmup==0&&
-                   now()+ticks(slotMs*.70)<expiry&&!grabLatest()){
-                    const bool continuous=lastFlowSerial!=0&&lastFlowSerial+1==captureSerial;
-                    flowReady=flow.Calculate(current,previous,continuous,captureSerial);
-                    if(flowReady)lastFlowSerial=captureSerial;
-                }
-                continue;
+            if(GetTickCount64()-lastFrame>3000)
+                throw Error("No DraFG output frames: enable Show DraFG in recordings and streams and activate extrapolation");
+            if(pending>=0&&!slotHeld){
+                DWORD r=WaitForSingleObject(dx.frameReady,0);
+                if(r==WAIT_OBJECT_0)slotHeld=true;
+                else if(r!=WAIT_TIMEOUT)throw Error("DXGI present wait failed",GetLastError());
             }
-            if(!flowReady||nextPrediction>maxPredictions){
-                waitActivity(now()+ticks(8.0),false);continue;
+            if(pending>=0&&slotHeld){
+                dx.PresentReal(UINT(pending),0);overlay.SetVisible(true);slotHeld=false;
+                pending=-1;dx.RetireExcept(-1,-1);dx.SubmitRetirement();continue;
             }
-            const LONGLONG t=now();
-            const LONGLONG expiry=std::min(arrival+ticks(interval*1.10),
-                                           realSubmitted+ticks(slotMs*(maxPredictions+1)));
-            if(t>=expiry){flowReady=false;continue;}
-            const LONGLONG scheduled=dynamicPeriod?dynamicDeadline:realSubmitted+ticks(slotMs*nextPrediction);
-            const LONGLONG due=std::max(scheduled,lastSubmitted+ticks(slotMs*.85));
-            if(due>=expiry){flowReady=false;continue;}
-            if(t<due){waitActivity(due,false);continue;}
-            // At a prediction deadline, never block the CPU on optical flow.
-            if(!flow.Matches(captureSerial,current,previous)){flowReady=false;continue;}
-            if(!flow.Ready(captureSerial,current,previous)){
-                waitActivity(expiry,false,flow.ArmCompletionEvent());
-                continue;
-            }
-            if(!acquireSlot()){waitActivity(expiry,true);continue;}
-            // Keep the DXGI slot for the real frame if capture arrived while
-            // checking motion readiness or acquiring presentation capacity.
-            if(grabLatest())continue;
-            // Submit at most one prediction per opportunity and skip missed ticks.
-            const LONGLONG submitTime=now();
-            if(submitTime>=expiry){flowReady=false;continue;}
-            const double elapsed=ms(submitTime-realSubmitted);
-            if(!dynamicPeriod){
-                const unsigned dueIndex=unsigned(std::max(1.0,std::floor(elapsed/slotMs)));
-                if(dueIndex>maxPredictions){flowReady=false;continue;}
-                nextPrediction=std::max(nextPrediction,dueIndex);
-            }
-            const float fraction=float(std::clamp(elapsed/pair,0.0,1.0));
-            auto* motion=flow.MotionFor(captureSerial,current,previous);
-            fglate::Correction camera{};
-            if(g_lateInput.load(std::memory_order_relaxed)&&!dx.warp.initialized){
-                // Process only pending mouse input, as late as possible before Draw.
-                MSG inputMsg{};
-                for(unsigned i=0;i<64&&PeekMessageW(&inputMsg,overlay.hwnd,WM_INPUT,WM_INPUT,PM_REMOVE);++i)
-                    DispatchMessageW(&inputMsg);
-                // WGC timestamps are not game input sample timestamps. Start with
-                // a conservative 5ms estimated source input-to-capture offset.
-                const auto offset=ticks(5.0);
-                camera=mouseHistory.correction(previousSource-offset,priorSource-offset,now(),fraction);
-            }
-            const UINT64 readFence=flow.ReserveShaderRead();
-            dx.Draw(UINT(current),UINT(previous),motion,fraction,ofGrid,flow.flowFence.Get(),readFence,camera);
-            slotHeld=false;lastSubmitted=submitTime;++nextPrediction;
-            if(dynamicPeriod)advanceDynamicDeadline(submitTime);
+            dx.SubmitRetirement();
+            HANDLE events[2]{dx.capture.event.get(),dx.frameReady};
+            DWORD count=pending>=0&&!slotHeld?2:1;
+            DWORD r=MsgWaitForMultipleObjectsEx(count,events,8,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
+            if(count==2&&r==WAIT_OBJECT_0+1)slotHeld=true;
+            if(r==WAIT_FAILED)throw Error("DraFG capture wait failed",GetLastError());
         }
         overlay.SetVisible(false);
         Status(L"Stopped");
@@ -979,7 +518,7 @@ void Engine(Game game){
             break;
         }
         // Allow transient display-mode/topology changes to settle before
-        // building a NEW D3D11 device, shared textures and NvOFA state.
+        // building a new D3D11 capture and warp device.
         for(unsigned i=0;i<10&&!g_userStopRequested.load()&&!tracked.Exited();++i)
             Sleep(10);
     }
@@ -1043,7 +582,7 @@ void DrawUi(HWND hwnd,HDC dc){
     SetTextColor(dc,kText);TextOutW(dc,86,19,L"FG",2);
     SelectObject(dc,g_fontSmall);
     SetTextColor(dc,kMuted);
-    const wchar_t* sub=L"FRAME GENERATION  /  LOW LATENCY";
+    const wchar_t* sub=L"DRAFG OUTPUT  /  WARP ONLY";
     TextOutW(dc,87,58,sub,(int)wcslen(sub));
     SelectObject(dc,original);
 }
@@ -1086,12 +625,7 @@ LRESULT CALLBACK OverlayProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         RAWINPUT input{};UINT bytes=sizeof(input);
         if(GetRawInputData(reinterpret_cast<HRAWINPUT>(lp),RID_INPUT,&input,&bytes,sizeof(RAWINPUTHEADER))==sizeof(input) &&
            input.header.dwType==RIM_TYPEMOUSE && !(input.data.mouse.usFlags&MOUSE_MOVE_ABSOLUTE)){
-            DWORD pid=0;GetWindowThreadProcessId(GetForegroundWindow(),&pid);
-            if(pid&&pid==inputGamePid&&(input.data.mouse.lLastX||input.data.mouse.lLastY)){
-                LARGE_INTEGER q{};QueryPerformanceCounter(&q);
-                mouseHistory.push(q.QuadPart,input.data.mouse.lLastX,input.data.mouse.lLastY);
-                fgwarp::mouseX.fetch_add(input.data.mouse.lLastX);fgwarp::mouseY.fetch_add(input.data.mouse.lLastY);
-            }
+            fgwarp::mouseX.fetch_add(input.data.mouse.lLastX);fgwarp::mouseY.fetch_add(input.data.mouse.lLastY);
         }
         return DefWindowProcW(hwnd,msg,wp,lp);
     }
@@ -1110,24 +644,21 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         g_refresh=CreateWindowW(L"BUTTON",L"Refresh",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
             386,135,140,31,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kRefresh)),nullptr,nullptr);
         StyleControl(g_refresh);
-        UiLabel(hwnd,L"FRAME GENERATION",36,176,180,18,true);
+        UiLabel(hwnd,L"PROCESSING",36,176,180,18,true);
         g_multi=CreateWindowW(L"COMBOBOX",nullptr,WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL,
             36,229,160,210,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kMultiplier)),nullptr,nullptr);
         StyleControl(g_multi);
-        for(const wchar_t* mode:{L"Dynamic",L"Off",L"x2",L"x3",L"x4",L"x5",L"x6"})
+        for(const wchar_t* mode:{L"Warp only"})
             SendMessageW(g_multi,CB_ADDSTRING,0,(LPARAM)mode);
-        SendMessageW(g_multi,CB_SETCURSEL,0,0);
-        UiLabel(hwnd,L"Target FPS",217,225,95,20,true);
-        g_dynamicTarget=CreateWindowW(L"EDIT",L"320",WS_CHILD|WS_VISIBLE|ES_NUMBER|ES_AUTOHSCROLL,
+        SendMessageW(g_multi,CB_SETCURSEL,0,0);EnableWindow(g_multi,FALSE);
+        UiLabel(hwnd,L"Source rate",217,225,95,20,true);
+        g_dynamicTarget=CreateWindowW(L"EDIT",L"Auto",WS_CHILD|WS_VISIBLE|ES_READONLY,
             218,247,100,27,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDynamicTarget)),nullptr,nullptr);
         StyleControl(g_dynamicTarget);
         SendMessageW(g_dynamicTarget,EM_SETLIMITTEXT,4,0);
         HWND warpCheck=CreateWindowW(L"BUTTON",L"Frame Warp",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-            36,278,240,27,hwnd,reinterpret_cast<HMENU>(120),nullptr,nullptr);
-        StyleControl(warpCheck);SetWindowTextW(warpCheck,L"Reflex 2 Frame Warp (optional)");
-        HWND lateCheck=CreateWindowW(L"BUTTON",L"Late mouse input (FG)",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
-            282,278,244,27,hwnd,reinterpret_cast<HMENU>(121),nullptr,nullptr);
-        StyleControl(lateCheck);CheckDlgButton(hwnd,121,BST_CHECKED);
+            36,285,240,30,hwnd,reinterpret_cast<HMENU>(120),nullptr,nullptr);
+        StyleControl(warpCheck);SetWindowTextW(warpCheck,L"Native NGX Frame Warp (required)");CheckDlgButton(hwnd,120,BST_CHECKED);EnableWindow(warpCheck,FALSE);fgwarp::requested.store(true);
         g_start=CreateWindowW(L"BUTTON",L"Start",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
             36,331,233,42,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kStart)),nullptr,nullptr);
         g_stop=CreateWindowW(L"BUTTON",L"Stop",WS_CHILD|WS_VISIBLE|WS_DISABLED|BS_OWNERDRAW,
@@ -1182,7 +713,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
            !IsWindowEnabled(g_start)){
             // Engine owns GPU teardown; only the GUI joins after completion.
             if(g_worker.joinable())g_worker.join();
-            EnableWindow(GetDlgItem(hwnd,120),TRUE);EnableWindow(g_start,TRUE);
+            EnableWindow(GetDlgItem(hwnd,120),FALSE);EnableWindow(g_start,TRUE);
             EnableWindow(g_stop,FALSE);
             if(g_lastGameExited.exchange(false,std::memory_order_acq_rel))RefreshGames();
         }
@@ -1196,14 +727,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_COMMAND:{
         switch(LOWORD(wp)){
         case 120:
-            fgwarp::requested.store(IsDlgButtonChecked(hwnd,120)==BST_CHECKED);
-            if(fgwarp::requested.load()){CheckDlgButton(hwnd,121,BST_UNCHECKED);g_lateInput.store(false);}
-            break;
-        case 121:
-            g_lateInput.store(IsDlgButtonChecked(hwnd,121)==BST_CHECKED);
-            if(g_lateInput.load()&&fgwarp::requested.load()){
-                CheckDlgButton(hwnd,121,BST_UNCHECKED);g_lateInput.store(false);
-            }
+            CheckDlgButton(hwnd,120,BST_CHECKED);fgwarp::requested.store(true);
             break;
         case kRefresh:if(!g_running.load())RefreshGames();break;
         case kMultiplier:
@@ -1248,12 +772,11 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
                 selection=SendMessageW(g_targets,CB_GETCURSEL,0,0);
             }
             if(!validSelection(selection)){
-                MessageBoxW(hwnd,L"Open the game and click Refresh before Start.",
+                MessageBoxW(hwnd,L"Activate DraFG and click Refresh to find its fullscreen output window.",
                     L"FG",MB_ICONINFORMATION);break;
             }
             const Game game=g_games[size_t(selection)];
-            auto chosen=SendMessageW(g_multi,CB_GETCURSEL,0,0);
-            g_fgMode.store(chosen==CB_ERR?0:int(chosen));
+            g_fgMode.store(1);fgwarp::requested.store(true);
             if(g_worker.joinable())g_worker.join();
             g_userStopRequested.store(false,std::memory_order_release);
             g_lastGameExited.store(false,std::memory_order_release);
@@ -1261,7 +784,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             g_running.store(true);EnableWindow(GetDlgItem(hwnd,120),FALSE);EnableWindow(g_start,FALSE);EnableWindow(g_stop,TRUE);
             g_worker=std::thread([game]{RunIsolated(game);});
             // Start gives focus back to the selected game. The presenter never activates.
-            SetForegroundWindow(game.window);
+            // User returns focus to the offline test game manually.
             break;
         }
         case kStop:
@@ -1282,7 +805,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
         // outer Engine() completion is allowed to unlock another Start.
         if(!g_engineFinished.load(std::memory_order_acquire))return 0;
         if(g_worker.joinable())g_worker.join();
-        EnableWindow(GetDlgItem(hwnd,120),TRUE);EnableWindow(g_start,TRUE);EnableWindow(g_stop,FALSE);
+        EnableWindow(GetDlgItem(hwnd,120),FALSE);EnableWindow(g_start,TRUE);EnableWindow(g_stop,FALSE);
         if(g_lastGameExited.exchange(false,std::memory_order_acq_rel))RefreshGames();
         return 0;
     case WM_DESTROY:
@@ -1314,7 +837,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,LPWSTR args,int){
     c.hIcon=LoadIconW(instance,MAKEINTRESOURCEW(kIconId));
     c.hbrBackground=CreateSolidBrush(kBackground);
     if(!RegisterClassW(&c))return 1;
-    g_control=CreateWindowW(c.lpszClassName,L"FG",WS_OVERLAPPEDWINDOW&~WS_MAXIMIZEBOX&~WS_THICKFRAME,
+    g_control=CreateWindowW(c.lpszClassName,L"DraFG Warp Adapter",WS_OVERLAPPEDWINDOW&~WS_MAXIMIZEBOX&~WS_THICKFRAME,
         CW_USEDEFAULT,CW_USEDEFAULT,570,540,nullptr,nullptr,instance,nullptr);
     if(!g_control)return 2;
     RegisterHotKey(g_control,kEmergencyHotkey,MOD_CONTROL|MOD_SHIFT,VK_F12);
