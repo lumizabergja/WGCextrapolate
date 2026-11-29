@@ -1,29 +1,21 @@
-# WGC Extrapolate — visible motion v3 (D3D11 / Windows)
+# FG320 clean-room timing core
 
-Experimental **Windows Graphics Capture → D3D11 → NVIDIA Optical Flow (FAST 4x4) → extrapolation shader → DXGI flip presentation**, with Off, Dynamic, and fixed x2–x6.
+This is independent reference source, not a Windows app, executable, capture driver, or complete frame generator. No earlier user project was consulted. The C++ scheduler is tested on Linux; the illustrative HLSL shader is not GPU-tested. No NVIDIA headers or binaries are redistributed.
 
-## Why the previous version looked like native frames
+## Run scheduler tests
 
-Two different failure modes were possible:
+`c++ -std=c++17 -O2 -Wall -Wextra -pedantic test.cpp -o test && ./test`
 
-- The scheduler previously prioritized new native frames so aggressively that it could starve generated slots at high source FPS.
-- Even when it submitted an FG frame, the shader's scene-cut/residual/confidence checks could reject the optical-flow warp and return a copy of the real frame, particularly during camera movement.
+On MSVC developer prompt: `cl /std:c++17 /EHsc /O2 test.cpp && test.exe`
 
-**v3** removes that overaggressive shader gate and uses a cheaper single-flow-warp prediction shader. Fixed x2–x6 modes reserve at most one imminent generated presentation opportunity before accepting the latest waiting native frame. Off and Dynamic retain a real-frame-first path. There are no additional CPU pixel copies or D3D11-to-DX12 conversions.
+## Integration contract
 
-## Identify your build
+- Windows NvFBC legacy SDK: confirm true process-isolated capture using two visually distinct test windows and a foreground presenter on the same display. `dwSourcePID` alone is not proof. Never infer PID isolation from a successful desktop capture. Stop with an explicit error if this required capability is unavailable. Do not guess undocumented struct fields.
+- Capture into GPU memory, use native dimensions and validate pitch, format and device LUID. Attach a monotonically increasing sequence only to validated new source frames. QPC capture completion is a proxy, not the game render timestamp; use verified source timing if available.
+- Run NvOFA FAST, 4x4 grid, on successive real frames only, with temporal hints during continuous motion. Disable hints on scene cuts. CUDA OF buffers are API-owned: verify compatibility before attempting direct capture into them; otherwise use explicit GPU-to-GPU transfer. Publish flow only when the GPU completion fence has signaled.
+- Convert fixed-point flow to float pixel units, preserving grid mapping and backward direction. The reference shader uses two inverse-warp iterations; no claim of robust disocclusion reconstruction. If flow is late, skip the generated slot rather than using unrelated flow. Reset on resize, scene cut or capture discontinuity.
+- Use DXGI flip-discard with maximum frame latency 1, a waitable object, and a tearing-supported low-latency path when appropriate. Pace against actual display timings, not just the reference fixed clock. A D3D12/CUDA external memory + shared fence path is worth comparing with D3D11; no claim either is faster before testing.
+- Use a bounded resource pool with per-slot producer/consumer fences; never overwrite in-use capture or motion buffers. Keep all submission decisions on one owner thread, passing immutable completion records from other workers. Do not count submit success as physical display.
+- Target 320 Hz = 3.125 ms per slot. New real frames take priority, generation only uses past frames, no catch-up bursts. The `NoOutput` result means skip submission and let the monitor retain the last image; record it as a missed/repeated display slot, not generated FPS. Max extrapolation defaults to one source-frame interval. The ideal simulation assumes instantaneous flow and source times and is not a performance benchmark.
 
-The v3 executable window title is `FG WGC v3`. Its status line reads:
-`v3 WGC .../s  Real .../s  FG .../s  OF .../s`
-
-- `OF=0` while real captures update in fixed x4: the optical-flow engine is not executing, so check mode/initialization/errors.
-- `OF>0, FG=0`: a scheduler/flip-slot timing problem remains.
-- `OF>0, FG>0` but still no visible motion: the shader may be receiving zero or invalid motion vectors. The FG number counts submitted draws, not actual scanout or changed pixels.
-
-## Build in AppVeyor
-
-The public repo's `appveyor.yml` calls `python reconstruct.py` to produce the SHA256-verified v3 source from three small patch stages (base, pacing v2, motion v3). Then it downloads Nvidia optical-flow headers, compiles on Visual Studio 2022, and should publish `FG-WGC-D3D11-LowLatency-Windows-x64.zip` in Artifacts **if successful**.
-
-For local builds use x64 Visual Studio Developer Command Prompt, then `python reconstruct.py` and `Build-And-Pack.cmd`.
-
-**Important:** This is an unverified source-level fix. It has passed deterministic source-reconstruction validation, not Windows compilation or actual GPU runtime tests. At 240 Hz the display can show at most 240 total frames/s; adding FG frames at 240 native FPS replaces some native display opportunities. To see stronger extrapolation, first try fixed x4 at 60 native FPS on a moving scene.
+References: https://developer.nvidia.com/capture-sdk ; https://docs.nvidia.com/video-technologies/optical-flow-sdk/nvofa-programming-guide/index.html ; https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/for-best-performance--use-dxgi-flip-model ; https://docs.nvidia.com/cuda/cuda-programming-guide/04-special-topics/graphics-interop.html ; https://github.com/GameTechDev/PresentMon
