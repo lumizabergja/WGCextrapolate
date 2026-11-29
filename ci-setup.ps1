@@ -20,6 +20,8 @@ python native-zero-copy.py
 if ($LASTEXITCODE -ne 0) { throw 'Native zero-copy patch failed' }
 python latency-overlap.py
 if ($LASTEXITCODE -ne 0) { throw 'Latency overlap patch failed' }
+python parallel-pipeline.py
+if ($LASTEXITCODE -ne 0) { throw 'Parallel pipeline patch failed' }
 Invoke-CheckedGit -Step 'NGX init' -GitArgs @('init','ngx-sdk')
 Invoke-CheckedGit -Step 'NGX origin' -GitArgs @('-C','ngx-sdk','remote','add','origin','https://github.com/NVIDIA/DLSS.git')
 Invoke-CheckedGit -Step 'NGX SDK fetch' -GitArgs @('-C','ngx-sdk','fetch','--depth','1','origin','9981c6350dc58c0ce21f024fd65e31e851c31689')
