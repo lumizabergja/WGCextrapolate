@@ -16,5 +16,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: DraFG-Warp-Only-Windows-x64
-          path: bin/DraFGWarp.exe
+          path: |
+            bin/DraFGWarp.exe
+            bin/*.dll
           if-no-files-found: error
