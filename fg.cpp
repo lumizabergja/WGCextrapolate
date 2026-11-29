@@ -6,7 +6,6 @@
 #include <d3dcompiler.h>
 #include <wrl/client.h>
 #include <cuda.h>
-#include <cudaD3D11.h>
 #include <nvOpticalFlowCuda.h>
 #include <algorithm>
 #include <array>
@@ -46,7 +45,7 @@ struct Cuda{
  FN(copy,cuMemcpy2DAsync,"cuMemcpy2DAsync_v2");
  FN(stream,cuStreamCreate,"cuStreamCreate"); FN(sync,cuStreamSynchronize,"cuStreamSynchronize"); FN(endStream,cuStreamDestroy,"cuStreamDestroy_v2");
  FN(event,cuEventCreate,"cuEventCreate"); FN(record,cuEventRecord,"cuEventRecord"); FN(query,cuEventQuery,"cuEventQuery"); FN(endEvent,cuEventDestroy,"cuEventDestroy_v2");
- FN(reg,cuGraphicsD3D11RegisterResource,"cuGraphicsD3D11RegisterResource");
+ using Register=CUresult(CUDAAPI*)(CUgraphicsResource*,ID3D11Resource*,unsigned int); Register reg=lib.get<Register>("cuGraphicsD3D11RegisterResource");
  FN(unreg,cuGraphicsUnregisterResource,"cuGraphicsUnregisterResource"); FN(map,cuGraphicsMapResources,"cuGraphicsMapResources"); FN(unmap,cuGraphicsUnmapResources,"cuGraphicsUnmapResources");
  FN(array,cuGraphicsSubResourceGetMappedArray,"cuGraphicsSubResourceGetMappedArray");
 #undef FN
@@ -151,7 +150,7 @@ struct Presenter{
  UINT width{},height{};bool visible=false;
  explicit Presenter(Cuda& c):cu(c){}
  void init(const Target& t){
-  MONITORINFOEXW mi{};mi.cbSize=sizeof mi;if(!GetMonitorInfoW(MonitorFromWindow(t.wnd,MONITOR_DEFAULTTONEAREST),&mi))err("Monitor info");
+  MONITORINFOEXW mi{};mi.cbSize=sizeof mi;if(!GetMonitorInfoW(MonitorFromWindow(t.wnd,MONITOR_DEFAULTTONEAREST),reinterpret_cast<MONITORINFO*>(&mi)))err("Monitor info");
   DEVMODEW dm{};dm.dmSize=sizeof dm;if(!EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm)||dm.dmDisplayFrequency<319||dm.dmDisplayFrequency>321)err("Set monitor to 320 Hz first");
   width=mi.rcMonitor.right-mi.rcMonitor.left;height=mi.rcMonitor.bottom-mi.rcMonitor.top;
   hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW,L"FG320Overlay",L"FG320 output",WS_POPUP,mi.rcMonitor.left,mi.rcMonitor.top,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
@@ -208,6 +207,12 @@ struct Flow{
  }
  ~Flow(){if(in)cu.sync(in);if(out)cu.sync(out);if(handle){for(auto b:inputs)if(b)api.nvOFDestroyGPUBufferCuda(b);if(output)api.nvOFDestroyGPUBufferCuda(output);api.nvOFDestroy(handle);}if(complete)cu.endEvent(complete);if(in)cu.endStream(in);if(out)cu.endStream(out);}
 };
+struct HiResTimer {
+ HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,0x00000002,TIMER_ALL_ACCESS);
+ HiResTimer(){if(!timer)err("High resolution timer unavailable",GetLastError());}
+ void wait(){LARGE_INTEGER d{};d.QuadPart=-4000;if(!SetWaitableTimer(timer,&d,0,nullptr,nullptr,FALSE))err("Set high resolution timer",GetLastError());WaitForSingleObject(timer,INFINITE);}
+ ~HiResTimer(){if(timer)CloseHandle(timer);}
+};
 static void run(Target target){
  try{
   status(L"Switch to the selected game. F10 stops FG.");
@@ -216,7 +221,7 @@ static void run(Target target){
    Cuda cu;Capture cap(cu);cap.init(target.pid);Presenter pr(cu);pr.init(target);cap.begin(target.wnd);
    std::array<std::unique_ptr<Texture>,3> colors;std::unique_ptr<Texture> motion;std::unique_ptr<Flow> flow;
    UINT w=0,h=0;int current=-1;uint64_t id=0,shown=0;Clock::time_point frameTime{};
-   constexpr auto period=std::chrono::nanoseconds(3125000);
+   HiResTimer pacingTimer; constexpr auto period=std::chrono::nanoseconds(3125000);
    auto deadline=Clock::now(),report=deadline;unsigned real=0,pred=0,miss=0;
    bool focusBefore=false;
    while(running&&IsWindow(target.wnd)){
@@ -242,7 +247,7 @@ static void run(Target target){
      }else ++miss;
     }
     if(now-report>=std::chrono::seconds(1)){double secs=std::chrono::duration<double>(now-report).count();status(L"Submitted/s: real "+std::to_wstring(int(real/secs))+L", predicted "+std::to_wstring(int(pred/secs))+L", missed "+std::to_wstring(int(miss/secs))+L" | F10 stops");real=pred=miss=0;report=now;}
-    auto left=deadline-Clock::now();if(left>std::chrono::microseconds(800))Sleep(1);else SwitchToThread();
+    auto left=deadline-Clock::now();if(left>std::chrono::microseconds(800))pacingTimer.wait();else SwitchToThread();
    }
    pr.show(false);cap.alive=false;if(cap.producer.joinable())cap.producer.join();
   }
