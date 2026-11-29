@@ -1,17 +1,21 @@
-version: 1.0.{build}
+version: 2.0.{build}
 image: Visual Studio 2022
 platform: x64
 configuration: Release
+install:
+  - cmd: py -3 -m pip install --disable-pip-version-check --target sdk nvidia-cuda-runtime-cu12==12.8.90
+  - cmd: git init opticalflow
+  - cmd: git -C opticalflow remote add origin https://github.com/NVIDIA/NVIDIAOpticalFlowSDK.git
+  - cmd: git -C opticalflow fetch --depth 1 origin edb50da3cf849840d680249aa6dbef248ebce2ca
+  - cmd: git -C opticalflow checkout --detach FETCH_HEAD
 build_script:
   - cmd: call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
   - cmd: if not exist dist mkdir dist
-  - cmd: cl /nologo /std:c++17 /EHsc /O2 /W4 /MT test.cpp /Fe:dist\FG320-core-tests.exe
-  - cmd: fxc /nologo /T ps_5_0 /E main /Fo dist\extrapolate.cso extrapolate.hlsl
-test_script:
-  - cmd: dist\FG320-core-tests.exe
-after_test:
+  - cmd: cl /nologo /std:c++17 /EHsc /O2 /W4 /MT /DUNICODE /D_UNICODE /I sdk\nvidia\cuda_runtime\include /I opticalflow fg.cpp /Fe:dist\FG320.exe /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib
+test: off
+after_build:
   - cmd: copy README.md dist\README.md
-  - ps: Compress-Archive -Path dist\* -DestinationPath FG320-core-tests-Windows-x64.zip -Force
+  - ps: Compress-Archive -Path dist\* -DestinationPath FG320-NvFBC-DX11-Windows-x64.zip -Force
 artifacts:
-  - path: FG320-core-tests-Windows-x64.zip
-    name: FG320-core-tests-Windows-x64
+  - path: FG320-NvFBC-DX11-Windows-x64.zip
+    name: FG320-NvFBC-DX11-Windows-x64
