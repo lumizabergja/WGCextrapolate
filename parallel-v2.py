@@ -52,8 +52,9 @@ edit('src/cuda_pipeline.h',[
   'CUexternalSemaphore interopSemaphore{},generatedSemaphore{};'),
  ('if(interopSemaphore)cu.destroySemaphore(interopSemaphore);interopSemaphore=nullptr;',
   'if(generatedSemaphore)cu.destroySemaphore(generatedSemaphore);generatedSemaphore=nullptr;\n        if(interopSemaphore)cu.destroySemaphore(interopSemaphore);interopSemaphore=nullptr;'),
- ('generatedReturnValue=dx.vk.interopValue;generationPending=false;',
-  '''sd.handle.win32.handle=dx.vk.ExportTimeline(true);
+ ('cu.check(result,"Import Vulkan timeline into CUDA");generatedReturnValue=dx.vk.interopValue;generationPending=false;',
+  '''cu.check(result,"Import Vulkan timeline into CUDA");
+        sd.handle.win32.handle=dx.vk.ExportTimeline(true);
         result=cu.importSemaphore(&generatedSemaphore,&sd);CloseHandle(sd.handle.win32.handle);
         cu.check(result,"Import independent generated output timeline");
         generatedReturnValue=dx.vk.generatedValue;generationPending=false;'''),
