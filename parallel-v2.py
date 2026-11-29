@@ -88,10 +88,12 @@ edit('src/cuda_pipeline.h',[
             generationLead=std::clamp(.85*generationLead+.15*(measured+.00015),.0002,.002);
         generationTimingPending=false;
     }
+public:
     double GenerationLead(double step){
         UpdateGenerationTiming();
         return std::min(generationLead,step*.65);
-    }'''),
+    }
+private:'''),
  ('        if(!(horizon>0.f))return false;',
   '        UpdateGenerationTiming();\n        if(!(horizon>0.f))return false;'),
  ('        cu.launch(renderKernel,generationStream,target.width,target.height,args);',
