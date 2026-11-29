@@ -16,6 +16,7 @@
 #include <cstring>
 #include <mutex>
 #include <memory>
+#include <cwchar>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -24,9 +25,16 @@ using Microsoft::WRL::ComPtr;
 using Clock=std::chrono::steady_clock;
 static std::atomic<bool> running{false};
 static HWND launcher{}, combo{}, label{}, startButton{}, stopButton{}, refreshButton{};
-static std::thread engine;
+// Only the child owns capture/GPU resources. The launcher never waits on a driver call.
+struct SharedStatus { alignas(8) volatile LONG64 heartbeat; volatile LONG stop; volatile LONG phase; volatile LONG seq; wchar_t text[512]; };
+static SharedStatus* shared=nullptr;
+static HANDLE mapping=nullptr, child=nullptr;
+static ULONGLONG stopAt=0;
+static bool closing=false;
+static void beat(LONG phase){if(shared){InterlockedExchange(&shared->phase,phase);InterlockedExchange64(&shared->heartbeat,static_cast<LONG64>(GetTickCount64()));}}
+static void requestStop(){if(shared){InterlockedExchange(&shared->stop,1);if(!stopAt)stopAt=GetTickCount64();}}
 static constexpr UINT statusMsg=WM_APP+1, doneMsg=WM_APP+2;
-static void status(const std::wstring& s){auto p=new std::wstring(s);if(!PostMessageW(launcher,statusMsg,0,reinterpret_cast<LPARAM>(p)))delete p;}
+static void status(const std::wstring& s){if(shared){InterlockedIncrement(&shared->seq);wcsncpy_s(shared->text,_countof(shared->text),s.c_str(),_TRUNCATE);InterlockedIncrement(&shared->seq);}else if(launcher)SetWindowTextW(label,s.c_str());}
 static void err(const char* s,long long n=0){throw std::runtime_error(std::string(s)+(n?" ("+std::to_string(n)+")":""));}
 static void hr(HRESULT h,const char* s){if(FAILED(h))err(s,(long)h);}
 static void ck(CUresult r,const char* s){if(r!=CUDA_SUCCESS)err(s,r);}
@@ -147,14 +155,14 @@ struct Texture{
 struct Presenter{
  Cuda& cu;HWND hwnd{};HANDLE waitable{};ComPtr<ID3D11Device> dev;ComPtr<ID3D11DeviceContext> dc;ComPtr<IDXGISwapChain2> swap;
  ComPtr<ID3D11RenderTargetView> rtv;ComPtr<ID3D11VertexShader> vs;ComPtr<ID3D11PixelShader> ps;ComPtr<ID3D11SamplerState> sampler;ComPtr<ID3D11Buffer> params;
- UINT width{},height{};bool visible=false;
+ UINT width{},height{};bool visible=false,permit=false;
  explicit Presenter(Cuda& c):cu(c){}
  void init(const Target& t){
   MONITORINFOEXW mi{};mi.cbSize=sizeof mi;if(!GetMonitorInfoW(MonitorFromWindow(t.wnd,MONITOR_DEFAULTTONEAREST),reinterpret_cast<MONITORINFO*>(&mi)))err("Monitor info");
   DEVMODEW dm{};dm.dmSize=sizeof dm;if(!EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm)||dm.dmDisplayFrequency<319||dm.dmDisplayFrequency>321)err("Set monitor to 320 Hz first");
   width=mi.rcMonitor.right-mi.rcMonitor.left;height=mi.rcMonitor.bottom-mi.rcMonitor.top;
-  hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW,L"FG320Overlay",L"FG320 output",WS_POPUP,mi.rcMonitor.left,mi.rcMonitor.top,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
-  if(!hwnd)err("Create output window",GetLastError());if(!SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE))err("Presenter capture exclusion",GetLastError());
+  hwnd=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_LAYERED|WS_EX_TOOLWINDOW,L"FG320Overlay",L"FG320 output",WS_POPUP,mi.rcMonitor.left,mi.rcMonitor.top,width,height,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+  if(!hwnd)err("Create output window",GetLastError());if(!SetLayeredWindowAttributes(hwnd,0,255,LWA_ALPHA))err("Click-through layered overlay",GetLastError());if(!SetWindowDisplayAffinity(hwnd,WDA_EXCLUDEFROMCAPTURE))err("Presenter capture exclusion",GetLastError());
   DWORD affinity=0;if(!GetWindowDisplayAffinity(hwnd,&affinity)||affinity!=WDA_EXCLUDEFROMCAPTURE)err("Capture exclusion not confirmed");
   CUdevice device{};char luid[8]{};unsigned mask=0;ck(cu.getDev(&device),"CUDA device");ck(cu.getLuid(luid,&mask,device),"CUDA device LUID");
   ComPtr<IDXGIFactory2> factory;hr(CreateDXGIFactory1(IID_PPV_ARGS(&factory)),"DXGI factory");ComPtr<IDXGIAdapter1> adapter;
@@ -171,12 +179,12 @@ struct Presenter{
  }
  void show(bool yes){if(yes==visible)return;visible=yes;if(yes)SetWindowPos(hwnd,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW);else ShowWindow(hwnd,SW_HIDE);}
  void pump(){MSG m{};while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}}
- bool ready(){return WaitForSingleObject(waitable,0)==WAIT_OBJECT_0;}
- void draw(Texture& color,Texture* motion,UINT w,UINT h,float alpha){
+ bool ready(){if(!permit)permit=WaitForSingleObject(waitable,0)==WAIT_OBJECT_0;return permit;}
+ bool draw(Texture& color,Texture* motion,UINT w,UINT h,float alpha){
   const float c[4]={1.f/w,1.f/h,alpha,0};dc->UpdateSubresource(params.Get(),0,nullptr,c,0,0);
   auto target=rtv.Get();dc->OMSetRenderTargets(1,&target,nullptr);D3D11_VIEWPORT vp{0,0,float(width),float(height),0,1};dc->RSSetViewports(1,&vp);dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   dc->VSSetShader(vs.Get(),nullptr,0);dc->PSSetShader(ps.Get(),nullptr,0);ID3D11ShaderResourceView* sr[2]={color.srv.Get(),motion?motion->srv.Get():nullptr};dc->PSSetShaderResources(0,2,sr);auto s=sampler.Get();dc->PSSetSamplers(0,1,&s);auto b=params.Get();dc->PSSetConstantBuffers(0,1,&b);dc->Draw(3,0);
-  ID3D11ShaderResourceView* none[2]={};dc->PSSetShaderResources(0,2,none);hr(swap->Present(0,DXGI_PRESENT_ALLOW_TEARING),"Present");
+  ID3D11ShaderResourceView* none[2]={};dc->PSSetShaderResources(0,2,none);HRESULT result=swap->Present(0,DXGI_PRESENT_ALLOW_TEARING|DXGI_PRESENT_DO_NOT_WAIT);if(result==DXGI_ERROR_WAS_STILL_DRAWING)return false;hr(result,"Present");if(result!=S_OK)return false;permit=false;return true;
  }
  ~Presenter(){if(dc){dc->ClearState();dc->Flush();}if(waitable)CloseHandle(waitable);swap.Reset();if(hwnd)DestroyWindow(hwnd);}
 };
@@ -215,61 +223,117 @@ struct HiResTimer {
 };
 static void run(Target target){
  try{
-  status(L"Switch to the selected game. F10 stops FG.");
-  while(running){DWORD p=0;GetWindowThreadProcessId(GetForegroundWindow(),&p);if(p==target.pid)break;if(!IsWindow(target.wnd))err("Selected window closed");Sleep(5);}
+  beat(1);status(L"Switch to the selected game. F10 stops FG.");
+  while(running){beat(1);DWORD p=0;GetWindowThreadProcessId(GetForegroundWindow(),&p);if(p==target.pid)break;if(!IsWindow(target.wnd))err("Selected window closed");Sleep(5);}
   if(running){
-   Cuda cu;Capture cap(cu);cap.init(target.pid);Presenter pr(cu);pr.init(target);cap.begin(target.wnd);
+   beat(2);Cuda cu;Capture cap(cu);cap.init(target.pid);beat(3);Presenter pr(cu);pr.init(target);cap.begin(target.wnd);
    std::array<std::unique_ptr<Texture>,3> colors;std::unique_ptr<Texture> motion;std::unique_ptr<Flow> flow;
    UINT w=0,h=0;int current=-1;uint64_t id=0,shown=0;Clock::time_point frameTime{};
    HiResTimer pacingTimer; constexpr auto period=std::chrono::nanoseconds(3125000);
    auto deadline=Clock::now(),report=deadline;unsigned real=0,pred=0,miss=0;
-   bool focusBefore=false;
+   bool focusBefore=false;auto lastSource=Clock::now(),lastPresent=lastSource,focusStart=lastSource;
    while(running&&IsWindow(target.wnd)){
-    pr.pump();DWORD fg=0;GetWindowThreadProcessId(GetForegroundWindow(),&fg);bool focus=fg==target.pid&&!IsIconic(target.wnd);
+    beat(4);pr.pump();DWORD fg=0;GetWindowThreadProcessId(GetForegroundWindow(),&fg);bool focus=fg==target.pid&&!IsIconic(target.wnd);
     if(!focus){pr.show(false);focusBefore=false;Sleep(2);continue;}
-    if(!focusBefore){deadline=Clock::now();focusBefore=true;shown=0;if(flow)flow->reset();}
+    if(!focusBefore){deadline=Clock::now();focusStart=lastSource=lastPresent=deadline;focusBefore=true;shown=0;if(flow)flow->reset();}
     int idx=cap.take();
     if(idx>=0){const Frame& f=cap.slots[idx];
-     if(!flow){w=f.w;h=f.h;for(auto& c:colors){c=std::make_unique<Texture>(cu);c->init(pr.dev.Get(),w,h,DXGI_FORMAT_B8G8R8A8_UNORM);}motion=std::make_unique<Texture>(cu);motion->init(pr.dev.Get(),(w+3)/4,(h+3)/4,DXGI_FORMAT_R16G16_SINT);flow=std::make_unique<Flow>(cu);flow->init(cap.ctx,w,h);status(L"NvFBC PID confirmed; Dynamic 320 running. F10 stops.");}
+     if(!flow){beat(5);w=f.w;h=f.h;for(auto& c:colors){c=std::make_unique<Texture>(cu);c->init(pr.dev.Get(),w,h,DXGI_FORMAT_B8G8R8A8_UNORM);}motion=std::make_unique<Texture>(cu);motion->init(pr.dev.Get(),(w+3)/4,(h+3)/4,DXGI_FORMAT_R16G16_SINT);flow=std::make_unique<Flow>(cu);flow->init(cap.ctx,w,h);status(L"NvFBC PID confirmed; Dynamic 320 running. F10 stops.");}
      if(w!=f.w||h!=f.h)err("Native capture size changed; restart FG");
-     current=(current+1)%3;flow->update(f,*colors[current],*motion);id=f.id;frameTime=f.stamp;cap.put(idx);
+     beat(6);current=(current+1)%3;flow->update(f,*colors[current],*motion);id=f.id;frameTime=f.stamp;lastSource=Clock::now();cap.put(idx);
     }
     if(!cap.alive){cap.take();err("NvFBC capture stopped");}
     if(flow)flow->poll();
     auto now=Clock::now();
     if(now>=deadline){auto late=(now-deadline)/period;if(late>0){miss+=static_cast<unsigned>(late);deadline+=period*late;}deadline+=period;
-     if(current>=0&&pr.ready()){
-      if(shown!=id){pr.draw(*colors[current],nullptr,w,h,0);shown=id;++real;pr.show(true);}
-      else if(flow->available&&flow->pairId==id&&flow->pairNow>flow->pairPrev){
-       double a=std::chrono::duration<double>(now-frameTime).count()/std::chrono::duration<double>(flow->pairNow-flow->pairPrev).count();
-       if(a>0&&a<=1.25){pr.draw(*colors[current],motion.get(),w,h,float(a));++pred;}else ++miss;
-      }else ++miss;
-     }else ++miss;
+     bool submitted=false;
+     if(current>=0){
+      const bool isReal=shown!=id;
+      double a=0;
+      if(!isReal&&flow->available&&flow->pairId==id&&flow->pairNow>flow->pairPrev)
+       a=std::chrono::duration<double>(now-frameTime).count()/std::chrono::duration<double>(flow->pairNow-flow->pairPrev).count();
+      const bool canPredict=!isReal&&a>0&&a<=1.25;
+      // Do not consume the auto-reset readiness signal unless there is work.
+      // Reveal a valid-source overlay before first wait; hidden swapchains may not signal.
+      if(isReal&&!pr.visible){pr.show(true);lastPresent=now;}
+      if((isReal||canPredict)&&pr.ready()){
+       beat(7);
+       submitted=pr.draw(*colors[current],isReal?nullptr:motion.get(),w,h,isReal?0.f:float(a));
+       if(submitted){lastPresent=Clock::now();if(isReal){shown=id;++real;}else ++pred;}
+      }
+     }
+     if(!submitted)++miss;
     }
+    if(now-focusStart>std::chrono::seconds(3)&&now-lastSource>std::chrono::milliseconds(300)){pr.show(false);err("NvFBC source stalled; overlay removed");}
+    if(pr.visible&&now-lastPresent>std::chrono::milliseconds(300)){pr.show(false);err("Presentation stalled; overlay removed");}
     if(now-report>=std::chrono::seconds(1)){double secs=std::chrono::duration<double>(now-report).count();status(L"Submitted/s: real "+std::to_wstring(int(real/secs))+L", predicted "+std::to_wstring(int(pred/secs))+L", missed "+std::to_wstring(int(miss/secs))+L" | F10 stops");real=pred=miss=0;report=now;}
     auto left=deadline-Clock::now();if(left>std::chrono::microseconds(800))pacingTimer.wait();else SwitchToThread();
    }
-   pr.show(false);cap.alive=false;if(cap.producer.joinable())cap.producer.join();
+   pr.show(false);beat(8);cap.alive=false;if(cap.producer.joinable())cap.producer.join();
   }
   status(L"Stopped. Select a game and Start.");
  }catch(const std::exception& e){std::string s=e.what();status(L"FG error: "+std::wstring(s.begin(),s.end()));}
- running=false;PostMessageW(launcher,doneMsg,0,0);
+ running=false;
 }
 static HWND control(HWND parent,const wchar_t* cls,const wchar_t* txt,DWORD style,int x,int y,int w,int h,int id){HWND c=CreateWindowW(cls,txt,WS_CHILD|WS_VISIBLE|style,x,y,w,h,parent,reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);SendMessageW(c,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);return c;}
 static void buttons(bool active){EnableWindow(startButton,!active);EnableWindow(refreshButton,!active);EnableWindow(combo,!active);EnableWindow(stopButton,active);}
+static void closeWorker(){
+ if(child){CloseHandle(child);child=nullptr;}
+ if(shared){UnmapViewOfFile(shared);shared=nullptr;}
+ if(mapping){CloseHandle(mapping);mapping=nullptr;}
+ stopAt=0;running=false;buttons(false);
+}
+static void launchWorker(const Target& t){
+ wchar_t exe[32768]{};DWORD n=GetModuleFileNameW(nullptr,exe,_countof(exe));if(!n||n>=_countof(exe))err("Get FG executable path");
+ std::wstring name=L"Local\\FG320-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+ mapping=CreateFileMappingW(INVALID_HANDLE_VALUE,nullptr,PAGE_READWRITE,0,sizeof(SharedStatus),name.c_str());if(!mapping)err("Create worker status mapping",GetLastError());
+ shared=static_cast<SharedStatus*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedStatus)));if(!shared)err("Map worker status",GetLastError());
+ ZeroMemory(shared,sizeof(*shared));beat(1);
+ std::wstring cmd=L"\""+std::wstring(exe)+L"\" --worker "+std::to_wstring(reinterpret_cast<uintptr_t>(t.wnd))+L" "+std::to_wstring(t.pid)+L" "+std::to_wstring(GetCurrentProcessId())+L" "+name;
+ STARTUPINFOW si{};si.cb=sizeof si;PROCESS_INFORMATION pi{};
+ if(!CreateProcessW(exe,cmd.data(),nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&pi))err("Launch FG worker",GetLastError());
+ CloseHandle(pi.hThread);child=pi.hProcess;running=true;stopAt=0;buttons(true);ShowWindow(launcher,SW_MINIMIZE);
+}
+static void monitorWorker(){
+ if(!child)return;
+ const auto now=GetTickCount64();
+ LONG a=InterlockedCompareExchange(&shared->seq,0,0);
+ if(!(a&1)){wchar_t buf[512]{};memcpy(buf,shared->text,sizeof buf);buf[511]=0;LONG b=InterlockedCompareExchange(&shared->seq,0,0);if(a==b&&buf[0])SetWindowTextW(label,buf);}
+ DWORD exit=0;GetExitCodeProcess(child,&exit);
+ if(WaitForSingleObject(child,0)==WAIT_OBJECT_0){if(exit)SetWindowTextW(label,(L"FG worker exited: "+std::to_wstring(exit)).c_str());closeWorker();if(closing)DestroyWindow(launcher);else ShowWindow(launcher,SW_RESTORE);return;}
+ const auto last=static_cast<ULONGLONG>(InterlockedCompareExchange64(&shared->heartbeat,0,0));
+ LONG phase=InterlockedCompareExchange(&shared->phase,0,0);
+ const bool stalled=now-last>(phase<=3||phase==5?12000ULL:2000ULL);
+ if((stopAt&&now-stopAt>2000)||stalled){
+  // Terminate only the process handle created by this launcher, never the game.
+  if(TerminateProcess(child,1)){SetWindowTextW(label,stalled?(L"FG stopped: worker stalled at stage "+std::to_wstring(phase)).c_str():L"FG worker stopped after timeout.");closeWorker();if(closing)DestroyWindow(launcher);else ShowWindow(launcher,SW_RESTORE);}
+ }
+}
+static int childMain(const wchar_t* args){
+ unsigned long long hwndValue=0;unsigned long pid=0,parent=0;wchar_t name[128]{};
+ if(swscanf_s(args,L"--worker %llu %lu %lu %127ls",&hwndValue,&pid,&parent,name,unsigned(_countof(name)))!=4)return 2;
+ mapping=OpenFileMappingW(FILE_MAP_ALL_ACCESS,FALSE,name);if(!mapping)return 3;
+ shared=static_cast<SharedStatus*>(MapViewOfFile(mapping,FILE_MAP_ALL_ACCESS,0,0,sizeof(SharedStatus)));if(!shared){CloseHandle(mapping);return 4;}
+ HANDLE parentHandle=OpenProcess(SYNCHRONIZE,FALSE,parent);if(!parentHandle)return 5;
+ HWND target=reinterpret_cast<HWND>(static_cast<uintptr_t>(hwndValue));DWORD actual=0;GetWindowThreadProcessId(target,&actual);if(actual!=pid)return 6;
+ running=true;
+ std::atomic<bool> finished{false};
+ std::thread watcher([&]{while(!finished){if(WaitForSingleObject(parentHandle,20)==WAIT_OBJECT_0)ExitProcess(7);if(InterlockedCompareExchange(&shared->stop,0,0))running=false;}});
+ run({target,pid,L""});finished=true;watcher.join();CloseHandle(parentHandle);UnmapViewOfFile(shared);CloseHandle(mapping);return 0;
+}
 static LRESULT CALLBACK mainProc(HWND hwnd,UINT m,WPARAM w,LPARAM l){
  switch(m){
  case WM_CREATE:launcher=hwnd;control(hwnd,L"STATIC",L"FG320 | NvFBC PID + CUDA NvOFA + D3D11",0,16,15,510,24,0);
   combo=control(hwnd,L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL|WS_TABSTOP,16,48,410,250,1);refreshButton=control(hwnd,L"BUTTON",L"Refresh",BS_PUSHBUTTON,438,47,90,27,2);
   control(hwnd,L"STATIC",L"Dynamic target: 320 Hz   |   Extrapolation only",0,16,90,500,24,0);
   startButton=control(hwnd,L"BUTTON",L"Start",BS_PUSHBUTTON,16,122,120,33,3);stopButton=control(hwnd,L"BUTTON",L"Stop / F10",BS_PUSHBUTTON,148,122,120,33,4);
-  label=control(hwnd,L"STATIC",L"Select a game window.",0,16,170,510,90,5);buttons(false);refresh();if(!RegisterHotKey(hwnd,1,MOD_NOREPEAT,VK_F10))SetWindowTextW(label,L"F10 unavailable. Stop from launcher.");return 0;
- case WM_COMMAND:switch(LOWORD(w)){case 2:refresh();break;case 3:{if(running)break;auto i=SendMessageW(combo,CB_GETCURSEL,0,0);if(i<0||size_t(i)>=targets.size())break;if(engine.joinable())engine.join();Target t=targets[size_t(i)];running=true;buttons(true);engine=std::thread(run,t);ShowWindow(hwnd,SW_MINIMIZE);break;}case 4:running=false;break;}return 0;
- case WM_HOTKEY:if(w==1)running=false;return 0;
+  label=control(hwnd,L"STATIC",L"Select a game window.",0,16,170,510,90,5);buttons(false);refresh();SetTimer(hwnd,1,100,nullptr);if(!RegisterHotKey(hwnd,1,MOD_NOREPEAT,VK_F10))SetWindowTextW(label,L"F10 unavailable. Stop from launcher.");return 0;
+ case WM_COMMAND:switch(LOWORD(w)){case 2:refresh();break;case 3:{if(child)break;auto i=SendMessageW(combo,CB_GETCURSEL,0,0);if(i<0||size_t(i)>=targets.size())break;try{launchWorker(targets[size_t(i)]);}catch(const std::exception& e){std::string x=e.what();closeWorker();SetWindowTextW(label,std::wstring(x.begin(),x.end()).c_str());}break;}case 4:requestStop();break;}return 0;
+ case WM_HOTKEY:if(w==1)requestStop();return 0;
+ case WM_TIMER:monitorWorker();return 0;
  case statusMsg:{std::unique_ptr<std::wstring> s(reinterpret_cast<std::wstring*>(l));SetWindowTextW(label,s->c_str());return 0;}
- case doneMsg:if(engine.joinable())engine.join();buttons(false);ShowWindow(hwnd,SW_RESTORE);return 0;
- case WM_CLOSE:running=false;if(engine.joinable())engine.join();DestroyWindow(hwnd);return 0;
- case WM_DESTROY:UnregisterHotKey(hwnd,1);PostQuitMessage(0);return 0;
+ case WM_CLOSE:if(child){closing=true;requestStop();}else DestroyWindow(hwnd);return 0;
+ case WM_DESTROY:KillTimer(hwnd,1);UnregisterHotKey(hwnd,1);PostQuitMessage(0);return 0;
  }return DefWindowProcW(hwnd,m,w,l);
 }
-int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR,int show){SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);WNDCLASSW c{};c.hInstance=h;c.lpfnWndProc=overlayProc;c.lpszClassName=L"FG320Overlay";c.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&c);c.lpfnWndProc=mainProc;c.lpszClassName=L"FG320Launcher";c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,L"FG320",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,565,315,nullptr,nullptr,h,nullptr);if(!w)return 1;ShowWindow(w,show);MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;}
+int WINAPI wWinMain(HINSTANCE h,HINSTANCE,LPWSTR args,int show){SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);WNDCLASSW c{};c.hInstance=h;c.lpfnWndProc=overlayProc;c.lpszClassName=L"FG320Overlay";c.hCursor=LoadCursor(nullptr,IDC_ARROW);RegisterClassW(&c);if(wcsncmp(args,L"--worker ",9)==0)return childMain(args);c.lpfnWndProc=mainProc;c.lpszClassName=L"FG320Launcher";c.hbrBackground=(HBRUSH)(COLOR_WINDOW+1);RegisterClassW(&c);HWND w=CreateWindowW(c.lpszClassName,L"FG320",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,565,315,nullptr,nullptr,h,nullptr);if(!w)return 1;ShowWindow(w,show);MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}return 0;}
