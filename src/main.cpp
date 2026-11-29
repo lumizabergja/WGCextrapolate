@@ -30,7 +30,7 @@
 #include <nvOpticalFlowD3D11.h>
 #include <d3d11_4.h>
 #include <climits>
-#include "warp_presenter.h"
+#include "late_mouse.h"
 #include "wgc_capture.h"
 #include "late_input.h"
 
@@ -173,7 +173,6 @@ struct OverlayWindow {
 };
 
 struct DxDevices {
-    fgwarp::Presenter warp;
     ComPtr<ID3D11Device> dev11;
     ComPtr<ID3D11DeviceContext> ctx11;
     ComPtr<IDXGISwapChain1> swap;
@@ -184,8 +183,7 @@ struct DxDevices {
     ComPtr<ID3D11Texture2D> backBuffer;
     ComPtr<ID3D11RenderTargetView> rtv;
     ComPtr<ID3D11VertexShader> vs;
-    ComPtr<ID3D11PixelShader> ps,realPS;
-    ComPtr<ID3D11VertexShader> realVS;
+    ComPtr<ID3D11PixelShader> ps;
     ComPtr<ID3D11SamplerState> sampler;
     ComPtr<ID3D11Buffer> constants;
     // A WGC frame lease owns the original surface until GPU retirement.
@@ -306,7 +304,6 @@ struct DxDevices {
         if(!frameReady)throw Error("Swapchain frame latency waitable object unavailable");
         Check(swap->GetBuffer(0,IID_PPV_ARGS(&backBuffer)),"GetBuffer");
         Check(dev11->CreateRenderTargetView(backBuffer.Get(),nullptr,&rtv),"CreateRenderTargetView");
-        warp.open(dev11.Get(),ctx11.Get(),screenW,screenH,srcW,srcH);
         // Fullscreen triangle: PS renders input or extrapolated source directly into the swapchain RTV.
         // Port of the uploaded FG-Fast-Crosshair extrapolator.h HLSL; see PROVENANCE.md.
         static const char* shader=R"HLSL(
@@ -357,7 +354,10 @@ V VS(uint id:SV_VertexID){
             float error=score(candidates[j].zw)+(j==0?0.:.012);
             if(error<best){best=error;o.cam=candidates[j];o.valid=1;}
         }}
-        if(best>.21)o.valid=0;
+        // Do not assume mouse-driven camera in arbitrary games: require historical
+        // image correspondence to beat the unwarped hypothesis.
+        float zeroError=score(float2(0,0));
+        if(best>.21 || length(o.cam.zw)<.001 || best+.002>=zeroError)o.valid=0;
     }
     return o;
 }
@@ -407,38 +407,47 @@ float protectAt(float2 uv,float2 historical,bool hasFlow){
     float2 v=0;if(hasFlow)v=flow(uv);
     return screenLayer(uv,currentFrame.SampleLevel(samp,uv,0).rgb,historical,v,hasFlow);
 }
-struct Rendered {float4 color:SV_Target0;float mask:SV_Target1;};
-Rendered PS(V i){
+// Inverse reprojection in the same shader as optical-flow extrapolation.
+// Separate camera motion measured between the previous and current frame
+// from local residual motion, then add the latest measured/predicted camera input.
+float4 PS(V i):SV_Target{
     float2 uv=i.uv;
     float4 base=currentFrame.SampleLevel(samp,uv,0);
-    Rendered o;o.color=base;o.mask=1-centerMask(uv);
     bool hasFlow=flowActive>.5&&horizon>0.00001&&i.scene<=.9;
     float2 v=0;if(hasFlow)v=flow(uv);
     float2 q=uv+horizon*v;
-    if(hasFlow)o.color=lerp(base,flowPixel(q,v,base),centerMask(uv));
-    // Camera transforms below are correspondence tests ONLY; no late pixel reprojection.
-    if(i.valid>.5&&i.scene<=.9){
-        float2 historical=i.cam.zw;
-        float layer=screenLayer(uv,base.rgb,historical,v,hasFlow);
-        // Include the predicted source location, and expand a few pixels around boundaries.
-        if(hasFlow&&any(q!=uv)&&fade(q)>0)layer=max(layer,protectAt(q,historical,true));
-        float2 dx=float2(2.0*motionInv.x,0),dy=float2(0,2.0*motionInv.y);
-        // Neighbor weights cannot exceed .80. Skip taps once they cannot affect the result.
-        [branch] if(layer<.80){
-        float neighbors=max(max(protectAt(uv+dx,historical,hasFlow),protectAt(uv-dx,historical,hasFlow)),
-                            max(protectAt(uv+dy,historical,hasFlow),protectAt(uv-dy,historical,hasFlow)));
-        layer=max(layer,neighbors*.80);
-        }
-        // Strong stationary correspondence should keep sharp HUD pixels at source position;
-        // moving foreground retains local optical-flow extrapolation.
-        if(hasFlow){
-            float same=diff(base.rgb,previousFrame.SampleLevel(samp,uv,0).rgb);
-            float still=(1-smoothstep(.025,.09,same))*(1-smoothstep(.0008,.004,length(v)));
-            o.color=lerp(o.color,base,saturate(layer*still));
-        }
-        o.mask=max(o.mask,smoothstep(.20,.65,layer));
+    float4 ordinary=base;
+    if(hasFlow)ordinary=flowPixel(q,v,base);
+    if(i.valid<=.5||i.scene>.9)return lerp(base,ordinary,centerMask(uv));
+    float2 historical=bounded(i.cam.zw);
+    float2 desired=bounded(i.cam.xy);
+    float layer=screenLayer(uv,base.rgb,historical,v,hasFlow);
+    float2 cameraSource=cameraUV(uv,desired);
+    float2 predicted=cameraSource;
+    if(hasFlow){
+        // Backward-flow camera component at current-frame coordinates.
+        float2 expected=cameraUV(uv,historical)-uv;
+        float2 residual=v-expected;
+        if(length(v)<=maxMotion && length(residual)<=maxMotion)
+            predicted+=horizon*residual;
     }
-    return o;
+    if(any(predicted<0)||any(predicted>1))return lerp(base,ordinary,centerMask(uv));
+    float4 result=currentFrame.SampleLevel(samp,predicted,0);
+    float confidence=fade(predicted);
+    if(hasFlow){
+        float2 observed=flow(predicted);
+        float2 old=predicted+observed;
+        if(any(old<0)||any(old>1)||length(observed)>maxMotion)confidence=0;
+        else {
+            float mismatch=diff(result.rgb,previousFrame.SampleLevel(samp,old,0).rgb);
+            confidence*=1-smoothstep(.06,.24,mismatch);
+        }
+    }
+    // Protect stable screen-space layers and fall back to the ordinary
+    // motion prediction at occlusions; center protection is independent.
+    float4 predictedColor=lerp(ordinary,result,confidence);
+    predictedColor=lerp(predictedColor,ordinary,smoothstep(.20,.75,layer));
+    return lerp(base,predictedColor,centerMask(uv));
 }
 )HLSL";
         ComPtr<ID3DBlob> vsBlob,psBlob,errs;
@@ -448,21 +457,6 @@ Rendered PS(V i){
         errs.Reset();hr=D3DCompile(shader,strlen(shader),"FG",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&psBlob,&errs);
         if(FAILED(hr))throw Error(errs?std::string((char*)errs->GetBufferPointer(),errs->GetBufferSize()):"PS compile",hr);
         Check(dev11->CreatePixelShader(psBlob->GetBufferPointer(),psBlob->GetBufferSize(),nullptr,&ps),"PixelShader");
-        static const char* realShader=R"HLSL(
-Texture2D<float4> src:register(t0);
-Texture2D<float4> unwarped:register(t1);
-Texture2D<float> protection:register(t2);
-SamplerState s:register(s0);
-struct V{float4 pos:SV_Position;float2 uv:TEXCOORD0;};
-V VS(uint id:SV_VertexID){V v;float2 p=float2(id==2?3.0:-1.0,id==1?3.0:-1.0);v.pos=float4(p,0,1);v.uv=float2((p.x+1)*.5,1-(p.y+1)*.5);return v;}
-float4 PS(V v):SV_Target{float a=protection.SampleLevel(s,v.uv,0);return lerp(src.SampleLevel(s,v.uv,0),unwarped.SampleLevel(s,v.uv,0),a);}
-)HLSL";
-        vsBlob.Reset();psBlob.Reset();errs.Reset();
-        Check(D3DCompile(realShader,strlen(realShader),"FG real",nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vsBlob,&errs),"Compile real VS");
-        Check(dev11->CreateVertexShader(vsBlob->GetBufferPointer(),vsBlob->GetBufferSize(),nullptr,&realVS),"Real VS");
-        errs.Reset();
-        Check(D3DCompile(realShader,strlen(realShader),"FG real",nullptr,nullptr,"PS","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&psBlob,&errs),"Compile real PS");
-        Check(dev11->CreatePixelShader(psBlob->GetBufferPointer(),psBlob->GetBufferSize(),nullptr,&realPS),"Real PS");
         D3D11_SAMPLER_DESC sd{};sd.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sd.AddressU=sd.AddressV=sd.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sd.MaxLOD=D3D11_FLOAT32_MAX;
         Check(dev11->CreateSamplerState(&sd,&sampler),"Sampler");
@@ -510,9 +504,7 @@ float4 PS(V v):SV_Target{float a=protection.SampleLevel(s,v.uv,0);return lerp(sr
     void Draw(UINT current,UINT previous,ID3D11ShaderResourceView* rawFlow,
               float horizon,int grid,ID3D11Fence* motionReadFence,UINT64 motionReadValue,
               const LateMouse::Set& camera,LateMouse& mouse,LONGLONG prevStamp,LONGLONG curStamp,double ticksPerMs,double lead){
-        const bool enableWarp=g_lateInput.load(std::memory_order_relaxed);
-        const auto pose=enableWarp?mouse.sourcePose(prevStamp,curStamp,rawFlow?horizon:0.,ticksPerMs):LateMouse::Pose{};
-        const bool useWarp=enableWarp&&pose.valid;
+        const bool enablePrediction=g_lateInput.load(std::memory_order_relaxed);
         ID3D11ShaderResourceView* views[3]{frameSRV[current].Get(),rawFlow,frameSRV[previous].Get()};
         // Optical flow and extrapolation use the captured client resolution;
         // presentation covers the full monitor, with no selectable letterboxing.
@@ -523,12 +515,21 @@ float4 PS(V v):SV_Target{float a=protection.SampleLevel(s,v.uv,0);return lerp(sr
               float(g_centerRadiusPx.load(std::memory_order_relaxed)),
               float(g_centerFeatherPx.load(std::memory_order_relaxed)),
               float(screenW),float(screenH),.75f*float(srcW)/float(srcH),.75f,current!=previous?1.f:0.f,0.f,{},{}};
-        for(unsigned j=0;j<3;++j){p.candidates[j][0]=camera[j].actual.x;p.candidates[j][1]=camera[j].actual.y;p.candidates[j][2]=camera[j].historical.x;p.candidates[j][3]=camera[j].historical.y;p.validCamera[j]=camera[j].valid?1.f:0.f;}
+        // Latch input after all other CPU-side setup; no extra render pass.
+        LateMouse::Set latest=camera;
+        if(enablePrediction&&prevStamp>0&&curStamp>prevStamp){
+            LARGE_INTEGER qpc{};QueryPerformanceCounter(&qpc);
+            latest=mouse.sample(prevStamp,curStamp,qpc.QuadPart,horizon,ticksPerMs,lead);
+        }
+        for(unsigned j=0;j<3;++j){
+            p.candidates[j][0]=latest[j].actual.x;p.candidates[j][1]=latest[j].actual.y;
+            p.candidates[j][2]=latest[j].historical.x;p.candidates[j][3]=latest[j].historical.y;
+            p.validCamera[j]=enablePrediction&&latest[j].valid?1.f:0.f;
+        }
         ctx11->UpdateSubresource(constants.Get(),0,nullptr,&p,0,0);
         D3D11_VIEWPORT vp{0,0,float(screenW),float(screenH),0,1};
         ctx11->RSSetViewports(1,&vp);
-        ID3D11RenderTargetView* targets[2]{useWarp?warp.inputRTV.Get():rtv.Get(),warp.maskRTV.Get()};
-        ctx11->OMSetRenderTargets(useWarp?2:1,targets,nullptr);
+        ctx11->OMSetRenderTargets(1,rtv.GetAddressOf(),nullptr);
         ctx11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         ctx11->VSSetShader(vs.Get(),nullptr,0);ctx11->PSSetShader(ps.Get(),nullptr,0);
         ctx11->PSSetConstantBuffers(0,1,constants.GetAddressOf());
@@ -543,22 +544,6 @@ float4 PS(V v):SV_Target{float a=protection.SampleLevel(s,v.uv,0);return lerp(sr
         ctx11->VSSetShaderResources(0,3,nullViews);
         // Retire the motion SRV after its final shader read, before Present submits the batch.
         if(motionReadFence)Check(fenceContext->Signal(motionReadFence,motionReadValue),"Signal motion shader read completion");
-        if(useWarp){
-            warp.evaluate(pose,[&](const LateMouse::Pose& src){
-                return mouse.targetDelta(src,ticksPerMs,lead);
-            });
-            // NGX has cleared context state. Composite protected pixels in the final draw,
-            // even if the experimental NGX NoWarpMask parameter is ignored.
-            ctx11->RSSetViewports(1,&vp);
-            ctx11->OMSetRenderTargets(1,rtv.GetAddressOf(),nullptr);
-            ctx11->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx11->VSSetShader(realVS.Get(),nullptr,0);ctx11->PSSetShader(realPS.Get(),nullptr,0);
-            ctx11->PSSetSamplers(0,1,sampler.GetAddressOf());
-            ID3D11ShaderResourceView* outputs[3]{warp.outputSRV.Get(),warp.colorSRV.Get(),warp.maskSRV.Get()};
-            ctx11->PSSetShaderResources(0,3,outputs);
-            ctx11->Draw(3,0);
-            ctx11->PSSetShaderResources(0,3,nullViews);
-        }
         Present();
     }
     void Present(){
@@ -763,7 +748,7 @@ SessionOutcome EngineSession(const Game& game,const TrackedGame& tracked){
         LateMouse mouse(game.pid);
         DxDevices dx;dx.Init(overlay.hwnd,item,sourceW,sourceH,overlay.width,overlay.height);
         if(session)lstrcpynW(session->stage,L"GPU capture and presentation",96);
-        Status(L"Running - WGC NGX Predict3");
+        Status(L"Running - predictive single-pass");
 
         constexpr int ofGrid=kOpticalFlowGrid;
         Flow11 flow;flow.Init(dx,ofGrid);
@@ -1157,7 +1142,7 @@ LRESULT CALLBACK ControlProc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
             218,247,100,27,hwnd,reinterpret_cast<HMENU>(static_cast<INT_PTR>(kDynamicTarget)),nullptr,nullptr);
         StyleControl(g_dynamicTarget);
         SendMessageW(g_dynamicTarget,EM_SETLIMITTEXT,4,0);
-        HWND lateCheck=CreateWindowW(L"BUTTON",L"NGX Frame Warp + Predict3 + Auto HUD",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+        HWND lateCheck=CreateWindowW(L"BUTTON",L"Input-aware prediction + auto HUD",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
             36,278,490,27,hwnd,reinterpret_cast<HMENU>(121),nullptr,nullptr);
         StyleControl(lateCheck);CheckDlgButton(hwnd,121,BST_CHECKED);
         g_start=CreateWindowW(L"BUTTON",L"Start",WS_CHILD|WS_VISIBLE|BS_OWNERDRAW,
