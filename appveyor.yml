@@ -5,6 +5,7 @@ configuration: Release
 clone_depth: 1
 install:
   - cmd: python reconstruct.py
+  - cmd: python restore_original.py
 build_script:
   - cmd: cmake -S source -B build -G "Visual Studio 17 2022" -A x64
   - cmd: cmake --build build --config Release --parallel
@@ -15,8 +16,8 @@ build_script:
       Copy-Item build/Release/FrameGen.exe package/
       Copy-Item build/Release/shaders package/ -Recurse
       Copy-Item source/README.md package/
-      Compress-Archive -Path package/* -DestinationPath NvFBC-FrameGen-WindowUI-Windows-x64.zip -Force
+      Compress-Archive -Path package/* -DestinationPath NvFBC-FrameGen-Original-Windows-x64.zip -Force
 artifacts:
-  - path: NvFBC-FrameGen-WindowUI-Windows-x64.zip
+  - path: NvFBC-FrameGen-Original-Windows-x64.zip
     name: ReadyToRun
 test: off
