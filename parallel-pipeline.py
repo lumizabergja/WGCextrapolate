@@ -83,9 +83,10 @@ edit('src/cuda_pipeline.h',[
  ('        return cu.complete(state.lastDisplayRead);',
   '        return cu.complete(state.lastDisplayRead)&&cu.complete(state.lastGeneratedRead)&&cu.complete(state.lumaReady);'),
  ('        if(direct&&stageForFlow)PrestageNative(current);\n        if(!direct)cu.launch(renderKernel,displayStream,target.width,target.height,args);',
-  '''        if(direct&&stageForFlow){
-            PrestageNative(current);
-            // The raw color ownership handoff must follow the luma reader.
+  '''        if(direct){
+            if(stageForFlow)PrestageNative(current);
+            // Even if the user toggled FG Off since early preparation, the
+            // raw color ownership handoff must follow the luma reader.
             if(state.stagedSequence==capture.frames[current].sequence)
                 cu.check(cu.waitEvent(displayStream,state.lumaReady,0),"Order Vulkan raw ownership after luma");
         }
