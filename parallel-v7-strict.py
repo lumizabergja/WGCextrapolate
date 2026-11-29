@@ -81,7 +81,7 @@ edit('src/vulkan_presenter.h',[
 edit('src/main.cpp',[
  ('        double pacingReportAt=0.;',
   '''        double pacingReportAt=0.;
-        bool strictArmed=false;
+        bool strictArmed=false,strictJustArmed=false;
         double strictWarmupAt=0.;
         const char* strictBlock="startup: awaiting fresh capture and flow";
         auto strictError=[&](const char* reason,int hz,double elapsedMs){
@@ -156,15 +156,17 @@ edit('src/main.cpp',[
                     strictBlock="Vulkan draw / present";'''),
  ('                    if(mode==0){\n                        ++pacingSubmitted;',
   '''                    if(mode==0){
-                        if(!realFramePending||factor<=1)strictArmed=true;
-                        ++pacingSubmitted;'''),
+                        const bool armAfterThisSubmission=!realFramePending||factor<=1;
+                        ++pacingSubmitted;
+                        if(armAfterThisSubmission&&!strictArmed){strictArmed=true;strictJustArmed=true;}'''),
  ('                        dynamicMissedSlots+=advance.missed;',
   '''                        // Startup slots are not claimed as steady-state
                         // output. After arming, any full missed slot is fatal.
-                        if(strictArmed&&advance.missed)
+                        if(strictArmed&&!strictJustArmed&&advance.missed)
                             strictError("Vulkan draw / present exceeded a full slot",target,
                                 double(advance.missed)*step*1000.);
-                        dynamicMissedSlots+=advance.missed;
+                        dynamicMissedSlots+=strictJustArmed?0:advance.missed;
+                        strictJustArmed=false;
                         strictBlock="awaiting next fresh frame";'''),
 ])
 # No automatic capture recreation after an invalidated source session.
