@@ -68,10 +68,10 @@ struct FbcGrab{DWORD version,flags;CUdeviceptr buffer;FbcInfo* info;DWORD waitMs
 static_assert(sizeof(FbcStatus)==512 && sizeof(FbcCreate)==512 && sizeof(FbcInfo)==108 && sizeof(FbcSetup)==512 && sizeof(FbcGrab)==512,"NvFBC x64 ABI");
 struct Frame {CUdeviceptr pixels{};UINT w{},h{},pitch{};Clock::time_point stamp{};uint64_t id{};int state{};};
 struct Capture{
- Cuda& cu; Library lib{L"NvFBC64.dll"}; void* obj{}; CUcontext ctx{}; DWORD capacity{},pid{};
+ Cuda& cu; Library lib{L"NvFBC64.dll"}; void* obj{}; CUcontext ctx{}; DWORD capacity{},pid{}; std::atomic<uint64_t> grabbed{0};
  using Grab=int(WINAPI*)(void*,FbcGrab*); using Release=int(WINAPI*)(void*);
  Grab grab{};Release release{};
- std::array<Frame,3> slots{};std::mutex mutex;std::atomic<bool> alive{false};std::thread producer;std::string failure;uint64_t seq=0;
+ std::array<Frame,4> slots{};std::mutex mutex;std::atomic<bool> alive{false};std::thread producer;std::string failure;uint64_t seq=0;
  explicit Capture(Cuda& c):cu(c){}
  void init(DWORD target){
   pid=target;struct PidStatus{DWORD version,reserved[2],flags,tail[44];};
@@ -95,7 +95,7 @@ struct Capture{
   if(r)err("NvFBC CUDA grab",r);
   if(!i.width||!i.height||i.sourcePid!=pid)return false;
   if(i.width>16384||i.height>16384||i.pitch<i.width||uint64_t(i.pitch)*4*(i.height-1)+uint64_t(i.width)*4>capacity)err("Invalid capture dimensions/pitch");
-  f.w=i.width;f.h=i.height;f.pitch=i.pitch;f.stamp=Clock::now();f.id=++seq;return true;
+  f.w=i.width;f.h=i.height;f.pitch=i.pitch;f.stamp=Clock::now();f.id=++seq;grabbed.fetch_add(1,std::memory_order_relaxed);return true;
  }
  void begin(HWND target){
   alive=true;producer=std::thread([this,target]{
@@ -103,8 +103,8 @@ struct Capture{
     while(alive&&running){
      if(!IsWindow(target))break;
      DWORD fg=0;GetWindowThreadProcessId(GetForegroundWindow(),&fg);if(fg!=pid){last=Clock::now();Sleep(2);continue;}
-     int idx=-1;{std::lock_guard<std::mutex> l(mutex);for(int j=0;j<3;j++)if(slots[j].state==0){idx=j;break;}
-      if(idx<0)for(int j=0;j<3;j++)if(slots[j].state==1&&(idx<0||slots[j].id<slots[idx].id))idx=j;
+     int idx=-1;{std::lock_guard<std::mutex> l(mutex);for(int j=0;j<int(slots.size());j++)if(slots[j].state==0){idx=j;break;}
+      if(idx<0)for(int j=0;j<int(slots.size());j++)if(slots[j].state==1&&(idx<0||slots[j].id<slots[idx].id))idx=j;
       if(idx>=0)slots[idx].state=2;}
      if(idx<0){Sleep(0);continue;}
      bool ok=capture(slots[idx]);{std::lock_guard<std::mutex> l(mutex);slots[idx].state=ok?1:0;}
@@ -115,8 +115,8 @@ struct Capture{
   });
  }
  int take(){std::lock_guard<std::mutex> l(mutex);if(!failure.empty())throw std::runtime_error(failure);int best=-1;
-  for(int j=0;j<3;j++)if(slots[j].state==1&&(best<0||slots[j].id>slots[best].id))best=j;
-  if(best>=0){for(int j=0;j<3;j++)if(slots[j].state==1)slots[j].state=0;slots[best].state=3;}return best;
+  for(int j=0;j<int(slots.size());j++)if(slots[j].state==1&&(best<0||slots[j].id>slots[best].id))best=j;
+  if(best>=0){for(int j=0;j<int(slots.size());j++)if(slots[j].state==1)slots[j].state=0;slots[best].state=3;}return best;
  }
  void put(int i){std::lock_guard<std::mutex> l(mutex);slots[i].state=0;}
  ~Capture(){alive=false;if(producer.joinable())producer.join();if(ctx){cu.setCtx(ctx);for(auto& f:slots)if(f.pixels)cu.free(f.pixels);}if(obj&&release)release(obj);}
@@ -190,7 +190,7 @@ struct Presenter{
 };
 struct Flow{
  Cuda& cu;Library lib{L"nvofapi64.dll"};NV_OF_CUDA_API_FUNCTION_LIST api{};NvOFHandle handle{};std::array<NvOFGPUBufferHandle,2> inputs{};NvOFGPUBufferHandle output{};
- CUstream in{},out{};CUevent complete{};UINT w{},h{},fw{},fh{};int prev=-1;bool pending=false,available=false;uint64_t pairId=0,stagedId=0;Clock::time_point stagedTime{},pairPrev{},pairNow{};
+ CUstream in{},out{};CUevent complete{};UINT w{},h{},fw{},fh{};int prev=-1;uint64_t stagedId=0;Clock::time_point stagedTime{};
  explicit Flow(Cuda& c):cu(c){}
  void init(CUcontext ctx,UINT x,UINT y){
   w=x;h=y;fw=(x+3)/4;fh=(y+3)/4;ofck(lib.get<decltype(&NvOFAPICreateInstanceCuda)>("NvOFAPICreateInstanceCuda")(NV_OF_API_VERSION,&api),"NvOFA API");
@@ -200,18 +200,27 @@ struct Flow{
   b.width=fw;b.height=fh;b.bufferUsage=NV_OF_BUFFER_USAGE_OUTPUT;b.bufferFormat=NV_OF_BUFFER_FORMAT_SHORT2;ofck(api.nvOFCreateGPUBufferCuda(handle,&b,NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,&output),"NvOFA vectors");
  }
  size_t pitch(NvOFGPUBufferHandle b){NV_OF_CUDA_BUFFER_STRIDE_INFO s{};ofck(api.nvOFGPUBufferGetStrideInfo(b,&s),"NvOFA stride");if(!s.numPlanes)err("NvOFA empty stride");return s.strideInfo[0].strideXInBytes;}
- void poll(){if(!pending)return;auto r=cu.query(complete);if(r==CUDA_ERROR_NOT_READY)return;ck(r,"NvOFA completion");pending=false;available=true;}
- void reset(){if(!pending){prev=-1;available=false;stagedId=0;}}
- void update(const Frame& f,Texture& color,Texture& motion){
-  poll();color.upload(f.pixels,size_t(f.pitch)*4,size_t(w)*4,h,in);
+ // Called only by the independent GPU processing worker.
+ // Publish the color before submitting optical flow, allowing real-frame
+ // presentation while the exact matching motion field is still in flight.
+ int stage(const Frame& f,Texture& color){
   int next=prev<0?0:1-prev;
-  if(!pending){CUDA_MEMCPY2D c{};c.srcMemoryType=CU_MEMORYTYPE_DEVICE;c.srcDevice=f.pixels;c.srcPitch=size_t(f.pitch)*4;c.dstMemoryType=CU_MEMORYTYPE_DEVICE;c.dstDevice=api.nvOFGPUBufferGetCUdeviceptr(inputs[next]);c.dstPitch=pitch(inputs[next]);c.WidthInBytes=size_t(w)*4;c.Height=h;ck(cu.copy(&c,in),"NvOFA input GPU transfer");}
-  ck(cu.sync(in),"Finish source transfer"); // raw capture slot may now be reused
-  if(pending)return;
-  available=false;
-  if(prev>=0){NV_OF_EXECUTE_INPUT_PARAMS i{};i.inputFrame=inputs[next];i.referenceFrame=inputs[prev];i.disableTemporalHints=(stagedId+1==f.id&&f.stamp-stagedTime<std::chrono::milliseconds(100))?NV_OF_FALSE:NV_OF_TRUE;NV_OF_EXECUTE_OUTPUT_PARAMS o{};o.outputBuffer=output;
-   ofck(api.nvOFExecute(handle,&i,&o),"NvOFA backward flow");motion.upload(api.nvOFGPUBufferGetCUdeviceptr(output),pitch(output),size_t(fw)*4,fh,out);ck(cu.record(complete,out),"Publish motion completion");pairId=f.id;pairPrev=stagedTime;pairNow=f.stamp;pending=true;
-  }prev=next;stagedId=f.id;stagedTime=f.stamp;
+  color.upload(f.pixels,size_t(f.pitch)*4,size_t(w)*4,h,in);
+  CUDA_MEMCPY2D c{};c.srcMemoryType=CU_MEMORYTYPE_DEVICE;c.srcDevice=f.pixels;c.srcPitch=size_t(f.pitch)*4;c.dstMemoryType=CU_MEMORYTYPE_DEVICE;c.dstDevice=api.nvOFGPUBufferGetCUdeviceptr(inputs[next]);c.dstPitch=pitch(inputs[next]);c.WidthInBytes=size_t(w)*4;c.Height=h;
+  ck(cu.copy(&c,in),"NvOFA input GPU transfer");
+  ck(cu.sync(in),"Finish GPU source transfer");
+  return next;
+ }
+ double calculate(const Frame& f,int next,Texture& motion){
+  double dt=prev<0?0:std::chrono::duration<double>(f.stamp-stagedTime).count();
+  if(dt>0.0005&&dt<0.100){
+   NV_OF_EXECUTE_INPUT_PARAMS i{};i.inputFrame=inputs[next];i.referenceFrame=inputs[prev];i.disableTemporalHints=(stagedId+1==f.id)?NV_OF_FALSE:NV_OF_TRUE;
+   NV_OF_EXECUTE_OUTPUT_PARAMS o{};o.outputBuffer=output;
+   ofck(api.nvOFExecute(handle,&i,&o),"NvOFA backward flow");
+   motion.upload(api.nvOFGPUBufferGetCUdeviceptr(output),pitch(output),size_t(fw)*4,fh,out);
+   ck(cu.sync(out),"Finish exact-pair flow transfer");
+  }else dt=0;
+  prev=next;stagedId=f.id;stagedTime=f.stamp;return dt;
  }
  ~Flow(){if(in)cu.sync(in);if(out)cu.sync(out);if(handle){for(auto b:inputs)if(b)api.nvOFDestroyGPUBufferCuda(b);if(output)api.nvOFDestroyGPUBufferCuda(output);api.nvOFDestroy(handle);}if(complete)cu.endEvent(complete);if(in)cu.endStream(in);if(out)cu.endStream(out);}
 };
@@ -221,55 +230,207 @@ struct HiResTimer {
  void wait(){LARGE_INTEGER d{};d.QuadPart=-4000;if(!SetWaitableTimer(timer,&d,0,nullptr,nullptr,FALSE))err("Set high resolution timer",GetLastError());WaitForSingleObject(timer,INFINITE);}
  ~HiResTimer(){if(timer)CloseHandle(timer);}
 };
+// A bounded pool, not a frame queue. The worker owns all CUDA operations.
+// Only the presentation thread uses the D3D11 immediate context.
+// A surface is reused only after both its worker and D3D11 retirement finish.
+struct Surface {
+ enum State {Free,Writing,Ready,Current,Retired};
+ State state=Free;
+ bool busy=false,motionReady=false,gpuDone=false;
+ std::unique_ptr<Texture> color,motion;
+ ComPtr<ID3D11Query> retired;
+ UINT w=0,h=0;
+ uint64_t id=0;
+ Clock::time_point stamp{};
+ double pairPeriod=0;
+};
+struct Snapshot {
+ int slot=-1;Texture* color=nullptr;Texture* motion=nullptr;
+ UINT w=0,h=0;uint64_t id=0;Clock::time_point stamp{};double pairPeriod=0;
+};
+struct Pipeline{
+ Cuda& cu;Capture& cap;Presenter& pr;
+ std::array<Surface,5> pool{};
+ std::mutex lock;std::thread thread;std::atomic<bool> alive{false};
+ std::atomic<uint64_t> colorsReady{0},flowsReady{0},poolDrops{0};
+ std::string failure;
+ Pipeline(Cuda& c,Capture& capture,Presenter& presenter):cu(c),cap(capture),pr(presenter){}
+ void initPool(UINT w,UINT h){
+  for(auto& x:pool){
+   x.color=std::make_unique<Texture>(cu);x.color->init(pr.dev.Get(),w,h,DXGI_FORMAT_B8G8R8A8_UNORM);
+   x.motion=std::make_unique<Texture>(cu);x.motion->init(pr.dev.Get(),(w+3)/4,(h+3)/4,DXGI_FORMAT_R16G16_SINT);
+   D3D11_QUERY_DESC d{};d.Query=D3D11_QUERY_EVENT;hr(pr.dev->CreateQuery(&d,&x.retired),"Create GPU retirement query");
+   x.w=w;x.h=h;
+  }
+ }
+ int acquire(){
+  std::lock_guard<std::mutex> g(lock);int best=-1;
+  for(int i=0;i<int(pool.size());++i)if(pool[i].state==Surface::Free){best=i;break;}
+  if(best<0)for(int i=0;i<int(pool.size());++i)if(pool[i].state==Surface::Ready&&!pool[i].busy&&(best<0||pool[i].id<pool[best].id))best=i;
+  if(best>=0){auto& x=pool[best];x.state=Surface::Writing;x.busy=true;x.motionReady=false;x.gpuDone=false;x.pairPeriod=0;}
+  return best;
+ }
+ void begin(){
+  alive=true;thread=std::thread([this]{
+   try{
+    ck(cu.setCtx(cap.ctx),"Set processing CUDA context");
+    {
+     std::unique_ptr<Flow> flow;UINT w=0,h=0;
+     while(alive&&running){
+      int raw=cap.take();
+      if(raw<0){if(!cap.alive)err("NvFBC capture stopped");Sleep(0);continue;}
+      Frame f=cap.slots[raw];
+      if(!flow){w=f.w;h=f.h;initPool(w,h);flow=std::make_unique<Flow>(cu);flow->init(cap.ctx,w,h);}
+      if(f.w!=w||f.h!=h){cap.put(raw);err("Native capture size changed; restart FG");}
+      int idx=acquire();
+      if(idx<0){cap.put(raw);++poolDrops;Sleep(0);continue;}
+      auto& x=pool[idx];
+      int next=flow->stage(f,*x.color);
+      cap.put(raw);
+      {
+       std::lock_guard<std::mutex> g(lock);
+       x.id=f.id;x.stamp=f.stamp;x.state=Surface::Ready;
+       ++colorsReady;
+      }
+      double dt=flow->calculate(f,next,*x.motion);
+      {
+       std::lock_guard<std::mutex> g(lock);
+       x.pairPeriod=dt;x.motionReady=dt>0;x.busy=false;
+       if(x.motionReady)++flowsReady;
+       if(x.state==Surface::Retired&&x.gpuDone)x.state=Surface::Free;
+      }
+     }
+    }
+   }catch(const std::exception& e){std::lock_guard<std::mutex> g(lock);failure=e.what();}
+   cu.setCtx(nullptr);alive=false;
+  });
+ }
+ // Called only by presenter. Query completion never flushes or waits for GPU.
+ void collect(){
+  for(auto& x:pool){
+   {std::lock_guard<std::mutex> g(lock);if(x.state!=Surface::Retired||x.gpuDone)continue;}
+   BOOL done=FALSE;HRESULT h=pr.dc->GetData(x.retired.Get(),&done,sizeof(done),D3D11_ASYNC_GETDATA_DONOTFLUSH);
+   hr(h,"GPU retirement query");
+   if(h==S_OK&&done){std::lock_guard<std::mutex> g(lock);x.gpuDone=true;if(!x.busy)x.state=Surface::Free;}
+  }
+ }
+ void retireLocked(int i){
+  if(i<0)return;
+  auto& x=pool[i];x.state=Surface::Retired;x.gpuDone=false;
+  pr.dc->End(x.retired.Get());
+ }
+ void releaseCurrent(int& current){
+  std::lock_guard<std::mutex> g(lock);retireLocked(current);current=-1;
+ }
+ Snapshot latest(int& current,Clock::time_point notBefore){
+  std::lock_guard<std::mutex> g(lock);
+  if(!failure.empty())throw std::runtime_error(failure);
+  int best=-1;
+  for(int i=0;i<int(pool.size());++i){
+   auto& x=pool[i];
+   if(x.state!=Surface::Ready)continue;
+   if(x.stamp<notBefore|| (current>=0&&x.id<=pool[current].id)){
+    // Not sampled by D3D; don't need a retirement query, but preserve worker ownership.
+    if(!x.busy)x.state=Surface::Free;
+    continue;
+   }
+   if(best<0||x.id>pool[best].id)best=i;
+  }
+  if(best>=0){
+   retireLocked(current);
+   current=best;pool[best].state=Surface::Current;
+   for(int i=0;i<int(pool.size());++i)if(i!=best&&pool[i].state==Surface::Ready&&!pool[i].busy&&pool[i].id<pool[best].id)pool[i].state=Surface::Free;
+  }
+  if(current<0)return {};
+  auto& x=pool[current];
+  return {current,x.color.get(),x.motionReady?x.motion.get():nullptr,x.w,x.h,x.id,x.stamp,x.pairPeriod};
+ }
+ ~Pipeline(){
+  pr.show(false);beat(8);alive=false;if(thread.joinable())thread.join();
+  pr.dc->ClearState();pr.dc->Flush();
+  // Unregistration performs the required interop cleanup on the owning CUDA context.
+ }
+};
 static void run(Target target){
  try{
   beat(1);status(L"Switch to the selected game. F10 stops FG.");
   while(running){beat(1);DWORD p=0;GetWindowThreadProcessId(GetForegroundWindow(),&p);if(p==target.pid)break;if(!IsWindow(target.wnd))err("Selected window closed");Sleep(5);}
   if(running){
    beat(2);Cuda cu;Capture cap(cu);cap.init(target.pid);beat(3);Presenter pr(cu);pr.init(target);cap.begin(target.wnd);
-   std::array<std::unique_ptr<Texture>,3> colors;std::unique_ptr<Texture> motion;std::unique_ptr<Flow> flow;
-   UINT w=0,h=0;int current=-1;uint64_t id=0,shown=0;Clock::time_point frameTime{};
-   HiResTimer pacingTimer; constexpr auto period=std::chrono::nanoseconds(3125000);
-   auto deadline=Clock::now(),report=deadline;unsigned real=0,pred=0,miss=0;
-   bool focusBefore=false;auto lastSource=Clock::now(),lastPresent=lastSource,focusStart=lastSource;
+   Pipeline pipe(cu,cap,pr);pipe.begin();
+   int current=-1;uint64_t shown=0;
+   HiResTimer pacingTimer;constexpr auto period=std::chrono::nanoseconds(3125000);
+   auto start=Clock::now(),deadline=start+period,report=start;
+   auto lastSource=start,lastPresent=start,focusStart=start;
+   uint64_t lastId=0,oldCap=0,oldColors=0,oldFlows=0,oldPoolDrops=0;
+   unsigned real=0,pred=0,missFlow=0,missDxgi=0,missLate=0;
+   bool focusBefore=false,submitted=false,hadWork=false,started=false;
    while(running&&IsWindow(target.wnd)){
-    beat(4);pr.pump();DWORD fg=0;GetWindowThreadProcessId(GetForegroundWindow(),&fg);bool focus=fg==target.pid&&!IsIconic(target.wnd);
-    if(!focus){pr.show(false);focusBefore=false;Sleep(2);continue;}
-    if(!focusBefore){deadline=Clock::now();focusStart=lastSource=lastPresent=deadline;focusBefore=true;shown=0;if(flow)flow->reset();}
-    int idx=cap.take();
-    if(idx>=0){const Frame& f=cap.slots[idx];
-     if(!flow){beat(5);w=f.w;h=f.h;for(auto& c:colors){c=std::make_unique<Texture>(cu);c->init(pr.dev.Get(),w,h,DXGI_FORMAT_B8G8R8A8_UNORM);}motion=std::make_unique<Texture>(cu);motion->init(pr.dev.Get(),(w+3)/4,(h+3)/4,DXGI_FORMAT_R16G16_SINT);flow=std::make_unique<Flow>(cu);flow->init(cap.ctx,w,h);status(L"NvFBC PID confirmed; Dynamic 320 running. F10 stops.");}
-     if(w!=f.w||h!=f.h)err("Native capture size changed; restart FG");
-     beat(6);current=(current+1)%3;flow->update(f,*colors[current],*motion);id=f.id;frameTime=f.stamp;lastSource=Clock::now();cap.put(idx);
+    beat(4);pr.pump();pipe.collect();
+    DWORD fg=0;GetWindowThreadProcessId(GetForegroundWindow(),&fg);
+    bool focus=fg==target.pid&&!IsIconic(target.wnd);
+    if(!focus){
+     if(focusBefore){pr.show(false);pipe.releaseCurrent(current);}
+     focusBefore=false;started=false;Sleep(2);continue;
     }
-    if(!cap.alive){cap.take();err("NvFBC capture stopped");}
-    if(flow)flow->poll();
+    if(!focusBefore){
+     start=Clock::now();deadline=start+period;focusStart=start-std::chrono::milliseconds(5);
+     lastSource=lastPresent=report=start;focusBefore=true;shown=lastId=0;submitted=hadWork=false;
+     real=pred=missFlow=missDxgi=missLate=0;
+     oldCap=cap.grabbed.load();oldColors=pipe.colorsReady.load();oldFlows=pipe.flowsReady.load();oldPoolDrops=pipe.poolDrops.load();
+    }
+    Snapshot f=pipe.latest(current,focusStart);
+    if(!pipe.alive){pipe.latest(current,focusStart);err("GPU processing worker stopped");}
+    if(f.id&&f.id!=lastId){lastId=f.id;lastSource=Clock::now();}
     auto now=Clock::now();
-    if(now>=deadline){auto late=(now-deadline)/period;if(late>0){miss+=static_cast<unsigned>(late);deadline+=period*late;}deadline+=period;
-     bool submitted=false;
-     if(current>=0){
-      const bool isReal=shown!=id;
-      double a=0;
-      if(!isReal&&flow->available&&flow->pairId==id&&flow->pairNow>flow->pairPrev)
-       a=std::chrono::duration<double>(now-frameTime).count()/std::chrono::duration<double>(flow->pairNow-flow->pairPrev).count();
-      const bool canPredict=!isReal&&a>0&&a<=1.25;
-      // Do not consume the auto-reset readiness signal unless there is work.
-      // Reveal a valid-source overlay before first wait; hidden swapchains may not signal.
-      if(isReal&&!pr.visible){pr.show(true);lastPresent=now;}
-      if((isReal||canPredict)&&pr.ready()){
+    if(!started&&f.color){
+     // Start a fresh cadence when the first real GPU surface is ready.
+     started=true;deadline=now+period;lastPresent=report=now;
+     real=pred=missFlow=missDxgi=missLate=0;submitted=hadWork=false;
+     pr.show(true);status(L"NvFBC PID + parallel GPU worker | Dynamic 320");
+    }
+    if(started&&now>=deadline){
+     auto skipped=(now-deadline)/period;
+     if(!submitted){if(hadWork)++missDxgi;else ++missFlow;}
+     missLate+=static_cast<unsigned>(skipped);
+     deadline+=period*(skipped+1);submitted=false;hadWork=false;
+    }
+    if(started&&!submitted&&f.color){
+     const bool isReal=shown!=f.id;
+     const double age=std::chrono::duration<double>(now-f.stamp).count();
+     const double alpha=f.pairPeriod>0?age/f.pairPeriod:0;
+     // Allow modest source jitter without unlimited extrapolation.
+     const bool canPredict=!isReal&&f.motion&&alpha>0&&alpha<=1.5&&age<=0.030;
+     if(isReal||canPredict){
+      hadWork=true;
+      // The whole 3.125ms slot is available; don't drop it just because
+      // the DXGI signal or exact matching flow arrived after its first check.
+      if(pr.ready()){
        beat(7);
-       submitted=pr.draw(*colors[current],isReal?nullptr:motion.get(),w,h,isReal?0.f:float(a));
-       if(submitted){lastPresent=Clock::now();if(isReal){shown=id;++real;}else ++pred;}
+       if(pr.draw(*f.color,isReal?nullptr:f.motion,f.w,f.h,isReal?0.f:float(alpha))){
+        submitted=true;lastPresent=Clock::now();
+        if(isReal){shown=f.id;++real;}else ++pred;
+       }
       }
      }
-     if(!submitted)++miss;
     }
-    if(now-focusStart>std::chrono::seconds(3)&&now-lastSource>std::chrono::milliseconds(300)){pr.show(false);err("NvFBC source stalled; overlay removed");}
+    now=Clock::now();
+    if(now-focusStart>std::chrono::seconds(12)&&now-lastSource>std::chrono::milliseconds(300)){pr.show(false);err("NvFBC/processing source stalled; overlay removed");}
+    if(started&&now-lastSource>std::chrono::milliseconds(300)){pr.show(false);err("Fresh source stalled; overlay removed");}
     if(pr.visible&&now-lastPresent>std::chrono::milliseconds(300)){pr.show(false);err("Presentation stalled; overlay removed");}
-    if(now-report>=std::chrono::seconds(1)){double secs=std::chrono::duration<double>(now-report).count();status(L"Submitted/s: real "+std::to_wstring(int(real/secs))+L", predicted "+std::to_wstring(int(pred/secs))+L", missed "+std::to_wstring(int(miss/secs))+L" | F10 stops");real=pred=miss=0;report=now;}
-    auto left=deadline-Clock::now();if(left>std::chrono::microseconds(800))pacingTimer.wait();else SwitchToThread();
+    if(started&&now-report>=std::chrono::seconds(1)){
+     double sec=std::chrono::duration<double>(now-report).count();
+     auto c=cap.grabbed.load(),co=pipe.colorsReady.load(),fl=pipe.flowsReady.load(),pd=pipe.poolDrops.load();
+     auto rate=[sec](uint64_t n){return std::to_wstring(int(n/sec));};
+     status(L"Submitted/s: "+rate(real)+L" real + "+rate(pred)+L" predicted | misses: flow "+rate(missFlow)+L", DXGI "+rate(missDxgi)+L", timing "+rate(missLate)+L"\nCapture "+rate(c-oldCap)+L" | GPU color "+rate(co-oldColors)+L" | flow "+rate(fl-oldFlows)+L" | pool drops "+rate(pd-oldPoolDrops)+L" | F10 stops");
+     oldCap=c;oldColors=co;oldFlows=fl;oldPoolDrops=pd;
+     real=pred=missFlow=missDxgi=missLate=0;report=now;
+    }
+    auto left=deadline-Clock::now();
+    if(!started||submitted||left>std::chrono::microseconds(800))pacingTimer.wait();else SwitchToThread();
    }
-   pr.show(false);beat(8);cap.alive=false;if(cap.producer.joinable())cap.producer.join();
+   pr.show(false);beat(8);pipe.alive=false;if(pipe.thread.joinable())pipe.thread.join();
+   cap.alive=false;if(cap.producer.joinable())cap.producer.join();
   }
   status(L"Stopped. Select a game and Start.");
  }catch(const std::exception& e){std::string s=e.what();status(L"FG error: "+std::wstring(s.begin(),s.end()));}
