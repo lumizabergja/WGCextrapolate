@@ -12,6 +12,7 @@ branches:
     - fg-v15-native-zero-copy-parallel-v4
     - fg-v15-native-zero-copy-parallel-v5
     - fg-v15-native-zero-copy-parallel-v6-gffe-pacing
+    - fg-v15-native-zero-copy-parallel-v7-continuous
 clone_depth: 1
 install:
   - ps: .\ci-setup.ps1
