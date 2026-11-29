@@ -1,7 +1,7 @@
 name: FG live native NGX Windows build
 on:
   push:
-    branches: [fg-v15-cuda-vulkan-native-latewarp]
+    branches: [fg-v15-cuda-vulkan-native-latewarp, fg-v15-native-zero-copy-latency]
   workflow_dispatch:
 permissions:
   contents: read

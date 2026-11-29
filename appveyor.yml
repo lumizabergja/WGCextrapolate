@@ -5,6 +5,7 @@ configuration: Release
 branches:
   only:
     - fg-v15-native-zero-copy
+    - fg-v15-native-zero-copy-latency
 clone_depth: 1
 install:
   - ps: .\ci-setup.ps1
