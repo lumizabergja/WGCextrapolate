@@ -1,4 +1,4 @@
-version: '5060.tensor.1.{build}'
+version: '5060.tensor.2.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -15,7 +15,7 @@ build_script:
       if ($LASTEXITCODE -ne 0) { throw 'UltraLite source patch failed' }
       & python apply-tensor.py
       if ($LASTEXITCODE -ne 0) { throw 'Tensor source patch failed' }
-      & python compile-tensor.py
+      & python -u compile-tensor.py
       if ($LASTEXITCODE -ne 0) { throw 'SM120 kernel compile failed' }
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw

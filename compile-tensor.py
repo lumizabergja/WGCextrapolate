@@ -1,21 +1,48 @@
 # Compile the CUDA source to SM120 cubin without a GPU or a Toolkit installer.
-import ctypes as C, hashlib, json, os, pathlib, re, shutil, urllib.request, zipfile
+import ctypes as C, hashlib, json, os, pathlib, subprocess, sys, traceback, zipfile
+# Windows PowerShell treats native stderr as a terminating ErrorRecord.
+# Keep the complete Python traceback on stdout and return a real nonzero exit code.
+sys.stderr=sys.stdout
+def report_error(kind, value, tb):
+    traceback.print_exception(kind,value,tb,file=sys.stdout)
+    sys.stdout.flush()
+sys.excepthook=report_error
 root=pathlib.Path.cwd()
 base="https://developer.download.nvidia.com/compute/cuda/redist/"
 def get(url,path):
     print("Download:",url,flush=True)
-    with urllib.request.urlopen(url,timeout=90) as r, open(path,"wb") as f: shutil.copyfileobj(r,f)
+    tmp=path.with_suffix(path.suffix+".part")
+    tmp.unlink(missing_ok=True)
+    result=subprocess.run(["curl.exe","--fail","--location","--silent","--show-error",
+        "--connect-timeout","30","--max-time","600","--retry","3","--retry-delay","3",
+        "--retry-all-errors","--output",str(tmp),url],stdout=sys.stdout,stderr=subprocess.STDOUT)
+    if result.returncode:raise RuntimeError(f"Download failed: curl exit {result.returncode}: {url}")
+    tmp.replace(path)
+    print("Downloaded:",path.name,path.stat().st_size,"bytes",flush=True)
+def sha256_file(path):
+    digest=hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda:f.read(1024*1024),b""):digest.update(chunk)
+    return digest.hexdigest()
 manifest=root/"cuda-redist.json"
 get(base+"redistrib_12.8.1.json",manifest)
 data=json.loads(manifest.read_text())["cuda_nvrtc"]["windows-x86_64"]
 archive=root/"nvrtc-redist.zip"
 get(base+data["relative_path"],archive)
-if hashlib.sha256(archive.read_bytes()).hexdigest()!=data["sha256"].lower():raise RuntimeError("NVRTC archive hash mismatch")
+actual=sha256_file(archive)
+expected=data["sha256"].lower()
+print("NVRTC SHA256:",actual,"expected:",expected,flush=True)
+if actual!=expected:raise RuntimeError("NVRTC archive hash mismatch")
+print("Extracting verified CUDA NVRTC archive",flush=True)
 target=root/"nvrtc-redist"
 with zipfile.ZipFile(archive) as z:z.extractall(target)
 dll=next(p for p in target.rglob("nvrtc64_*.dll") if "builtins" not in p.name.lower())
-dirs=[os.add_dll_directory(str(p)) for p in {dll.parent,*[x.parent for x in target.rglob("*.dll")]}]
+dll_dirs=sorted({dll.parent,*[x.parent for x in target.rglob("*.dll")]})
+dirs=[os.add_dll_directory(str(p)) for p in dll_dirs]
+os.environ["PATH"]=os.pathsep.join([*(str(p) for p in dll_dirs),os.environ.get("PATH","")])
+print("Loading NVRTC:",dll,flush=True)
 lib=C.CDLL(str(dll))
+print("NVRTC loaded; compiling native sm_120",flush=True)
 P=C.c_void_p; I=C.c_int; S=C.c_char_p; Z=C.c_size_t
 def bind(name,args):
     f=getattr(lib,name);f.argtypes=args;f.restype=I;return f
