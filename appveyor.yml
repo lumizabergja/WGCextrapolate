@@ -1,4 +1,4 @@
-version: '5060.8.{build}'
+version: '5060.tensor.1.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -13,6 +13,10 @@ build_script:
       Expand-Archive -LiteralPath $zip -DestinationPath fg -Force
       & python apply-ultralite.py
       if ($LASTEXITCODE -ne 0) { throw 'UltraLite source patch failed' }
+      & python apply-tensor.py
+      if ($LASTEXITCODE -ne 0) { throw 'Tensor source patch failed' }
+      & python compile-tensor.py
+      if ($LASTEXITCODE -ne 0) { throw 'SM120 kernel compile failed' }
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -136,12 +140,12 @@ build_script:
       } catch { Write-Warning "Optional runtime recovery: $_" }
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
-        'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Tensor Core inference not implemented.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-ReadyToRun.zip -Force
+        'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Custom FP16 SM120 Tensor Core patch correlation. No neural model; GPU performance unverified.' | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-Tensor-V1-ReadyToRun.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
-        "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation. Tensor Core inference not implemented." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-Update-Windows-x64.zip -Force
+        "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation. Custom FP16 SM120 Tensor Core patch correlation. No neural model; GPU performance unverified." | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-Tensor-V1-Update-Windows-x64.zip -Force
       }
 artifacts:
   - path: artifacts\*
