@@ -1,4 +1,4 @@
-version: '5060.8.{build}'
+version: '5060.9.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -139,11 +139,11 @@ build_script:
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
         'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Experimental NGX Frame Warp requires user-supplied nvngx_latewarp.dll.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-NGX-Experimental-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-NGX-AdaCompat-Windows-x64.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
         "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation. Tensor Core inference not implemented." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-NGX-Experimental-Update-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-NGX-AdaCompat-Update-Windows-x64.zip -Force
       }
 artifacts:
   - path: artifacts\*

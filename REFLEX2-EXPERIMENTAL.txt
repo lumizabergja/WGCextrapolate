@@ -25,3 +25,5 @@ Research:
 https://developer.nvidia.com/performance-rendering-tools/reflex
 https://github.com/NVIDIA-RTX/Streamline_Sample
 https://github.com/xPoiler/Reshade-Asynchronous-Reprojection
+
+Ada compatibility revision: only discovery result 0xBAD00012 (NotImplemented) is inconclusive. Normal native feature creation/evaluation must succeed. A reported unsupported mask, denied result or any other failure still stops. The GPU and runtime are not spoofed. No per-frame overhead is added. RTX 4070 Ti SUPER hardware behavior remains unverified.

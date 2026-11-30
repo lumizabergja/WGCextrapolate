@@ -78,3 +78,43 @@ main.write_text(s,encoding="utf-8")
 (root/"REFLEX2-EXPERIMENTAL.txt").write_text(Path("REFLEX2-EXPERIMENTAL.txt").read_text(encoding="utf-8"),encoding="utf-8")
 # Preserve old build output name for CI; add instructions to the source archive.
 print("UltraLite native NGX final-present experiment applied. Frame Warp default OFF.")
+
+
+# NGX discovery is optional when the runtime does not implement the query.
+# Do not override a reported unsupported feature or denial.
+warp=root/"source/pre_fg_warp.cpp"
+w=warp.read_text(encoding="utf-8-sig")
+def replace_warp(before,after):
+    global w
+    if w.count(before)!=1:
+        raise RuntimeError("Unexpected NGX wrapper baseline: "+before[:90])
+    w=w.replace(before,after,1)
+replace_warp(
+'''    Check(NVSDK_NGX_D3D12_GetFeatureRequirements(adapter.Get(),&discovery,&requirement),L"NGX Frame Warp support");
+    if (requirement.FeatureSupported!=0) throw std::runtime_error("NVIDIA Frame Warp unsupported by GPU/driver");''',
+'''    DXGI_ADAPTER_DESC1 adapterDesc{};
+    if (FAILED(adapter->GetDesc1(&adapterDesc)) || adapterDesc.VendorId!=0x10DE ||
+        (adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE))
+        throw std::runtime_error("Native Frame Warp requires the actual NVIDIA hardware adapter");
+    const auto supportResult=NVSDK_NGX_D3D12_GetFeatureRequirements(adapter.Get(),&discovery,&requirement);
+    // The output is only valid on success (NVIDIA NGX API contract).
+    // NotImplemented means discovery is unavailable, not that support was granted.
+    // In that single case, the normal native CreateFeature call is authoritative.
+    if (NVSDK_NGX_SUCCEED(supportResult)) {
+        if (requirement.FeatureSupported!=0)
+            throw std::runtime_error("NGX Frame Warp unsupported: support mask "+std::to_string(static_cast<unsigned>(requirement.FeatureSupported)));
+    } else if (static_cast<unsigned>(supportResult)!=0xBAD00012u) {
+        Check(supportResult,L"NGX Frame Warp support");
+    }''')
+replace_warp(
+'''    status_=L"NVIDIA Latewarp initialized; awaiting real frames";''',
+'''    status_=static_cast<unsigned>(supportResult)==0xBAD00012u
+        ? L"NGX discovery unavailable (NotImplemented); awaiting native creation"
+        : L"NVIDIA Latewarp initialized; awaiting real frames";''')
+replace_warp(
+'''        Check(NVSDK_NGX_D3D12_CreateFeature(list,NVSDK_NGX_Feature_Reserved15,parameters_,&feature_),L"NGX create Latewarp");''',
+'''        const auto createResult=NVSDK_NGX_D3D12_CreateFeature(list,NVSDK_NGX_Feature_Reserved15,parameters_,&feature_);
+        Check(createResult,L"NGX native Frame Warp creation");
+        if(!feature_) throw std::runtime_error("NGX native Frame Warp creation returned no feature handle");''')
+warp.write_text(w,encoding="utf-8")
+print("Ada compatibility: unimplemented discovery is inconclusive; actual native creation/evaluation must succeed.")
