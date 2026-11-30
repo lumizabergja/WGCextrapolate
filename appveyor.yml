@@ -1,4 +1,4 @@
-version: '5060.tensor.2.{build}'
+version: '5060.tensor.3.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -15,7 +15,41 @@ build_script:
       if ($LASTEXITCODE -ne 0) { throw 'UltraLite source patch failed' }
       & python apply-tensor.py
       if ($LASTEXITCODE -ne 0) { throw 'Tensor source patch failed' }
-      & python -u compile-tensor.py
+      # The default AppVeyor Python can be x86; NVRTC requires AMD64.
+      $pythonCandidates = @(
+        'C:\Python312-x64\python.exe',
+        'C:\Python313-x64\python.exe',
+        'C:\Python311-x64\python.exe',
+        'C:\Python310-x64\python.exe'
+      )
+      $pythonCandidates += @(Get-ChildItem -LiteralPath 'C:\' -Directory -Filter 'Python*' | ForEach-Object { Join-Path $_.FullName 'python.exe' })
+      $pythonCandidates += @(Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
+      $python64 = $null
+      foreach ($candidate in ($pythonCandidates | Select-Object -Unique)) {
+        if (!$candidate -or !(Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+        try {
+          $bits = & $candidate -c "print(8*__import__('struct').calcsize('P'))"
+          if ($LASTEXITCODE -eq 0 -and ("$bits").Trim() -eq '64') {
+            $python64 = $candidate
+            break
+          }
+        } catch { Write-Host "Python candidate unavailable: $candidate" }
+      }
+      if (!$python64) {
+        $launcher = Get-Command py.exe -ErrorAction SilentlyContinue
+        if ($launcher) {
+          try {
+            $candidate = & $launcher.Source -3-64 -c "print(__import__('sys').executable)"
+            if ($LASTEXITCODE -eq 0 -and $candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+              $bits = & $candidate -c "print(8*__import__('struct').calcsize('P'))"
+              if ($LASTEXITCODE -eq 0 -and ("$bits").Trim() -eq '64') { $python64 = $candidate }
+            }
+          } catch { Write-Host '64-bit Python launcher selection failed' }
+        }
+      }
+      if (!$python64) { throw 'No verified 64-bit Python installation found on AppVeyor' }
+      Write-Host "Verified 64-bit Python: $python64"
+      & $python64 -u compile-tensor.py
       if ($LASTEXITCODE -ne 0) { throw 'SM120 kernel compile failed' }
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
