@@ -1,4 +1,4 @@
-version: '5060.3.{build}'
+version: '5060.4.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -20,20 +20,35 @@ build_script:
         $nativeArgs = @($args | Select-Object -Skip 1)
         $out = [IO.Path]::GetTempFileName()
         $err = [IO.Path]::GetTempFileName()
+        $process = $null
         try {
           $arguments = ($nativeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
-          $process = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
-          Get-Content -LiteralPath $out | Write-Host
-          Get-Content -LiteralPath $err | Write-Host
+          Write-Host "START: $exe $arguments"
+          $process = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $outCount = 0; $errCount = 0
+          do {
+            $done = $process.WaitForExit(15000)
+            $lines = @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)
+            if ($lines.Count -gt $outCount) { $lines | Select-Object -Skip $outCount | Write-Host; $outCount = $lines.Count }
+            $lines = @(Get-Content -LiteralPath $err -ErrorAction SilentlyContinue)
+            if ($lines.Count -gt $errCount) { $lines | Select-Object -Skip $errCount | Write-Host; $errCount = $lines.Count }
+            if (!$done) { Write-Host ("RUNNING: {0} ({1:n0}s)" -f $exe,$clock.Elapsed.TotalSeconds) }
+            if (!$done -and $clock.Elapsed.TotalSeconds -ge 600) {
+              & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Host
+              throw "$exe exceeded 600-second timeout"
+            }
+          } until ($done)
           $global:LASTEXITCODE = $process.ExitCode
           if ($process.ExitCode -ne 0) { throw "$exe exited with code $($process.ExitCode)" }
+          Write-Host "DONE: $exe"
         } finally {
           Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue
         }
       }
       '@
-      $script = $script.Replace('git clone --depth 1','Invoke-FGNative git.exe clone --quiet --no-tags --depth 1')
-      $script = $script.Replace('curl.exe -fL --retry 3','Invoke-FGNative curl.exe --fail --location --silent --show-error --retry 3')
+      $script = $script.Replace('git clone --depth 1','Invoke-FGNative git.exe clone --progress --no-tags --depth 1')
+      $script = $script.Replace('curl.exe -fL --retry 3','Invoke-FGNative curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 180 --retry 2 --retry-max-time 360')
       $script = $script.Replace("cmd /c 'build-v64.cmd'","Invoke-FGNative cmd.exe /d /c 'build-v64.cmd'")
       $script = $script.Replace('$ErrorActionPreference = ''Stop''', ('$ErrorActionPreference = ''Stop''' + [Environment]::NewLine + $nativeHelper))
       [IO.File]::WriteAllText((Join-Path $PWD $path),$script)
@@ -41,19 +56,23 @@ build_script:
       $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
       if (!$vs) { throw 'MSVC installation missing' }
       $vcvars = Join-Path $vs.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+      $env:GIT_TERMINAL_PROMPT = '0'
+      Write-Host 'Starting dependency fetch and native compilation'
       Push-Location fg
       try {
-        & cmd.exe /d /s /c ('(call "'+$vcvars+'" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1) > build.log 2>&1')
+        & cmd.exe /d /s /c ('(call "'+$vcvars+'" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1) 2>&1')
         $buildExit = $LASTEXITCODE
-        if (Test-Path build.log) { Get-Content build.log }
         if ($buildExit -ne 0 -or !(Test-Path 'bin/FG.exe')) { throw "FG compilation failed ($buildExit)" }
+        Write-Host 'Starting source tests'
         & node --test tests/fg_minimal.mjs tests/v133_scheduling.mjs tests/v129_alpha.mjs tests/v128_admission.mjs tests/v127_overlap.mjs tests/fg_5060_preserve.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Source tests failed' }
+        Write-Host 'Extracting shaders'
         & python tests/extract_shaders.py
         if ($LASTEXITCODE -ne 0) { throw 'Shader extraction failed' }
         & cmd.exe /d /s /c ('call "'+$vcvars+'" && cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib && shader-check.exe && cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe && pacing-check.exe')
         if ($LASTEXITCODE -ne 0) { throw 'Shader or pacing tests failed' }
       } finally { Pop-Location }
+      Write-Host 'Packaging compiled executable and runtime'
       New-Item -ItemType Directory -Force artifacts, package, package\D3D12 | Out-Null
       Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt package -Force
       Copy-Item fg\DirectXAgility\build\native\bin\x64\D3D12Core.dll package\D3D12 -Force
@@ -68,7 +87,8 @@ build_script:
       $runtimeZip = Join-Path $PWD 'streamline-runtime.zip'
       $runtimeUrl = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
       try {
-        & curl.exe --fail --location --silent --retry 3 --output $runtimeZip $runtimeUrl
+        Write-Host 'Downloading Streamline runtime (bounded)'
+        & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 180 --retry 2 --retry-max-time 360 --output $runtimeZip $runtimeUrl
         if ($LASTEXITCODE -ne 0) { throw 'Streamline download failed' }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($runtimeZip)
@@ -84,7 +104,8 @@ build_script:
         } finally { $archive.Dispose() }
         if (!(Test-Path package\nvngx.dll)) {
           $dest = Join-Path $PWD 'package\nvngx.dll'
-          & curl.exe --fail --location --silent --retry 2 --output $dest 'https://driver-symbols.nvidia.com/nvngx.dll/6824E2EC175000/nvngx.dll'
+          Write-Host 'Downloading original NGX runtime (bounded)'
+          & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 90 --retry 1 --retry-max-time 180 --output $dest 'https://driver-symbols.nvidia.com/nvngx.dll/6824E2EC175000/nvngx.dll'
           if ($LASTEXITCODE -ne 0 -or !(Test-Path $dest) -or (Get-FileHash $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hashes['nvngx.dll']) {
             if (Test-Path $dest) { Remove-Item $dest -Force }
           }
