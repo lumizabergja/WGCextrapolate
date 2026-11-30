@@ -36,7 +36,27 @@ if actual!=expected:raise RuntimeError("NVRTC archive hash mismatch")
 print("Extracting verified CUDA NVRTC archive",flush=True)
 target=root/"nvrtc-redist"
 with zipfile.ZipFile(archive) as z:z.extractall(target)
-dll=next(p for p in target.rglob("nvrtc64_*.dll") if "builtins" not in p.name.lower())
+# The archive includes .alt.dll files that must not be picked by a wildcard.
+# Select only the canonical CUDA 12 NVRTC DLL and verify its PE architecture.
+import struct
+if C.sizeof(C.c_void_p)!=8:
+    raise RuntimeError("SM120 compiler requires 64-bit Python; got "+str(C.sizeof(C.c_void_p)*8)+"-bit")
+def pe_machine(path):
+    with path.open("rb") as f:
+        if f.read(2)!=b"MZ": return None
+        f.seek(0x3c)
+        offset=struct.unpack("<I",f.read(4))[0]
+        f.seek(offset)
+        if f.read(4)!=b"PE\0\0": return None
+        return struct.unpack("<H",f.read(2))[0]
+candidates=sorted(target.rglob("nvrtc64_120_0.dll"))
+if len(candidates)!=1:
+    raise RuntimeError("Expected exactly one canonical nvrtc64_120_0.dll; found "+repr([str(p) for p in candidates]))
+dll=candidates[0]
+machine=pe_machine(dll)
+if machine!=0x8664:
+    raise RuntimeError("Canonical NVRTC is not AMD64 PE: "+repr(machine))
+print("Verified 64-bit Python and AMD64 NVRTC DLL:",dll.name,flush=True)
 dll_dirs=sorted({dll.parent,*[x.parent for x in target.rglob("*.dll")]})
 dirs=[os.add_dll_directory(str(p)) for p in dll_dirs]
 os.environ["PATH"]=os.pathsep.join([*(str(p) for p in dll_dirs),os.environ.get("PATH","")])
