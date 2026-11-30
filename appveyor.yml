@@ -13,6 +13,8 @@ build_script:
       Expand-Archive -LiteralPath $zip -DestinationPath fg -Force
       & python apply-ultralite.py
       if ($LASTEXITCODE -ne 0) { throw 'UltraLite source patch failed' }
+      & python apply-reflex2.py
+      if ($LASTEXITCODE -ne 0) { throw 'Experimental Frame Warp patch failed' }
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -97,7 +99,7 @@ build_script:
       } finally { Pop-Location }
       Write-Host 'Packaging compiled executable and runtime'
       New-Item -ItemType Directory -Force artifacts, package, package\D3D12 | Out-Null
-      Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt package -Force
+      Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt,fg\REFLEX2-EXPERIMENTAL.txt package -Force
       Copy-Item fg\DirectXAgility\build\native\bin\x64\D3D12Core.dll package\D3D12 -Force
       Copy-Item fg\bin\FG.exe artifacts\FG.exe -Force
       $hashes = @{
@@ -136,12 +138,12 @@ build_script:
       } catch { Write-Warning "Optional runtime recovery: $_" }
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
-        'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Tensor Core inference not implemented.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-ReadyToRun.zip -Force
+        'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Experimental NGX Frame Warp requires user-supplied nvngx_latewarp.dll.' | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-NGX-Experimental-Windows-x64.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
         "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation. Tensor Core inference not implemented." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-Update-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-NGX-Experimental-Update-Windows-x64.zip -Force
       }
 artifacts:
   - path: artifacts\*

@@ -1,0 +1,27 @@
+FG Blackwell UltraLite - experimental native NGX Frame Warp
+
+Independent research: NVIDIA Streamline Sample NGXWrapper.cpp, NVIDIA Reflex SDK,
+and xPoiler/Reshade-Asynchronous-Reprojection's public direct NGX API observations.
+New integration is a final-present pass, not a reactivation of a historical project.
+The existing uploaded source's low-level NGX wrapper is reused for public SDK calls.
+
+Enable the checkbox before Start, choose 2x-6x or Dynamic, and place your supplied
+nvngx_latewarp.dll next to FG.exe. The sl.latewarp.dll supplied is 2.7.0.0,
+incompatible/unverified with the 2.14.16.0 Streamline runtime. Do not mix it in.
+The native evaluator is called on captured real frames only, before submission.
+The original extrapolator produces generated images unchanged. No shader fallback
+for native Frame Warp. Missing or failing NGX initialization stops the session.
+No changes to the game, injection, game memory, or native game simulation.
+
+EXPERIMENTAL, not official engine-integrated Reflex 2: estimated camera from
+Raw Input and capture time; approximate flat depth and zero motion, no separate
+HUD. Generated frames are not warped and may differ from warped real frames.
+The real-frame registration and warp add GPU work; no latency improvement is
+guaranteed. The original unchecked path has no extra GPU commands/planes.
+Use the original 2.14.16 Reflex runtime and the user-supplied NGX Latewarp DLL.
+No hardware validation; compile success does not demonstrate feature support.
+
+Research:
+https://developer.nvidia.com/performance-rendering-tools/reflex
+https://github.com/NVIDIA-RTX/Streamline_Sample
+https://github.com/xPoiler/Reshade-Asynchronous-Reprojection
