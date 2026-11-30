@@ -178,3 +178,48 @@ change('if(!v130WarpEnabled_) {if(realGuardEnd(finalNow.QuadPart))continue;}',''
                     if(!reuseWarp && finalNow.QuadPart>=nextSynthetic+step)continue;
                     if(!v130WarpEnabled_ && realGuardEnd(finalNow.QuadPart))continue;''')
 p.write_text(s)
+
+from pathlib import Path
+import re
+def edit(name,fn):
+ p=Path('fg/source')/name
+ s=p.read_text()
+ t=fn(s)
+ assert t!=s
+ p.write_text(t)
+def main(s):
+ def sub(a,b):
+  nonlocal s
+  assert s.count(a)==1,a
+  s=s.replace(a,b)
+ sub('IDC_DYNAMIC_TARGET=108','IDC_DYNAMIC_TARGET=108, IDC_REFLEX2=109')
+ sub('    static constexpr bool v130WarpEnabled_=false;\n    static constexpr bool v132Native_=false;', '    bool v132Native_{};')
+ s=s.replace('v130WarpEnabled_', 'v132Native_')
+ sub('warp!=0 || grid!=4','warp>1 || grid!=4')
+ sub('        engineMode_=true;', '        engineMode_=true;\n        v132Native_=warp==1;')
+ sub('    CreateWindowW(L"BUTTON",L"Start",','''    CreateWindowW(L"BUTTON",L"Reflex 2 Frame Warp",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+        365,115,195,32,control_,reinterpret_cast<HMENU>(IDC_REFLEX2),instance_,nullptr);
+    CreateWindowW(L"BUTTON",L"Start",''')
+ sub('    auto engineExe=std::filesystem::path(exe);','''    const bool reflex2=IsDlgButtonChecked(control_,IDC_REFLEX2)==BST_CHECKED;
+    auto engineExe=std::filesystem::path(exe);
+    if(reflex2)engineExe=engineExe.parent_path()/L"Latewarp27"/L"FG.exe";''')
+ sub('L" 0 4 "+engineStopEventName_', '(reflex2?L" 1 4 ":L" 0 4 ")+engineStopEventName_')
+ s=re.sub(r'(?m)^( +)EnableWindow\(GetDlgItem\(control_, IDC_MULTIPLIER\), (TRUE|FALSE)\);',r'\g<0>\n\1EnableWindow(GetDlgItem(control_, IDC_REFLEX2), \2);',s)
+ sub('d.v117Extrapolate=multiplier_!=1;', 'd.v117Extrapolate=multiplier_!=1 || v132Native_;')
+ sub('gDLSS.Load(false);','gDLSS.Load(v132Native_);')
+ sub('gCompactMotionInputs && FastFgPath() && multiplier_!=1);','gCompactMotionInputs && FastFgPath() && d.v117Extrapolate);')
+ sub('if(gV102DirectOfa && !frameWarpEnabled_ && multiplier_!=1)', 'if(gV102DirectOfa && !frameWarpEnabled_ && d.v117Extrapolate)')
+ sub('d.swapchain.Reset();d.streamlinePresentQueue.Reset();}', 'd.swapchain.Reset();d.streamlinePresentQueue.Reset();d.factory.Reset();}')
+ # Remove the nested constant-true native checks inside the enabled branch.
+ return s
+edit('main.cpp',main)
+def bridge(s):
+ s=s.replace('if(nativeLatewarp) throw std::runtime_error("FG does not support Frame Warp.");','''if(nativeLatewarp) {
+        v132Runtime_=true;
+        v124::Load(factory,createDevice);
+        return;
+    }''')
+ s=s.replace('if(!fg && reflexTiming!=0)', 'if(!v132Runtime_ && !fg && reflexTiming!=0)')
+ s=s.replace('if(multiplier!=1 && !fg && !warpInputsRequired)', 'if((multiplier!=1 || v132Runtime_) && !fg && !warpInputsRequired)')
+ return s
+edit('dlss_bridge.cpp',bridge)
