@@ -15,7 +15,9 @@ build_script:
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
       # Preserve their stdout/stderr and fail only on their actual process exit code.
       $nativeHelper = @'
-      function Invoke-FGNative([string]$exe, [Parameter(ValueFromRemainingArguments=$true)][string[]]$nativeArgs) {
+      function Invoke-FGNative {
+        $exe = [string]$args[0]
+        $nativeArgs = @($args | Select-Object -Skip 1)
         $out = [IO.Path]::GetTempFileName()
         $err = [IO.Path]::GetTempFileName()
         try {
