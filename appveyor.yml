@@ -1,4 +1,4 @@
-version: '5060.7.{build}'
+version: '5060.8.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -80,7 +80,19 @@ build_script:
         Write-Host 'Extracting shaders'
         & python tests/extract_shaders.py
         if ($LASTEXITCODE -ne 0) { throw 'Shader extraction failed' }
-        & cmd.exe /d /s /c ('call "'+$vcvars+'" && cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib && shader-check.exe && cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe && pacing-check.exe')
+        # Keep compiler diagnostics on the native side, not PowerShell's error stream.
+        $checkScript = @(
+          '@echo off',
+          ('call "'+$vcvars+'" || exit /b 1'),
+          'cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib || exit /b 1',
+          'shader-check.exe || exit /b 1',
+          'cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1',
+          'pacing-check.exe || exit /b 1',
+          'exit /b 0'
+        )
+        Set-Content -LiteralPath fg-check.cmd -Value $checkScript -Encoding ASCII
+        . ([scriptblock]::Create($nativeHelper))
+        Invoke-FGNative cmd.exe /d /c fg-check.cmd
         if ($LASTEXITCODE -ne 0) { throw 'Shader or pacing tests failed' }
       } finally { Pop-Location }
       Write-Host 'Packaging compiled executable and runtime'
