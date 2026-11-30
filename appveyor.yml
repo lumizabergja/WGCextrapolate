@@ -10,6 +10,15 @@ build_script:
       $expected = 'fea09eda8bac77d2c1f316b2f727bf633ae00c77e8ea5f5f86d2ba4a9ad98fd5'
       if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Source archive hash mismatch' }
       Expand-Archive -LiteralPath $zip -DestinationPath fg -Force
+      # Windows PowerShell treats native stderr progress as an error under Stop.
+      # Keep download errors fatal via the scripts' existing explicit exit-code checks.
+      foreach ($path in @('fg\CI-AppVeyor.ps1','fg\Build-V117.ps1')) {
+        $script = Get-Content -LiteralPath $path -Raw
+        if (!$script.Contains('curl.exe -fL --retry 3')) { throw "Expected curl command missing: $path" }
+        $script = $script.Replace('curl.exe -fL --retry 3','curl.exe --fail --location --silent --retry 3')
+        $script = $script.Replace('git clone --depth 1','git clone --quiet --depth 1')
+        [IO.File]::WriteAllText((Join-Path $PWD $path),$script)
+      }
       & powershell.exe -NoProfile -ExecutionPolicy Bypass -File fg\CI-AppVeyor.ps1
       if ($LASTEXITCODE -ne 0) { throw "FG build or tests failed: $LASTEXITCODE" }
       New-Item -ItemType Directory -Force artifacts | Out-Null
