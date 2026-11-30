@@ -1,4 +1,4 @@
-version: '5060.6.{build}'
+version: '5060.7.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -28,6 +28,8 @@ build_script:
           $arguments = ($nativeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
           Write-Host "START: $exe $arguments"
           $process = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          # Force acquisition of the native process handle while the process is alive.
+          $null = $process.Handle
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $outCount = 0; $errCount = 0
           do {
@@ -42,8 +44,16 @@ build_script:
               throw "$exe exceeded 600-second timeout"
             }
           } until ($done)
-          $global:LASTEXITCODE = $process.ExitCode
-          if ($process.ExitCode -ne 0) { throw "$exe exited with code $($process.ExitCode)" }
+          $process.WaitForExit()
+          $process.Refresh()
+          $exitCode = $process.ExitCode
+          if ($null -eq $exitCode) {
+            # Start-Process -PassThru can lose exit information in Windows PowerShell.
+            # Never assume success when the native exit code is unavailable.
+            throw "$exe completed but its exit code could not be retrieved"
+          }
+          $global:LASTEXITCODE = [int]$exitCode
+          if ($exitCode -ne 0) { throw "$exe exited with code $exitCode" }
           Write-Host "DONE: $exe"
         } finally {
           Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue
