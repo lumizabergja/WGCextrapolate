@@ -97,3 +97,84 @@ def bridge(s):
         if(!fg && reflexOptions && reflexTiming!=0) {sl::ReflexOptions o{};o.mode=sl::ReflexMode::eOff;reflexOptions(o);}""")
 edit("dlss_bridge.cpp",bridge)
 print("UltraLite source patch applied; all anchors matched")
+
+from pathlib import Path
+p=Path("fg/source/main.cpp")
+s=p.read_text()
+def change(a,b):
+ global s
+ assert s.count(a)==1,a
+ s=s.replace(a,b)
+change('    HANDLE v122ProgressEvent{},','    HANDLE predictionEvents[3]{}; // history, speculative render, final copy\n    HANDLE v122ProgressEvent{},')
+change('    if(d.v122ProgressEvent){CloseHandle', '    for(auto& event:d.predictionEvents)if(event){CloseHandle(event);event=nullptr;}\n    if(d.v122ProgressEvent){CloseHandle')
+change('            auto nearReal=[&](LONGLONG now) {\n                if(!haveCadence||!haveReal)return false;', '''            UINT64 armedPredictionValues[3]{};
+            for(auto& event:d.predictionEvents) {
+                event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+                if(!event)throw std::runtime_error("Prediction fence event creation failed");
+            }
+            // The mailbox and deadline remain live even when a GPU queue stalls.
+            auto waitPrediction=[&](LONGLONG deadline,int queue=-1,ID3D12Fence* fence=nullptr,UINT64 value=0) {
+                if(newRealReady())return;
+                HANDLE waits[]={mailboxEvent,workerControlEvent_,d.v117Timer,nullptr};
+                DWORD count=3;
+                if(fence) {
+                    if(fence->GetCompletedValue()>=value)return;
+                    waits[count++]=d.predictionEvents[queue];
+                    // One registration per queue. An earlier outstanding value also wakes us.
+                    if(!armedPredictionValues[queue]) {
+                        HR(fence->SetEventOnCompletion(value,waits[3]),"Prediction dependency");
+                        armedPredictionValues[queue]=value;
+                    }
+                }
+                LARGE_INTEGER now{},delay{};
+                QueryPerformanceCounter(&now);
+                if(deadline<=now.QuadPart)return;
+                delay.QuadPart=-std::max<LONGLONG>(1,(deadline-now.QuadPart)*10000000/freq);
+                if(!SetWaitableTimer(d.v117Timer,&delay,0,nullptr,nullptr,FALSE))
+                    throw std::runtime_error("Prediction deadline timer failed");
+                const DWORD result=WaitForMultipleObjects(count,waits,FALSE,INFINITE);
+                CancelWaitableTimer(d.v117Timer);
+                if(result==WAIT_OBJECT_0+3)armedPredictionValues[queue]=0;
+                if(result==WAIT_FAILED)throw std::runtime_error("Prediction dependency wait failed");
+            };
+            auto realGuardEnd=[&](LONGLONG now)->LONGLONG {
+                if(!haveCadence||!haveReal)return 0;''')
+change('return now>=expected-guard && now<expected+guard;', 'return now>=expected-guard && now<expected+guard ? expected+guard : 0;')
+s=s.replace('nearReal(', 'realGuardEnd(')
+anchor='                if(!realReady && !due && !warpDue) {'
+change(anchor,'''                if(!realReady && prepare && !warpDue && flowResolved) {
+                    LONGLONG deadline=due?nextSynthetic+step:nextSynthetic;
+                    if(v130WarpEnabled_ && d.v130Warp.HasCache())deadline=std::min(deadline,warpDeadline);
+                    if(const auto end=realGuardEnd(now.QuadPart)) {
+                        waitPrediction(std::min(end,deadline));continue;
+                    }
+                    const bool matching=specSequence==lastSequence && specOrdinal==synthetic && specDone;
+                    const auto historyValue=std::max({motionReady[color],historyReady[color],previousTime>0?historyReady[1-color]:0ull});
+                    const auto graphicsValue=std::max(lastGpuDone,specCopyDone);
+                    if(!matching && d.v120HistoryFence->GetCompletedValue()<historyValue) {
+                        waitPrediction(deadline,0,d.v120HistoryFence.Get(),historyValue);continue;
+                    }
+                    if(d.v129SpecFence->GetCompletedValue()<specDone) {
+                        waitPrediction(deadline,1,d.v129SpecFence.Get(),specDone);continue;
+                    }
+                    if(!matching && d.frameFence->GetCompletedValue()<graphicsValue) {
+                        waitPrediction(deadline,2,d.frameFence.Get(),graphicsValue);continue;
+                    }
+                    // The blocking fence may have completed since the launch check.
+                    if(!matching)continue;
+                }
+'''+anchor)
+a=s.index('                    if(realGuardEnd(now.QuadPart)) {waitProgress');b=s.index('\n                }',a)
+s=s[:a]+'                    continue; // Re-evaluate launch and exact dependency on the next pass.'+s[b:]
+change('if(!real && !asyncDue && realGuardEnd(now.QuadPart)) {waitProgress(nullptr,nullptr,0,1);continue;}','''if(!real && !asyncDue) {
+                    if(now.QuadPart>=nextSynthetic+step)continue;
+                    if(const auto end=realGuardEnd(now.QuadPart)) {
+                        auto wake=std::min(end,nextSynthetic+step);
+                        if(v130WarpEnabled_ && d.v130Warp.HasCache())wake=std::min(wake,warpDeadline);
+                        waitPrediction(wake);continue;
+                    }
+                }''')
+change('if(!v130WarpEnabled_) {if(realGuardEnd(finalNow.QuadPart))continue;}','''// Keep unused presentation credit for a newer real frame or prediction.
+                    if(!reuseWarp && finalNow.QuadPart>=nextSynthetic+step)continue;
+                    if(!v130WarpEnabled_ && realGuardEnd(finalNow.QuadPart))continue;''')
+p.write_text(s)
