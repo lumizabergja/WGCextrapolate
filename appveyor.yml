@@ -1,4 +1,4 @@
-version: '5060.2.{build}'
+version: '5060.3.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -12,8 +12,28 @@ build_script:
       Expand-Archive -LiteralPath $zip -DestinationPath fg -Force
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
-      $script = $script.Replace('curl.exe -fL --retry 3','curl.exe --fail --location --silent --retry 3')
-      $script = $script.Replace('git clone --depth 1','git clone --quiet --depth 1')
+      # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
+      # Preserve their stdout/stderr and fail only on their actual process exit code.
+      $nativeHelper = @'
+      function Invoke-FGNative([string]$exe, [Parameter(ValueFromRemainingArguments=$true)][string[]]$nativeArgs) {
+        $out = [IO.Path]::GetTempFileName()
+        $err = [IO.Path]::GetTempFileName()
+        try {
+          $arguments = ($nativeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+          $process = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          Get-Content -LiteralPath $out | Write-Host
+          Get-Content -LiteralPath $err | Write-Host
+          $global:LASTEXITCODE = $process.ExitCode
+          if ($process.ExitCode -ne 0) { throw "$exe exited with code $($process.ExitCode)" }
+        } finally {
+          Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue
+        }
+      }
+      '@
+      $script = $script.Replace('git clone --depth 1','Invoke-FGNative git.exe clone --quiet --no-tags --depth 1')
+      $script = $script.Replace('curl.exe -fL --retry 3','Invoke-FGNative curl.exe --fail --location --silent --show-error --retry 3')
+      $script = $script.Replace("cmd /c 'build-v64.cmd'","Invoke-FGNative cmd.exe /d /c 'build-v64.cmd'")
+      $script = $script.Replace('$ErrorActionPreference = ''Stop''', ('$ErrorActionPreference = ''Stop''' + [Environment]::NewLine + $nativeHelper))
       [IO.File]::WriteAllText((Join-Path $PWD $path),$script)
       $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
       $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
@@ -21,8 +41,10 @@ build_script:
       $vcvars = Join-Path $vs.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
       Push-Location fg
       try {
-        & cmd.exe /d /s /c ('call "'+$vcvars+'" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1')
-        if ($LASTEXITCODE -ne 0 -or !(Test-Path 'bin/FG.exe')) { throw 'FG compilation failed' }
+        & cmd.exe /d /s /c ('(call "'+$vcvars+'" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1) > build.log 2>&1')
+        $buildExit = $LASTEXITCODE
+        if (Test-Path build.log) { Get-Content build.log }
+        if ($buildExit -ne 0 -or !(Test-Path 'bin/FG.exe')) { throw "FG compilation failed ($buildExit)" }
         & node --test tests/fg_minimal.mjs tests/v133_scheduling.mjs tests/v129_alpha.mjs tests/v128_admission.mjs tests/v127_overlap.mjs tests/fg_5060_preserve.mjs
         if ($LASTEXITCODE -ne 0) { throw 'Source tests failed' }
         & python tests/extract_shaders.py
