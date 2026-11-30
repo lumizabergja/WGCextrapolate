@@ -223,3 +223,64 @@ def bridge(s):
  s=s.replace('if(multiplier!=1 && !fg && !warpInputsRequired)', 'if((multiplier!=1 || v132Runtime_) && !fg && !warpInputsRequired)')
  return s
 edit('dlss_bridge.cpp',bridge)
+
+from pathlib import Path
+root=Path('fg/source')
+p=root/'v130_protected_warp.h'
+s=p.read_text()
+a=s.index('float lum(');b=s.index('\n)V130',a)
+s=s[:a]+'''// A screen-fixed overlay agrees with the last real capture at the same
+// pixel more closely than at the position predicted by camera rotation.
+float4 PSMask(V v):SV_Target{
+    float2 u=v.uv;
+    if(historyValid<.5)return 0;
+    float2 q=project(u,history);
+    float displacement=length((q-u)/pixel);
+    if(!inside(q))return 0;
+    float previous=protectOld.SampleLevel(bilinear,u,0).r;
+    float3 center=realNow.SampleLevel(bilinear,u,0).rgb;
+    float sameCenter=diff(center,realOld.SampleLevel(bilinear,u,0).rgb);
+    float unchanged=1-smoothstep(.018,.085,sameCenter);
+    if(displacement<.65)return previous*.80*unchanged;
+    float screenError=0,worldError=0;
+    float2 offsets[5]={float2(0,0),float2(1,0),float2(-1,0),float2(0,1),float2(0,-1)};
+    [unroll]for(int i=0;i<5;++i){
+        float2 d=offsets[i]*pixel;
+        float3 n=realNow.SampleLevel(bilinear,u+d,0).rgb;
+        screenError+=diff(n,realOld.SampleLevel(bilinear,u+d,0).rgb);
+        worldError+=diff(n,realOld.SampleLevel(bilinear,q+d,0).rgb);
+    }
+    screenError*=.2; worldError*=.2;
+    float stationary=smoothstep(.015,.080,worldError-screenError)*
+        (1-smoothstep(.025,.095,screenError))*unchanged;
+    float retain=previous*.78*unchanged*(1-smoothstep(.012,.055,screenError-worldError));
+    return float4(max(stationary*smoothstep(.65,2.0,displacement),retain),0,0,1);
+}
+float4 PSWarp(V v):SV_Target{
+    // Native Latewarp consumes the mask at Present. Pass through the selected
+    // real or extrapolated picture without painting old real pixels over it.
+    return picture.SampleLevel(bilinear,v.uv,0);
+}'''+s[b:]
+p.write_text(s)
+p=root/'v117_extrapolation.h';s=p.read_text();a=s.index('    float2 center=(uv-.5)');b=s.index('    float2 v=flow',a)
+s=s[:a]+'''    [branch] if(horizon<=0.00001 || i.scene>0.9)return base;
+'''+s[b:]
+a='    return lerp(base,next,saturate(confidence));'
+assert s.count(a)==1
+s=s.replace(a,'''    // Mixed optical-flow blocks may move HUD ink with the background.
+    // Compare the two real images at this pixel before trusting that flow.
+    float3 fixedOld=previousFrame.SampleLevel(samp,uv,0).rgb;
+    float3 movingOld=previousFrame.SampleLevel(samp,saturate(uv+v),0).rgb;
+    float3 rgbWeight=float3(.333333,.333333,.333333);
+    float fixedError=dot(abs(base.rgb-fixedOld),rgbWeight);
+    float movingError=dot(abs(base.rgb-movingOld),rgbWeight);
+    float anchored=(1-smoothstep(.018,.075,fixedError))*smoothstep(.018,.095,movingError-fixedError);
+    return lerp(base,next,saturate(confidence)*(1-anchored));''')
+p.write_text(s)
+p=root/'v124_streamline.cpp'
+s=p.read_text()
+s=s.replace('zeroMotion,fixedMask,zeroUI','zeroMotion,zeroUI').replace('fixedMask.Reset();','')
+a=s.index('Plane(fixedMask,');b=s.index('Plane(zeroUI,',a)
+s=s[:a]+s[b:]
+a=s.index('values.assign(size_t(w)*h,0);');b=s.index('values.assign(size_t(w)*h*4,0);',a)
+p.write_text(s[:a]+s[b:])
