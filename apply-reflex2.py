@@ -214,27 +214,47 @@ def once(s, a, b):
 
 p=root/'source/v130_protected_warp.h'
 s=p.read_text()
-i=s.index('    float evidence=')
-j=s.index('    return float4(saturate(m)',i)
-s=s[:i]+'''    float travel=length((q-u)/pixel);
-    float evidence=historyValid*smoothstep(.6,3.5,travel)*(inside(q)?1:0);
-    float fixedScreen=smoothstep(.007,.05,world-same)*(1-smoothstep(.035,.13,same));
-    float worldMatch=smoothstep(.008,.065,same-world);
-    float old=historyValid>.5?protectOld.SampleLevel(bilinear,u,0).r:0;
-    float keep=old*(1-smoothstep(.03,.14,same))*(1-worldMatch*evidence);
-    float2 center=abs((u-.5)/pixel);
-    float reticle=(max(center.x,center.y)<44 && min(center.x,center.y)<5)?1:0;
-    float prior=max(max(hp,wp),reticle);
-    float detected=evidence*prior*fixedScreen;
-    // Sway and reload move the silhouette. Test nearby old screen positions
-    // when a textured lower-screen pixel disagrees with the camera transform.
-    if(wp>.2 && evidence>.1 && world>.04 && same>.025) {
-        float local=same;
-        [unroll]for(int k=1;k<5;++k)
-            local=min(local,diff(c,realOld.SampleLevel(bilinear,u+offsets[k]*pixel*2,0).rgb));
-        detected=max(detected,wp*evidence*smoothstep(.025,.13,world-local)*(1-smoothstep(.025,.085,local)));
+i=s.index('float4 PSMask(')
+j=s.index('float maskAt(',i)
+s=s[:i]+'''// Cost of matching a small image patch under a candidate displacement.
+float patchError(float2 u,float2 shift) {
+    float total=0;
+    const float2 taps[5]={float2(0,0),float2(2,0),float2(-2,0),float2(0,2),float2(0,-2)};
+    [unroll]for(int k=0;k<5;++k) {
+        float2 a=u+taps[k]*pixel;
+        total+=diff(realNow.SampleLevel(bilinear,a,0).rgb,realOld.SampleLevel(bilinear,a+shift,0).rgb);
     }
-    float m=max(g,max(detected,keep*.96));
+    return total*.2;
+}
+float4 PSMask(V v):SV_Target {
+    float2 u=v.uv,q=project(u,history);
+    if(historyValid<.5 || !inside(q))return 0;
+    float travel=length((q-u)/pixel);
+    if(travel<.65)return 0;
+    float world=patchError(u,q-u);
+    if(world<.018)return 0;
+    float best=patchError(u,float2(0,0));
+    float2 offset=0;
+    // Search independent motion only where the camera model leaves a residual.
+    if(best>.024) {
+        const float2 axes[4]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1)};
+        [unroll]for(int level=0;level<2;++level) {
+            float2 origin=offset;
+            [unroll]for(int k=0;k<4;++k) {
+                float2 candidate=origin+axes[k]*pixel*(level==0?4:1);
+                if(inside(u+candidate)) {
+                    float cost=patchError(u,candidate);
+                    if(cost<best){best=cost;offset=candidate;}
+                }
+            }
+        }
+    }
+    float separation=length((q-u-offset)/pixel);
+    float evidence=smoothstep(.014,.075,world-best)*(1-smoothstep(.025,.105,best));
+    float prev=protectOld.SampleLevel(bilinear,u+offset,0).r;
+    float weight=evidence*smoothstep(.65,2.5,separation)*lerp(.75,1,prev);
+    return float4(weight,0,0,1);
+}
 '''+s[j:]
 s=once(s,'    ID3D12Resource* NativeMask()', '''    UINT ForegroundIndex() const {return index_;}
     ID3D12Resource* Original(UINT i) const {return real_[i].Get();}
@@ -308,10 +328,19 @@ s=once(s,'return float4(Warped.Load(int3(int2(position.xy),0)).rgb,1.0);','retur
 s=once(s,'    if(uv.y<=.055 || uv.y>=.88 || dot(center,center)<=.005*.005)return base;', '')
 i=s.index('    float2 qc=')
 j=s.index('\n}',i)
-s=s[:i]+'''    float4 world=base;
-    if(all(q>=0) && all(q<=1)){
-        float contaminated=smoothstep(.12,.75,Mask.SampleLevel(linearClamp,q,0));
-        world=lerp(Warped.SampleLevel(linearClamp,q,0),base,contaminated);
-    }
-    return composite(int2(pos.xy),world);'''+s[j:]
+s=s[:i]+'''    if(any(q<0)||any(q>1))return base;
+    float weight=Mask.Load(int3(int2(pos.xy),0));
+    // A stale mask at a moving weapon edge must release the prediction.
+    float3 last=Original.Load(int3(int2(pos.xy),0)).rgb;
+    float3 err=abs(last-base.rgb);
+    weight*=1-smoothstep(.035,.15,max(err.r,max(err.g,err.b)));
+    float2 mapped=lerp(q,uv,smoothstep(.10,.76,weight));
+    return Warped.SampleLevel(linearClamp,mapped,0);'''+s[j:]
 p.write_text(s)
+
+p=root/'source/v117_extrapolation.h'
+s=p.read_text().replace('|| dot(center,center)<=centerRadius*centerRadius','|| (centerRadius>0 && dot(center,center)<=centerRadius*centerRadius)')
+p.write_text(s)
+p=root/'REFLEX2-EXPERIMENTAL.txt'
+with p.open('a') as f:
+    f.write('\nAutomatic motion protection (Frame Warp enabled): patches are compared with camera-aligned and independently moving neighbors across the image. Generated frames retain their own predicted color. No HUD layout or weapon position is required. Confidence can drop during abrupt motion or occlusion.\n')
