@@ -1,4 +1,4 @@
-version: '1.2.{build}'
+version: '1.3.{build}'
 environment:
   APPVEYOR_ARTIFACT_UPLOAD_TIMEOUT: 1800
 image: Visual Studio 2022
@@ -52,9 +52,42 @@ build_script:
     '@ | Set-Content -LiteralPath $validation -Encoding ascii
     Run (Join-Path $runtime 'python.exe') @($validation)
     Run (Join-Path $dest 'FG-SceneReplay.exe') @('--self-test')
-    Run '7z.exe' @('a','-tzip','-mx=1','FG-SceneReplay-Windows-x64.zip','FG-SceneReplay\*')
-    Run '7z.exe' @('t','FG-SceneReplay-Windows-x64.zip')
+    Write-Host 'APPLICATION VALIDATED; beginning ZIP packaging'
+    $seven = (Get-Command 7z.exe -ErrorAction Stop).Source
+    $artifactDir = Join-Path $PWD 'scene-artifacts'
+    New-Item -ItemType Directory -Force $artifactDir | Out-Null
+    $archive = Join-Path $artifactDir 'FG-SceneReplay-Windows-x64.zip'
+    $bytes = (Get-ChildItem -LiteralPath $dest -Recurse -File | Measure-Object Length -Sum).Sum
+    Write-Host "Portable application size: $bytes bytes"
+    Get-PSDrive -Name C | Format-List Used,Free
+    # Store the entire portable folder in bounded-size volumes; avoid long compression
+    # and single multi-gigabyte artifact transfers.
+    Run $seven @('a','-tzip','-mx=0','-v500m','-bsp1','-bso1','-bse2',$archive,'FG-SceneReplay\*')
+    $parts = @(Get-ChildItem -LiteralPath $artifactDir -File -Filter 'FG-SceneReplay-Windows-x64.zip.*' | Sort-Object Name)
+    if ($parts.Count -eq 0) { throw 'Archive volumes were not created' }
+    $first = Join-Path $artifactDir 'FG-SceneReplay-Windows-x64.zip.001'
+    if (!(Test-Path -LiteralPath $first)) { throw 'Missing first volume' }
+    Write-Host "ZIP created: $($parts.Count) volumes; testing archive"
+    Run $seven @('t','-bsp1',$first)
+    Write-Host 'ZIP integrity passed; calculating hashes'
+    $parts | ForEach-Object {
+      $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+      "$hash  $($_.Name)"
+    } | Set-Content -LiteralPath (Join-Path $artifactDir 'SHA256SUMS.txt') -Encoding ascii
+    @'
+    Download ALL numbered ZIP volumes into the same directory.
+    Open FG-SceneReplay-Windows-x64.zip.001 with 7-Zip and extract.
+    The complete portable runtime is included across the volumes.
+    Run FG-SceneReplay.exe --self-test or --input recording.mp4.
+    Offline prototype only; no live capture or native Reflex 2.
+    '@ | Set-Content -LiteralPath (Join-Path $artifactDir 'EXTRACT.txt') -Encoding ascii
+    Write-Host 'Packaging and validation complete; beginning artifact upload'
+    foreach ($part in $parts) {
+      Write-Host "Uploading $($part.Name) ($($part.Length) bytes)"
+      Run 'appveyor.exe' @('PushArtifact',$part.FullName,'-FileName',$part.Name)
+    }
+    foreach ($name in @('SHA256SUMS.txt','EXTRACT.txt')) {
+      Run 'appveyor.exe' @('PushArtifact',(Join-Path $artifactDir $name),'-FileName',$name)
+    }
+    Write-Host 'All artifact upload commands completed'
 test: off
-artifacts:
-- path: FG-SceneReplay-Windows-x64.zip
-  name: FG-SceneReplay-Windows-x64
