@@ -1,4 +1,4 @@
-version: '5060.8.{build}'
+version: '5060.9.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -15,6 +15,26 @@ build_script:
       if ($LASTEXITCODE -ne 0) { throw 'UltraLite source patch failed' }
       & python apply-reflex2.py
       if ($LASTEXITCODE -ne 0) { throw 'Experimental Frame Warp patch failed' }
+      & python apply-ai-depth.py
+      if ($LASTEXITCODE -ne 0) { throw 'AI depth source patch failed' }
+      Write-Host 'Restore pinned ONNX Runtime DirectML dependency'
+      & nuget.exe install Microsoft.ML.OnnxRuntime.DirectML -Version 1.22.0 -OutputDirectory ai-nuget -NonInteractive
+      if ($LASTEXITCODE -ne 0) { throw 'ONNX Runtime NuGet restore failed' }
+      New-Item -ItemType Directory -Force fg\ai-runtime\include | Out-Null
+      $header = Get-ChildItem ai-nuget -Recurse -File -Filter onnxruntime_cxx_api.h | Select-Object -First 1
+      if (!$header) { throw 'ONNX Runtime C++ headers missing' }
+      Copy-Item ($header.Directory.FullName+'\*.h') fg\ai-runtime\include -Force
+      foreach ($name in @('onnxruntime.lib','onnxruntime.dll','DirectML.dll')) {
+        $asset = Get-ChildItem ai-nuget -Recurse -File -Filter $name | Where-Object { $_.FullName -match '[\\/](win-x64|x64)[\\/]' } | Select-Object -First 1
+        if (!$asset) { throw "Required x64 AI runtime missing: $name" }
+        Copy-Item $asset.FullName fg\ai-runtime -Force
+      }
+      $providers = Get-ChildItem ai-nuget -Recurse -File -Filter onnxruntime_providers_shared.dll | Where-Object { $_.FullName -match '[\\/](win-x64|x64)[\\/]' } | Select-Object -First 1
+      if ($providers) { Copy-Item $providers.FullName fg\ai-runtime -Force }
+      Write-Host 'Download and hash-verify metric depth ONNX'
+      & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 300 --retry 2 --output fg\ai-runtime\ai-depth.onnx 'https://huggingface.co/CodeChefJeff/depth2depth-vits-hypersim/resolve/main/da2_metric_hypersim_vits.onnx'
+      if ($LASTEXITCODE -ne 0) { throw 'AI model download failed' }
+      if ((Get-FileHash fg\ai-runtime\ai-depth.onnx -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beaeaeacdb66fc067fc82dd30463b255549367dc251d6cdff3db31bc3edf0750') { throw 'AI model hash mismatch' }
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -102,6 +122,7 @@ build_script:
       Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt,fg\REFLEX2-EXPERIMENTAL.txt package -Force
       Copy-Item fg\DirectXAgility\build\native\bin\x64\D3D12Core.dll package\D3D12 -Force
       Copy-Item fg\bin\FG.exe artifacts\FG.exe -Force
+      Copy-Item fg\ai-runtime\*.dll,fg\ai-runtime\ai-depth.onnx,AI-DEPTH-EXPERIMENTAL.txt package -Force
       $hashes = @{
         'nvngx.dll' = '9e5c1f46ea88e21716bb1f3579e58fd0ad8531b179bbe5e86b768b5686e69e5c'
         'sl.common.dll' = '38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75'
@@ -139,11 +160,11 @@ build_script:
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
         'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Experimental NGX Frame Warp requires user-supplied nvngx_latewarp.dll.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-NGX-Experimental-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-Native-AI-Depth-Windows-x64.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
         "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation. Tensor Core inference not implemented." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-Blackwell-UltraLite-NGX-Experimental-Update-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-Native-AI-Depth-Update-Windows-x64.zip -Force
       }
 artifacts:
   - path: artifacts\*
