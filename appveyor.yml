@@ -1,4 +1,4 @@
-version: '5060.12.{build}'
+version: '5060.13.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -45,6 +45,8 @@ build_script:
         $psi = New-Object System.Diagnostics.ProcessStartInfo
         $psi.FileName = $python64
         $psi.Arguments = $arguments
+        $psi.WorkingDirectory = (Get-Location).ProviderPath
+        Write-Host "Depth Python working directory: $($psi.WorkingDirectory)"
         $psi.UseShellExecute = $false
         $psi.RedirectStandardOutput = $true
         $psi.RedirectStandardError = $true
@@ -114,7 +116,9 @@ build_script:
       print(f"Fixed input {shape}; normalized {count} Reshape attributes; CPU equivalence passed")
       '@
       Set-Content -LiteralPath prepare-depth-dml.py -Value $prepareDepth -Encoding ASCII
-      Invoke-DepthPython 'prepare-depth-dml.py'
+      $depthScript = Join-Path (Get-Location).ProviderPath 'prepare-depth-dml.py'
+      if (!(Test-Path -LiteralPath $depthScript -PathType Leaf)) { throw "Depth preparation script missing: $depthScript" }
+      Invoke-DepthPython ('"' + $depthScript + '"')
       Add-Content -LiteralPath AI-DEPTH-EXPERIMENTAL.txt -Value 'DirectML compatibility revision: fixed 252x336 inference input (4:3), Reshape allowzero normalization, CPU equivalence checked against the hash-pinned original export during build. DirectML execution on actual GPU remains unverified.'
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
