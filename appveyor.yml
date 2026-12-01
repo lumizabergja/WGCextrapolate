@@ -1,4 +1,4 @@
-version: '1.0.{build}'
+version: '1.1.{build}'
 image: Visual Studio 2022
 platform: x64
 clone_depth: 1
@@ -7,23 +7,35 @@ build_script:
     $ErrorActionPreference = 'Stop'
     $py = 'C:\Python311-x64\python.exe'
     function Run([string]$exe, [string[]]$argv) {
+      # Native programs write warnings and progress to stderr even when successful.
+      # Keep PowerShell exceptions strict outside this wrapper; check process exit here.
+      $ErrorActionPreference = 'Continue'
+      $PSNativeCommandUseErrorActionPreference = $false
       & $exe @argv
-      if ($LASTEXITCODE -ne 0) { throw "$exe failed: $LASTEXITCODE" }
+      $code = $LASTEXITCODE
+      if ($code -ne 0) { throw "$exe failed: $code" }
     }
     $dest = Join-Path $PWD 'FG-SceneReplay'
     $runtime = Join-Path $dest 'runtime'
+    $venv = Join-Path $PWD 'scene-build-env'
+    Run $py @('-m','venv',$venv)
+    $vpy = Join-Path $venv 'Scripts\python.exe'
+    Run $vpy @('-m','pip','--isolated','install','--disable-pip-version-check','--no-cache-dir','--only-binary=:all:','--index-url','https://pypi.org/simple','--extra-index-url','https://download.pytorch.org/whl/cu128','torch==2.8.0+cu128','torchvision==0.23.0+cu128','numpy==2.2.6','opencv-python==4.12.0.88','transformers==4.51.3','Pillow==11.3.0')
+    Run $vpy @('-m','pip','check')
     New-Item -ItemType Directory -Force $runtime | Out-Null
     Run 'curl.exe' @('--fail','--location','--silent','--show-error','--retry','3','https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip','-o','python-embed.zip')
     Expand-Archive python-embed.zip $runtime
     $pth = Join-Path $runtime 'python311._pth'
     @('python311.zip','.','Lib\site-packages','import site') | Set-Content -Encoding ascii $pth
-    $site = Join-Path $runtime 'Lib\site-packages'
-    Run $py @('-m','pip','install','--disable-pip-version-check','--target',$site,'torch==2.8.0','torchvision==0.23.0','--index-url','https://download.pytorch.org/whl/cu128')
-    Run $py @('-m','pip','install','--disable-pip-version-check','--target',$site,'numpy==2.2.6','opencv-python==4.12.0.88','transformers==4.51.3','Pillow==11.3.0')
-    Run $py @('-m','pip','install','--disable-pip-version-check','pyinstaller==6.14.2')
+    $lib = Join-Path $runtime 'Lib'
+    New-Item -ItemType Directory -Force $lib | Out-Null
+    Copy-Item -LiteralPath (Join-Path $venv 'Lib\site-packages') -Destination $lib -Recurse
+    Remove-Item -LiteralPath $venv -Recurse -Force
+    Run $py @('-m','venv',$venv)
+    Run $vpy @('-m','pip','--isolated','install','--disable-pip-version-check','--no-cache-dir','pyinstaller==6.14.2')
     Copy-Item scene-replay\scene_replay.py,scene-replay\README.txt $dest
-    Run $py @('-m','PyInstaller','--noconfirm','--clean','--onefile','--name','FG-SceneReplay','--distpath',$dest,'scene-replay\launcher.py')
-    Run (Join-Path $runtime 'python.exe') @('-c','import torch, transformers, cv2; from transformers import AutoImageProcessor, AutoModelForDepthEstimation; print(torch.__version__,torch.version.cuda); assert torch.version.cuda == "12.8"')
+    Run $vpy @('-m','PyInstaller','--noconfirm','--clean','--onefile','--name','FG-SceneReplay','--distpath',$dest,'scene-replay\launcher.py')
+    Run (Join-Path $runtime 'python.exe') @('-c','import torch, transformers, cv2, numpy; from transformers import AutoImageProcessor, AutoModelForDepthEstimation; print(torch.__version__,torch.version.cuda,numpy.__version__); assert torch.version.cuda == "12.8"; assert numpy.__version__ == "2.2.6"')
     Run (Join-Path $dest 'FG-SceneReplay.exe') @('--self-test')
     Run '7z.exe' @('a','-tzip','-mx=1','FG-SceneReplay-Windows-x64.zip','FG-SceneReplay\*')
 test: off
