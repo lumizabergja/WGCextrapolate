@@ -56,13 +56,7 @@ $deps | Set-Content -Encoding ascii portable\DEPENDENCIES.txt
 foreach ($dll in @('nvinfer_10.dll','cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
     if (!(Test-Path "portable\$dll")) { throw "Required packaged runtime missing: $dll" }
 }
-foreach ($m in [regex]::Matches($deps,'(?im)^\s+([a-z0-9_.-]+\.dll)\s*
-if ($env:GITHUB_ACTIONS -eq 'true') { Write-Host 'Portable files built and version check passed'; return }
-New-Item -ItemType Directory -Force ..\artifacts | Out-Null
-Run '7z.exe' @('a','-tzip','-mx=1','-v500m','..\artifacts\FG-Scene3D-Windows-x64.zip','.\portable\*')
-Run '7z.exe' @('t','..\artifacts\FG-Scene3D-Windows-x64.zip.001')
-Get-ChildItem ..\artifacts -Filter '*.zip.*' | Sort-Object Name | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash )  $($_.Name)" } | Set-Content -Encoding ascii ..\artifacts\SHA256SUMS.txt
-)) {
+foreach ($m in [regex]::Matches($deps,'(?im)^\s+([a-z0-9_.-]+\.dll)\s*$')) {
     $dll=$m.Groups[1].Value
     if ($dll -ieq 'nvcuda.dll' -or $dll -match '^(api-ms-|ext-ms-)') { continue }
     if (!(Test-Path "portable\$dll") -and !(Test-Path "$env:windir\System32\$dll")) { throw "Missing executable dependency: $dll" }
