@@ -1,0 +1,77 @@
+name: FG Scene Replay Windows x64
+on:
+  push:
+    branches: [fg-scene-replay-prototype]
+    paths:
+      - '.github/workflows/scene-replay.yml'
+      - 'scene-replay/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+      - name: Build and validate portable Windows application
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = (Get-Command python.exe -ErrorAction Stop).Source
+          function Run([string]$exe, [string[]]$argv) {
+            # Native programs write warnings and progress to stderr even when successful.
+            # Keep PowerShell exceptions strict outside this wrapper; check process exit here.
+            $ErrorActionPreference = 'Continue'
+            $PSNativeCommandUseErrorActionPreference = $false
+            & $exe @argv
+            $code = $LASTEXITCODE
+            if ($code -ne 0) { throw "$exe failed: $code" }
+          }
+          $dest = Join-Path $PWD 'FG-SceneReplay'
+          $runtime = Join-Path $dest 'runtime'
+          $venv = Join-Path $PWD 'scene-build-env'
+          Run $py @('-m','venv',$venv)
+          $vpy = Join-Path $venv 'Scripts\python.exe'
+          Run $vpy @('-m','pip','--isolated','install','--disable-pip-version-check','--no-cache-dir','--only-binary=:all:','--index-url','https://pypi.org/simple','--extra-index-url','https://download.pytorch.org/whl/cu128','torch==2.8.0+cu128','torchvision==0.23.0+cu128','numpy==2.2.6','opencv-python==4.12.0.88','transformers==4.51.3','Pillow==11.3.0')
+          Run $vpy @('-m','pip','check')
+          New-Item -ItemType Directory -Force $runtime | Out-Null
+          Run 'curl.exe' @('--fail','--location','--silent','--show-error','--retry','3','--connect-timeout','30','https://www.python.org/ftp/python/3.11.9/python-3.11.9-embed-amd64.zip','-o','python-embed.zip')
+          Expand-Archive python-embed.zip $runtime
+          $pth = Join-Path $runtime 'python311._pth'
+          @('python311.zip','.','Lib\site-packages','import site') | Set-Content -Encoding ascii $pth
+          $lib = Join-Path $runtime 'Lib'
+          New-Item -ItemType Directory -Force $lib | Out-Null
+          Copy-Item -LiteralPath (Join-Path $venv 'Lib\site-packages') -Destination $lib -Recurse
+          Remove-Item -LiteralPath $venv -Recurse -Force
+          Run $py @('-m','venv',$venv)
+          Run $vpy @('-m','pip','--isolated','install','--disable-pip-version-check','--no-cache-dir','pyinstaller==6.14.2')
+          Copy-Item scene-replay\scene_replay.py,scene-replay\README.txt $dest
+          Run $vpy @('-m','PyInstaller','--noconfirm','--clean','--onefile','--name','FG-SceneReplay','--distpath',$dest,'scene-replay\launcher.py')
+          $validation = Join-Path $PWD 'validate_scene_runtime.py'
+          @'
+          import torch
+          import torchvision
+          import cv2
+          import numpy
+          from transformers import AutoImageProcessor, AutoModelForDepthEstimation
+          print("Runtime:", torch.__version__, torch.version.cuda, numpy.__version__)
+          assert torch.version.cuda == "12.8", "Unexpected CUDA runtime"
+          assert numpy.__version__ == "2.2.6", "Unexpected NumPy version"
+          assert torch.ones(2).sum().item() == 2
+          print("Runtime import and CPU tensor smoke test passed.")
+          '@ | Set-Content -LiteralPath $validation -Encoding ascii
+          Run (Join-Path $runtime 'python.exe') @($validation)
+          Run (Join-Path $dest 'FG-SceneReplay.exe') @('--self-test')
+      - name: Upload single portable application artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FG-SceneReplay-Windows-x64
+          path: FG-SceneReplay/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 3
