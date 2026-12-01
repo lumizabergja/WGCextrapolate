@@ -9,6 +9,35 @@ function GetFile($url,$dest) {
     Run 'curl.exe' @('-fL','--retry','3','--silent','--show-error','-o',$dest,$url)
     if (!(Test-Path $dest)) { throw "Missing $dest" }
 }
+function Pack([string]$name,[string]$folder) {
+  $art=Join-Path (Split-Path $PSScriptRoot -Parent) 'artifacts'
+  New-Item -ItemType Directory -Force $art | Out-Null
+  $archive=Join-Path $art "$name.zip"
+  Push-Location $folder
+  try {
+    Run '7z.exe' @('a','-tzip','-mx=1','-v250m',$archive,'.\*')
+    Run '7z.exe' @('t',"$archive.001")
+  } finally { Pop-Location }
+  Get-ChildItem $art -Filter "$name.zip.*" | Sort-Object Name | ForEach-Object {
+    "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash)  $($_.Name)"
+  } | Set-Content -Encoding ascii (Join-Path $art "$name-SHA256SUMS.txt")
+}
+function GetTRT {
+  GetFile 'https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/10.13.0/zip/TensorRT-10.13.0.35.Windows.win10.cuda-12.9.zip' 'trt.zip'
+  Run '7z.exe' @('x','-y','-otrt','trt.zip')
+  $script:trt=(Get-ChildItem trt -Directory | Where-Object {Test-Path "$($_.FullName)\include\NvInfer.h"} | Select-Object -First 1).FullName
+  if (!$script:trt) { throw 'TensorRT SDK missing' }
+}
+if ($env:SCENE_PACKAGE -eq 'TensorRT') {
+  GetTRT
+  New-Item -ItemType Directory -Force trt-package | Out-Null
+  Copy-Item "$trt\lib\*.dll" trt-package
+  if (Test-Path "$trt\bin\*.dll") { Copy-Item "$trt\bin\*.dll" trt-package }
+  Copy-Item "$trt\bin\trtexec.exe" trt-package
+  if (Test-Path "$trt\LICENSE") { Copy-Item "$trt\LICENSE" trt-package\TENSORRT-LICENSE.txt }
+  Pack 'FG-Scene3D-TensorRT-x64' (Resolve-Path trt-package).Path
+  exit 0
+}
 $cuda=Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA\v12.9'
 if (!(Test-Path "$cuda\bin\nvcc.exe") -or !(Test-Path "$cuda\bin\cublas64_12.dll") -or !(Get-ChildItem "$cuda\bin\nvrtc64*.dll" -ErrorAction SilentlyContinue)) {
     GetFile 'https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe' 'cuda.exe'
@@ -23,10 +52,7 @@ $headers='https://raw.githubusercontent.com/joelngwt/CloudyNvCapture/master/inc/
 foreach ($name in @('nvFBC.h','nvFBCCuda.h')) { GetFile "$headers/$name" "sdk\$name" }
 $header=Get-Content sdk\nvFBC.h -Raw
 if ($header -notmatch '#define\s+NVFBC_CREATE_PARAMS_VER\s') { Add-Content sdk\nvFBC.h '#define NVFBC_CREATE_PARAMS_VER NVFBC_CREATE_PARAMS_VER_2' }
-GetFile 'https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/10.13.0/zip/TensorRT-10.13.0.35.Windows.win10.cuda-12.9.zip' 'trt.zip'
-Run '7z.exe' @('x','-y','-otrt','trt.zip')
-$trt=(Get-ChildItem trt -Directory | Where-Object {Test-Path "$($_.FullName)\include\NvInfer.h"} | Select-Object -First 1).FullName
-if (!$trt) { throw 'TensorRT SDK missing' }
+GetTRT
 $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
 if (!$vs) { throw 'MSVC missing' }
@@ -92,7 +118,13 @@ if (Test-Path (Join-Path $system 'nvcuda.dll')) {
 } else {
     Write-Host 'GPU driver not installed on CI: skipping executable startup check only. Link, import audit and shader compilation passed.'
 }
-New-Item -ItemType Directory -Force ..\artifacts | Out-Null
-Run '7z.exe' @('a','-tzip','-mx=1','-v500m','..\artifacts\FG-Scene3D-Windows-x64.zip','.\portable\*')
-Run '7z.exe' @('t','..\artifacts\FG-Scene3D-Windows-x64.zip.001')
-Get-ChildItem ..\artifacts -Filter '*.zip.*' | Sort-Object Name | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash )  $($_.Name)" } | Set-Content -Encoding ascii ..\artifacts\SHA256SUMS.txt
+# Retain the audited CUDA dependencies and application in this job.
+# TensorRT and trtexec are published by the separate runtime job.
+$trtFiles=@(Get-ChildItem "$trt\lib\*.dll" -File)
+if (Test-Path "$trt\bin\*.dll") { $trtFiles+=@(Get-ChildItem "$trt\bin\*.dll" -File) }
+foreach($file in $trtFiles) {
+  $p=Join-Path 'portable' $file.Name
+  if(Test-Path $p) { Remove-Item -LiteralPath $p -Force }
+}
+Remove-Item portable\trtexec.exe -Force
+Pack 'FG-Scene3D-App-x64' (Resolve-Path portable).Path

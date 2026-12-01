@@ -8,9 +8,12 @@ branches:
     - fg-scene3d-live-v1
 environment:
   APPVEYOR_ARTIFACT_UPLOAD_TIMEOUT: 1800
+  matrix:
+    - SCENE_PACKAGE: App
+    - SCENE_PACKAGE: TensorRT
 build_script:
   - ps: .\scene3d\CI.ps1
 test: off
 artifacts:
-  - path: artifacts\FG-Scene3D-Windows-x64.zip.*
-  - path: artifacts\SHA256SUMS.txt
+  - path: artifacts\FG-Scene3D-*.zip.*
+  - path: artifacts\*-SHA256SUMS.txt
