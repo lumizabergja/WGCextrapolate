@@ -2,6 +2,7 @@ $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 function Run($exe,[string[]]$arguments) {
     $ErrorActionPreference='Continue'
+    $PSNativeCommandUseErrorActionPreference=$false
     & $exe @arguments
     if ($LASTEXITCODE -ne 0) { throw "$exe failed: $LASTEXITCODE" }
 }
@@ -32,7 +33,8 @@ $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component
 if (!$vs) { throw 'MSVC missing' }
 $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
 $cmd='call "'+$vc+'" && "'+$cuda+'\bin\nvcc.exe" -std=c++17 -O3 -arch=sm_120 -Xcompiler="/EHsc /MD" -I"sdk" -I"'+$trt+'\include" scene.cu -o portable\FGScene3D.exe -L"'+$trt+'\lib" -lnvinfer_10 -lcuda -ld3d11 -ldxgi -ld3dcompiler -luser32'
-Run 'cmd.exe' @('/d','/s','/c',$cmd)
+@('@echo off',$cmd,'exit /b %errorlevel%') | Set-Content -Encoding ascii build-native.cmd
+Run 'cmd.exe' @('/d','/c','build-native.cmd')
 if (!(Test-Path portable\FGScene3D.exe)) { throw 'Executable missing' }
 Copy-Item scene.hlsl,Start-FG.cmd,README.txt portable
 Copy-Item "$trt\lib\*.dll" portable
@@ -45,6 +47,7 @@ GetFile 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4
 GetFile 'https://raw.githubusercontent.com/DepthAnything/Depth-Anything-V2/main/LICENSE' 'portable\DEPTH-LICENSE.txt'
 if (Test-Path "$trt\LICENSE") { Copy-Item "$trt\LICENSE" portable\TENSORRT-LICENSE.txt }
 Run '.\portable\FGScene3D.exe' @('--version')
+if ($env:GITHUB_ACTIONS -eq 'true') { Write-Host 'Portable files built and version check passed'; return }
 New-Item -ItemType Directory -Force ..\artifacts | Out-Null
 Run '7z.exe' @('a','-tzip','-mx=1','-v500m','..\artifacts\FG-Scene3D-Windows-x64.zip','.\portable\*')
 Run '7z.exe' @('t','..\artifacts\FG-Scene3D-Windows-x64.zip.001')

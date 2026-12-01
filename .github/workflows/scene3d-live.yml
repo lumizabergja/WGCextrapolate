@@ -1,0 +1,24 @@
+name: FG Scene3D live Windows x64
+on:
+  push:
+    branches: [fg-scene3d-live-github]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile native CUDA and DX11 live renderer
+        shell: pwsh
+        run: ./scene3d/CI.ps1
+      - name: Upload portable application
+        uses: actions/upload-artifact@v4
+        with:
+          name: FG-Scene3D-Live-Windows-x64
+          path: scene3d/portable/
+          if-no-files-found: error
+          compression-level: 1
+          retention-days: 3
