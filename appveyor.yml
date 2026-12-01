@@ -1,4 +1,4 @@
-version: '5060.10.{build}'
+version: '5060.11.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -6,6 +6,11 @@ clone_depth: 1
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
+      $python64 = 'C:\Python312-x64\python.exe'
+      if (!(Test-Path -LiteralPath $python64)) { throw 'Python 3.12 x64 missing from worker image' }
+      $env:Path = 'C:\Python312-x64;C:\Python312-x64\Scripts;' + $env:Path
+      & $python64 -c "import struct,sys; print(sys.executable, struct.calcsize('P')*8); assert struct.calcsize('P') == 8"
+      if ($LASTEXITCODE -ne 0) { throw 'Expected 64-bit Python' }
       Write-Host 'Blackwell UltraLite: verifying source archive'
       $zip = 'FG-RTX5060Ti-V133-Source.zip'
       $expected = 'fea09eda8bac77d2c1f316b2f727bf633ae00c77e8ea5f5f86d2ba4a9ad98fd5'
@@ -36,7 +41,7 @@ build_script:
       if ($LASTEXITCODE -ne 0) { throw 'AI model download failed' }
       if ((Get-FileHash fg\ai-runtime\ai-depth.onnx -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beaeaeacdb66fc067fc82dd30463b255549367dc251d6cdff3db31bc3edf0750') { throw 'AI model hash mismatch' }
       Write-Host 'Specialize metric depth for DirectML: fixed 1x3x252x336, normalize Reshape allowzero'
-      & python -m pip install --disable-pip-version-check onnx==1.19.1 onnxruntime==1.23.2
+      & $python64 -m pip install --disable-pip-version-check --only-binary=:all: onnx==1.19.1 onnxruntime==1.23.2
       if ($LASTEXITCODE -ne 0) { throw 'ONNX model preparation dependencies failed' }
       $prepareDepth = @'
       from pathlib import Path
@@ -84,7 +89,7 @@ build_script:
       print(f"Fixed input {shape}; normalized {count} Reshape attributes; CPU equivalence passed")
       '@
       Set-Content -LiteralPath prepare-depth-dml.py -Value $prepareDepth -Encoding ASCII
-      & python prepare-depth-dml.py
+      & $python64 prepare-depth-dml.py
       if ($LASTEXITCODE -ne 0) { throw 'DirectML model specialization or CPU equivalence failed' }
       Add-Content -LiteralPath AI-DEPTH-EXPERIMENTAL.txt -Value 'DirectML compatibility revision: fixed 252x336 inference input (4:3), Reshape allowzero normalization, CPU equivalence checked against the hash-pinned original export during build. DirectML execution on actual GPU remains unverified.'
       $path = 'fg\Build-V117.ps1'
