@@ -434,3 +434,36 @@ s=p.read_text()
 if '[Warp]' in s:s=s.replace('[Warp]','[Warp]\ngenerated_mouse_correction=1',1)
 else:s+='\\n[Warp]\\ngenerated_mouse_correction=1\\n'.replace('\\n','\n')
 p.write_text(s)
+
+# Avoid mixing two positions of a moving silhouette on the same generated frame.
+p=root/'source/v117_extrapolation.h'
+s=p.read_text()
+s=once(s,'    return lerp(base,next,saturate(confidence));','''    float3 separation=abs(next.rgb-base.rgb);
+    float travel=length(horizon*v/motionInv);
+    if(travel>.75 && max(separation.r,max(separation.g,separation.b))>.045) {
+        // Verify motion correspondence beside the sample as well as at its center.
+        // A single matching texel can otherwise admit a piece of old foreground.
+        float2 across=normalize(float2(-v.y/motionInv.y,v.x/motionInv.x))*motionInv*1.5;
+        float3 e1=abs(currentFrame.SampleLevel(samp,q+across,0).rgb-
+                      previousFrame.SampleLevel(samp,old+across,0).rgb);
+        float3 e2=abs(currentFrame.SampleLevel(samp,q-across,0).rgb-
+                      previousFrame.SampleLevel(samp,old-across,0).rgb);
+        float patch=.5*dot(e1+e2,float3(.299,.587,.114));
+        return confidence>=.60 && patch<.105 ? next : base;
+    }
+    return lerp(base,next,saturate(confidence));''')
+p.write_text(s)
+p=root/'source/ultra_native_framewarp.h'
+s=p.read_text()
+s=once(s,'scene=lerp(lerp(scene,base,.65*edge),recovered,agree*clean*edge);','''// A marginal history sample must not leave a translucent outline.
+                // Verify a second point farther into the visible background.
+                float2 probe2=probe+(probe-uv);
+                float2 ref2=mapPrevious(probe2);
+                if(edge>.50 && agree*clean>.80 && all(probe2>=0) && all(probe2<=1) &&
+                   all(ref2>=0) && all(ref2<=1)) {
+                    float3 gap=abs(Warped.SampleLevel(linearClamp,probe2,0).rgb-
+                                   Previous.SampleLevel(linearClamp,ref2,0).rgb);
+                    if(max(gap.r,max(gap.g,gap.b))<.075 &&
+                       PreviousMask.SampleLevel(linearClamp,ref2,0)<.10)scene=recovered;
+                }''')
+p.write_text(s)
