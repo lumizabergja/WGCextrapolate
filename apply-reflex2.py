@@ -205,3 +205,113 @@ s=s.replace('int main() {','''int main() {
         std::printf("Compiled final camera shader %s\\n",entry);
     }''')
 p.write_text(s)
+
+# Build a temporal foreground mask from pristine captures and composite the latest
+# foreground at the final output stage on both real and generated frames.
+def once(s, a, b):
+    if s.count(a)!=1: raise RuntimeError("Foreground patch anchor: "+a)
+    return s.replace(a,b)
+
+p=root/'source/v130_protected_warp.h'
+s=p.read_text()
+i=s.index('    float evidence=')
+j=s.index('    return float4(saturate(m)',i)
+s=s[:i]+'''    float travel=length((q-u)/pixel);
+    float evidence=historyValid*smoothstep(.6,3.5,travel)*(inside(q)?1:0);
+    float fixedScreen=smoothstep(.007,.05,world-same)*(1-smoothstep(.035,.13,same));
+    float worldMatch=smoothstep(.008,.065,same-world);
+    float old=historyValid>.5?protectOld.SampleLevel(bilinear,u,0).r:0;
+    float keep=old*(1-smoothstep(.03,.14,same))*(1-worldMatch*evidence);
+    float2 center=abs((u-.5)/pixel);
+    float reticle=(max(center.x,center.y)<44 && min(center.x,center.y)<5)?1:0;
+    float prior=max(max(hp,wp),reticle);
+    float detected=evidence*prior*fixedScreen;
+    // Sway and reload move the silhouette. Test nearby old screen positions
+    // when a textured lower-screen pixel disagrees with the camera transform.
+    if(wp>.2 && evidence>.1 && world>.04 && same>.025) {
+        float local=same;
+        [unroll]for(int k=1;k<5;++k)
+            local=min(local,diff(c,realOld.SampleLevel(bilinear,u+offsets[k]*pixel*2,0).rgb));
+        detected=max(detected,wp*evidence*smoothstep(.025,.13,world-local)*(1-smoothstep(.025,.085,local)));
+    }
+    float m=max(g,max(detected,keep*.96));
+'''+s[j:]
+s=once(s,'    ID3D12Resource* NativeMask()', '''    UINT ForegroundIndex() const {return index_;}
+    ID3D12Resource* Original(UINT i) const {return real_[i].Get();}
+    ID3D12Resource* Mask(UINT i) const {return mask_[i].Get();}
+    ID3D12Resource* NativeMask()''')
+s=once(s,'Params p,ID3D12Resource* generatedSource){','Params p,ID3D12Resource* generatedSource,bool maskOnly=false){')
+s=once(s,'        Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);draw(warp_', '        if(!maskOnly){Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);draw(warp_')
+s=once(s,'target);Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);','target);Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);}')
+p.write_text(s)
+p=root/'source/main.cpp'
+s=p.read_text()
+s=once(s,'if(v130WarpEnabled_)d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),v132Native_);','if(nativeWarp_ || v130WarpEnabled_)d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),nativeWarp_ || v132Native_);')
+s=once(s,'if(v130WarpEnabled_){d.v130Warp.ResetHistory();','if(nativeWarp_ || v130WarpEnabled_){d.v130Warp.ResetHistory();')
+s=once(s,'if(v130WarpEnabled_ && !d.v130Warp.Available','if((nativeWarp_ || v130WarpEnabled_) && !d.v130Warp.Available')
+s=once(s,'BindPrediction(d.device.Get(),d.v129Surface.Get());','BindPrediction(d.device.Get(),d.v129Surface.Get(),d.v130Warp);')
+s=once(s,'if(std::abs(dx)+std::abs(dy)>1e-6f) {','{')
+s=once(s,'dx,dy,v130TanX,v130TanY);','dx,dy,v130TanX,v130TanY,d.v130Warp.ForegroundIndex());')
+i=s.index('const UINT64 warpDone=',s.index('const auto poseTime=',s.index('// NGX registration/late')))
+s=s[:i]+'''V130ProtectedWarp::Params mask{};
+                    if(v130Anchor>0 && poseTime>v130Anchor && poseTime-v130Anchor<freq/10) {
+                        const auto motion=v130CameraBetween(v130Anchor,poseTime);
+                        mask.historyX=motion.first;mask.historyY=motion.second;mask.historyValid=1;
+                    }
+                    v130Anchor=poseTime;
+                    mask.tanX=v130TanX;mask.tanY=v130TanY;mask.invW=1.f/d.width;mask.invH=1.f/d.height;
+                    mask.keyR=gCrosshairKeyRed;mask.keyG=gCrosshairKeyGreen;mask.keyB=gCrosshairKeyBlue;
+                    mask.keyThreshold=gCrosshairColorThreshold;
+                    d.v130Warp.Submit(d.queue.Get(),d.frameFence.Get(),d.nextAllocatorFenceValue++,d.backBuffers[frame].Get(),
+                        d.cachedBackbufferRtvs[frame],true,true,mask,nullptr,true);
+                    '''+s[i:]
+s=once(s,'&SampleUltraNativeCamera,v130Aspect,','&SampleUltraNativeCamera,d.v130Warp.ForegroundIndex(),v130Aspect,')
+s=once(s,'gDLSS.CompactFlowHeight(),priorScale,true);','gDLSS.CompactFlowHeight(),priorScale,true,nativeWarp_);')
+p.write_text(s)
+p=root/'source/v117_extrapolation.h'
+s=p.read_text()
+s=once(s,'float priorScale,bool fastMode=false)', 'float priorScale,bool fastMode=false,bool autoForeground=false)')
+s=once(s,'0.12f,0.055f,0.12f,0.005f,','0.12f,autoForeground?-1.f:0.055f,autoForeground?-1.f:0.12f,autoForeground?0.f:0.005f,')
+p.write_text(s)
+p=root/'source/ultra_native_framewarp.h'
+s=p.read_text()
+s='#include "v130_protected_warp.h"\n'+s
+s=once(s,'D3D12_GPU_DESCRIPTOR_HANDLE predictedSrv_{};', 'D3D12_GPU_DESCRIPTOR_HANDLE table_[2][2]{};')
+s=once(s,'dh.NumDescriptors=2;dh.Flags','dh.NumDescriptors=12;dh.Flags')
+s=once(s,'range.NumDescriptors=1','range.NumDescriptors=3')
+i=s.index('void BindPrediction(')
+j=s.index('    void DrawPrediction',i)
+s=s[:i]+'''void BindPrediction(ID3D12Device* dev,ID3D12Resource* prediction,const V130ProtectedWarp& foreground) {
+        auto cpu=sampleHeap_->GetCPUDescriptorHandleForHeapStart();
+        auto gpu=sampleHeap_->GetGPUDescriptorHandleForHeapStart();
+        const UINT stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        for(UINT source=0;source<2;++source)for(UINT i=0;i<2;++i) {
+            table_[source][i]=gpu;
+            ID3D12Resource* resources[]={source?prediction:result_.Get(),foreground.Original(i),foreground.Mask(i)};
+            for(auto* resource:resources) {
+                dev->CreateShaderResourceView(resource,nullptr,cpu);cpu.ptr+=stride;gpu.ptr+=stride;
+            }
+        }
+    }
+'''+s[j:]
+s=once(s,'float tanX,float tanY) {','float tanX,float tanY,UINT foreground) {')
+s=once(s,'(0,predictedSrv_)','(0,table_[1][foreground])')
+s=once(s,'(*sample)(LONGLONG),float aspect','(*sample)(LONGLONG),UINT foreground,float aspect')
+s=once(s,'SetGraphicsRootDescriptorTable(0,sampleHeap_->GetGPUDescriptorHandleForHeapStart())','SetGraphicsRootDescriptorTable(0,table_[0][foreground])')
+s=once(s,'float4 VS(uint id:', '''Texture2D<float4> Original:register(t1);
+Texture2D<float> Mask:register(t2);
+float4 composite(int2 p,float4 world){
+    return lerp(world,Original.Load(int3(p,0)),smoothstep(.11,.72,Mask.Load(int3(p,0))));
+}
+float4 VS(uint id:''')
+s=once(s,'return float4(Warped.Load(int3(int2(position.xy),0)).rgb,1.0);','return composite(int2(position.xy),float4(Warped.Load(int3(int2(position.xy),0)).rgb,1.0));')
+s=once(s,'    if(uv.y<=.055 || uv.y>=.88 || dot(center,center)<=.005*.005)return base;', '')
+i=s.index('    float2 qc=')
+j=s.index('\n}',i)
+s=s[:i]+'''    float4 world=base;
+    if(all(q>=0) && all(q<=1)){
+        float contaminated=smoothstep(.12,.75,Mask.SampleLevel(linearClamp,q,0));
+        world=lerp(Warped.SampleLevel(linearClamp,q,0),base,contaminated);
+    }
+    return composite(int2(pos.xy),world);'''+s[j:]
+p.write_text(s)
