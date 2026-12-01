@@ -78,3 +78,107 @@ main.write_text(s,encoding="utf-8")
 (root/"REFLEX2-EXPERIMENTAL.txt").write_text(Path("REFLEX2-EXPERIMENTAL.txt").read_text(encoding="utf-8"),encoding="utf-8")
 # Preserve old build output name for CI; add instructions to the source archive.
 print("UltraLite native NGX final-present experiment applied. Frame Warp default OFF.")
+
+from pathlib import Path
+p=Path('fg/source/ultra_native_framewarp.h')
+s=p.read_text().replace('Ptr<ID3D12PipelineState> blit_;','Ptr<ID3D12PipelineState> blit_, generated_;\n    D3D12_GPU_DESCRIPTOR_HANDLE predictedSrv_{};')
+s=s.replace('dh.NumDescriptors=1;dh.Flags','dh.NumDescriptors=2;dh.Flags')
+start=s.index('        D3D12_ROOT_PARAMETER param')
+end=s.index('        Ptr<ID3DBlob>',start)
+s=s[:start]+'''        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable={1,&range};params[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[1].Constants={0,0,6};params[1].ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler{};
+        sampler.Filter=D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+        sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxAnisotropy=1;sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;
+        sampler.ShaderVisibility=D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rs{};rs.NumParameters=2;rs.pParameters=params;
+        rs.NumStaticSamplers=1;rs.pStaticSamplers=&sampler;
+        rs.Flags=D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+'''+s[end:]
+pos=s.index(')SHADER"')
+s=s[:pos]+'''SamplerState linearClamp : register(s0);
+cbuffer Camera : register(b0){float2 angle;float2 tanHalf;float2 invSize;};
+float4 PSGenerated(float4 pos:SV_Position):SV_Target {
+    float2 uv=pos.xy*invSize;
+    float2 center=(uv-.5)*float2(invSize.y/invSize.x,1);
+    float4 base=Warped.Load(int3(int2(pos.xy),0));
+    if(uv.y<=.055 || uv.y>=.88 || dot(center,center)<=.005*.005)return base;
+    float3 ray=float3((2*uv-1)*tanHalf,1);
+    float sy,cy,sp,cp;sincos(angle.x,sy,cy);sincos(angle.y,sp,cp);
+    ray=float3(cy*ray.x+sy*ray.z,ray.y,cy*ray.z-sy*ray.x);
+    ray=float3(ray.x,cp*ray.y+sp*ray.z,cp*ray.z-sp*ray.y);
+    float2 q=.5+.5*ray.xy/(max(.05,ray.z)*tanHalf);
+    float2 qc=(q-.5)*float2(invSize.y/invSize.x,1);
+    if(any(q<0)||any(q>1)||q.y<=.055||q.y>=.88||dot(qc,qc)<=.005*.005)return base;
+    return Warped.SampleLevel(linearClamp,q,0);
+}
+'''+s[pos:]
+pos=s.index('\n    }\n    UINT64 Pending')
+s=s[:pos]+'''
+        ps.Reset();error.Reset();
+        Check(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"PSGenerated","ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&ps,&error),"generated correction shader");
+        p.PS={ps->GetBufferPointer(),ps->GetBufferSize()};
+        Check(dev->CreateGraphicsPipelineState(&p,IID_PPV_ARGS(&generated_)),"generated correction pipeline");
+    }
+    void BindPrediction(ID3D12Device* dev,ID3D12Resource* prediction) {
+        const auto stride=dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto cpu=sampleHeap_->GetCPUDescriptorHandleForHeapStart();cpu.ptr+=stride;
+        predictedSrv_=sampleHeap_->GetGPUDescriptorHandleForHeapStart();predictedSrv_.ptr+=stride;
+        dev->CreateShaderResourceView(prediction,nullptr,cpu);
+    }
+    void DrawPrediction(ID3D12CommandQueue* queue,UINT index,UINT64 done,ID3D12Resource* prediction,
+                        ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE rtv,float yaw,float pitch,float tanX,float tanY) {
+        auto& slot=slots_.at(index);
+        auto* l=slot.list.Get();
+        Check(slot.alloc->Reset(),"generated allocator");Check(l->Reset(slot.alloc.Get(),generated_.Get()),"generated list");
+        Barrier(l,prediction,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        ID3D12DescriptorHeap* heaps[]={sampleHeap_.Get()};
+        l->SetDescriptorHeaps(1,heaps);l->SetGraphicsRootSignature(root_.Get());
+        l->SetGraphicsRootDescriptorTable(0,predictedSrv_);
+        const float args[]={yaw,pitch,tanX,tanY,1.f/w_,1.f/h_};
+        l->SetGraphicsRoot32BitConstants(1,6,args,0);
+        const D3D12_VIEWPORT vp{0,0,float(w_),float(h_),0,1};const D3D12_RECT rect{0,0,LONG(w_),LONG(h_)};
+        l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&rect);
+        l->OMSetRenderTargets(1,&rtv,FALSE,nullptr);l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l->DrawInstanced(3,1,0,0);
+        Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
+        Barrier(l,prediction,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COMMON);
+        Check(l->Close(),"generated close");
+        ID3D12CommandList* submitted[]={l};queue->ExecuteCommandLists(1,submitted);
+        slot.busy=done; // caller signals this value immediately after submission
+'''+s[pos:]
+p.write_text(s)
+p=Path('fg/source/main.cpp')
+s=p.read_text().replace('            D3D12_DESCRIPTOR_HEAP_DESC sr{};', '            if(nativeWarp_)d.experimentalWarp.BindPrediction(d.device.Get(),d.v129Surface.Get());\n            D3D12_DESCRIPTOR_HEAP_DESC sr{};',1)
+s=s.replace('if(v130WarpEnabled_)v130SpecAlpha=alpha;', 'if(nativeWarp_ || v130WarpEnabled_)v130SpecAlpha=alpha;')
+old='if(!reuseWarp && !v130WarpEnabled_){ID3D12CommandList* lists[]={d.v129CopyLists[frame].Get()};d.queue->ExecuteCommandLists(1,lists);}'
+assert s.count(old)==1
+s=s.replace(old,'''if(!reuseWarp && !v130WarpEnabled_) {
+                        bool corrected=false;
+                        if(nativeWarp_ && previousTime>0 && latestTime>previousTime && latestTime-previousTime<=freq/10) {
+                            const auto age=LONGLONG(gV131PoseAgeMs*double(freq)/1000.0);
+                            const auto anchor=std::max<LONGLONG>(1,latestTime-age);
+                            const auto prior=v130CameraBetween(std::max<LONGLONG>(1,previousTime-age),anchor);
+                            const auto current=v130CameraSince(anchor);
+                            const auto dx=std::clamp(current.first-v130SpecAlpha*prior.first,-.12f,.12f);
+                            const auto dy=std::clamp(current.second-v130SpecAlpha*prior.second,-.12f,.12f);
+                            if(std::abs(dx)+std::abs(dy)>1e-6f) {
+                                d.experimentalWarp.DrawPrediction(d.queue.Get(),frame,d.nextAllocatorFenceValue,d.v129Surface.Get(),
+                                    d.backBuffers[frame].Get(),d.cachedBackbufferRtvs[frame],dx,dy,v130TanX,v130TanY);
+                                corrected=true;
+                            }
+                        }
+                        if(!corrected) {
+                            ID3D12CommandList* lists[]={d.v129CopyLists[frame].Get()};
+                            d.queue->ExecuteCommandLists(1,lists);
+                        }
+                    }''')
+p.write_text(s)
+p=Path('fg/REFLEX2-EXPERIMENTAL.txt')
+s=p.read_text().replace('The original extrapolator produces generated images unchanged.', 'With Frame Warp enabled, generated images get a final mouse-based rotation correction. Fixed multipliers and Dynamic use the same path.')
+p.write_text(s)
