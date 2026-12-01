@@ -1,0 +1,7 @@
+FG Blackwell Scene3D NGX — experimental live build
+Based on the same hash-pinned UltraLite V133 source with existing game/PID capture, NvOFA extrapolation, DX12 presentation and optional experimental NGX native evaluator.
+Enable the existing Frame Warp checkbox to use AI metric depth and the generated-frame mesh pass. Dynamic 320 remains a target, not measured performance.
+The mesh projects a 128x72 grid reconstructed from recent metric depth, rejects discontinuities, preserves temporal foreground and leaves extrapolated color in uncovered areas. It is a visible-surface 2.5D reconstruction, not game-engine geometry or persistent world rendering.
+The asynchronous DirectML depth worker has CPU staging; no claim of zero-copy or TensorRT inference in this revision. If no suitably recent depth exists the mesh is skipped and ordinary generated camera correction remains active; no capture-backend fallback is added. Real NGX evaluation only uses accepted recent depth. NGX motion vectors remain zero and game camera data is estimated.
+Use the original nvngx_latewarp.dll from your supplied package beside FG.exe if needed. If the artifact is labeled Update, merge into your existing working FG folder.
+Use only in offline/authorized gameplay; no FACEIT approval, GPU performance or live latency validation. No injection or game memory access added. Existing startup crash not reproduced or confirmed fixed.
