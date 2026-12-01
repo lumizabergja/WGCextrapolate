@@ -10,9 +10,9 @@ function GetFile($url,$dest) {
     if (!(Test-Path $dest)) { throw "Missing $dest" }
 }
 $cuda=Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA\v12.9'
-if (!(Test-Path "$cuda\bin\nvcc.exe")) {
+if (!(Test-Path "$cuda\bin\nvcc.exe") -or !(Test-Path "$cuda\bin\cublas64_12.dll") -or !(Get-ChildItem "$cuda\bin\nvrtc64*.dll" -ErrorAction SilentlyContinue)) {
     GetFile 'https://developer.download.nvidia.com/compute/cuda/12.9.1/network_installers/cuda_12.9.1_windows_network.exe' 'cuda.exe'
-    $p=Start-Process (Resolve-Path 'cuda.exe') -ArgumentList '-s','-n','nvcc_12.9','cudart_12.9','thrust_12.9','cublas_12.9','cublas_dev_12.9' -PassThru -Wait
+    $p=Start-Process (Resolve-Path 'cuda.exe') -ArgumentList '-s','-n','nvcc_12.9','cudart_12.9','thrust_12.9','cublas_12.9','cublas_dev_12.9','nvrtc_12.9' -PassThru -Wait
     if ($p.ExitCode -notin @(0,3010)) { throw "CUDA installer: $($p.ExitCode)" }
 }
 if (!(Test-Path "$cuda\bin\nvcc.exe")) { throw 'CUDA not installed' }
@@ -31,7 +31,7 @@ $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
 if (!$vs) { throw 'MSVC missing' }
 $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-$cmd='call "'+$vc+'" && "'+$cuda+'\bin\nvcc.exe" -std=c++17 -O3 -arch=sm_120 -Xcompiler="/EHsc /MD" -I"sdk" -I"'+$trt+'\include" scene.cu -o portable\FGScene3D.exe -L"'+$trt+'\lib" -lnvinfer_10 -lcuda -ld3d11 -ldxgi -ld3dcompiler -luser32'
+$cmd='call "'+$vc+'" && "'+$cuda+'\bin\nvcc.exe" -std=c++17 -O3 --cudart shared -arch=sm_120 -Xcompiler="/EHsc /MD" -I"sdk" -I"'+$trt+'\include" scene.cu -o portable\FGScene3D.exe -L"'+$trt+'\lib" -lnvinfer_10 -lcuda -ld3d11 -ldxgi -ld3dcompiler -luser32'
 Run 'cmd.exe' @('/d','/s','/c',$cmd)
 if (!(Test-Path portable\FGScene3D.exe)) { throw 'Executable missing' }
 Copy-Item scene.hlsl,Start-FG.cmd,README.txt portable
@@ -41,10 +41,57 @@ Copy-Item "$trt\bin\trtexec.exe" portable
 foreach ($name in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
   Copy-Item (Join-Path "$cuda\bin" $name) portable
 }
+# Include CUDA runtime compiler and builtins, plus app-local MSVC runtimes.
+Get-ChildItem "$cuda\bin" -File | Where-Object { $_.Name -match '^(nvrtc|nvJitLink|cufft|curand|cusolver|cusparse).*\.dll$' } | Copy-Item -Destination portable
+$redist=Get-ChildItem (Join-Path $vs 'VC\Redist\MSVC') -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+if ($redist) {
+  Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' | ForEach-Object { Copy-Item "$($_.FullName)\*.dll" portable -Force }
+}
 GetFile 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx' 'portable\depth.onnx'
 GetFile 'https://raw.githubusercontent.com/DepthAnything/Depth-Anything-V2/main/LICENSE' 'portable\DEPTH-LICENSE.txt'
 if (Test-Path "$trt\LICENSE") { Copy-Item "$trt\LICENSE" portable\TENSORRT-LICENSE.txt }
-Run '.\portable\FGScene3D.exe' @('--version')
+# Inspect reachable PE imports without requiring a GPU driver on AppVeyor.
+$toolset=Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+$dumpbin=Join-Path $toolset.FullName 'bin\Hostx64\x64\dumpbin.exe'
+$system=Join-Path $env:SystemRoot 'System32'
+$seen=@{}
+$missing=New-Object 'System.Collections.Generic.List[string]'
+function Audit([string]$path) {
+  $key=[IO.Path]::GetFileName($path).ToLowerInvariant()
+  if ($seen.ContainsKey($key)) { return }
+  $seen[$key]=$true
+  $saved=$ErrorActionPreference
+  try {
+    $ErrorActionPreference='Continue'
+    $lines=& $dumpbin /nologo /dependents $path 2>&1
+    $code=$LASTEXITCODE
+  } finally { $ErrorActionPreference=$saved }
+  if ($code -ne 0) { throw "Dependency audit failed for $path ($code)" }
+  foreach ($line in $lines) {
+    if ("$line" -notmatch '^\s+([A-Za-z0-9_.-]+\.dll)\s*$') { continue }
+    $name=$Matches[1]
+    if ($name -match '^(api-ms-|ext-ms-)') { continue }
+    if ($name -match '^(nvcuda|nvapi64|NvFBC64|nvml|nvoptix)\.dll$') {
+      Write-Host "Driver-provided dependency: $key -> $name"
+      continue
+    }
+    $local=Join-Path (Join-Path $PWD 'portable') $name
+    if (Test-Path $local) { Audit $local; continue }
+    if (Test-Path (Join-Path $system $name)) { continue }
+    $missing.Add("$key -> $name")
+  }
+}
+Audit (Resolve-Path portable\FGScene3D.exe).Path
+Audit (Resolve-Path portable\trtexec.exe).Path
+if ($missing.Count) { throw ("Unpackaged DLL imports: " + ($missing -join '; ')) }
+Write-Host "PE dependency audit passed ($($seen.Count) local binaries inspected)."
+$shaderCmd='call "'+$vc+'" && fxc.exe /nologo /T vs_5_0 /E baseVS /Fo baseVS.cso scene.hlsl && fxc.exe /nologo /T vs_5_0 /E sceneVS /Fo sceneVS.cso scene.hlsl && fxc.exe /nologo /T gs_5_0 /E sceneGS /Fo sceneGS.cso scene.hlsl && fxc.exe /nologo /T ps_5_0 /E pixel /Fo pixel.cso scene.hlsl'
+Run 'cmd.exe' @('/d','/s','/c',$shaderCmd)
+if (Test-Path (Join-Path $system 'nvcuda.dll')) {
+    Run '.\portable\FGScene3D.exe' @('--version')
+} else {
+    Write-Host 'GPU driver not installed on CI: skipping executable startup check only. Link, import audit and shader compilation passed.'
+}
 New-Item -ItemType Directory -Force ..\artifacts | Out-Null
 Run '7z.exe' @('a','-tzip','-mx=1','-v500m','..\artifacts\FG-Scene3D-Windows-x64.zip','.\portable\*')
 Run '7z.exe' @('t','..\artifacts\FG-Scene3D-Windows-x64.zip.001')
