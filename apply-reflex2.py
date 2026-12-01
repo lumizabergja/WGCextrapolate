@@ -182,3 +182,26 @@ p.write_text(s)
 p=Path('fg/REFLEX2-EXPERIMENTAL.txt')
 s=p.read_text().replace('The original extrapolator produces generated images unchanged.', 'With Frame Warp enabled, generated images get a final mouse-based rotation correction. Fixed multipliers and Dynamic use the same path.')
 p.write_text(s)
+
+p=Path('fg/REFLEX2-EXPERIMENTAL.txt')
+p.write_text(p.read_text().replace('Generated frames are not warped and may differ from warped real frames.',
+    'Generated frames use estimated camera motion and a separate shader.'))
+# Compile the exact embedded runtime shader on the Windows CI worker.
+p=Path('fg/tests/extract_shaders.py')
+with p.open('a') as stream:
+    stream.write("""
+s=(root/'source/ultra_native_framewarp.h').read_text()
+(out/'generated_camera.hlsl').write_text(s.split('R"SHADER(',1)[1].split(')SHADER"',1)[0])
+""")
+p=Path('fg/tests/compile_shaders.cpp')
+s=p.read_text()
+s=s.replace('int main() {','''int main() {
+    for(const char* entry : {"VS","PS","PSGenerated"}) {
+        Microsoft::WRL::ComPtr<ID3DBlob> code,errors;
+        HRESULT hr=D3DCompileFromFile(L"shader-check/generated_camera.hlsl",nullptr,nullptr,
+            entry,entry[0]=='V'?"vs_5_0":"ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
+        if(errors)std::fwrite(errors->GetBufferPointer(),1,errors->GetBufferSize(),stderr);
+        if(FAILED(hr))return 1;
+        std::printf("Compiled final camera shader %s\\n",entry);
+    }''')
+p.write_text(s)
