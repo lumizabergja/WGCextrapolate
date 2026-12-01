@@ -344,3 +344,93 @@ p.write_text(s)
 p=root/'REFLEX2-EXPERIMENTAL.txt'
 with p.open('a') as f:
     f.write('\nAutomatic motion protection (Frame Warp enabled): patches are compared with camera-aligned and independently moving neighbors across the image. Generated frames retain their own predicted color. No HUD layout or weapon position is required. Confidence can drop during abrupt motion or occlusion.\n')
+
+# Estimate how much of the observed local motion follows the camera on real frames.
+p=root/'source/v130_protected_warp.h'
+s=p.read_text()
+s=once(s,'float weight=evidence*smoothstep(.65,2.5,separation)*lerp(.75,1,prev);','''float2 cameraPixels=(q-u)/pixel;
+    float follow=saturate(dot(offset/pixel,cameraPixels)/max(dot(cameraPixels,cameraPixels),1e-4));
+    float observed=(1-follow)*evidence*smoothstep(.65,2.5,separation);
+    float weight=lerp(observed,prev,.38*evidence*(1-smoothstep(.02,.09,best)));''')
+p.write_text(s)
+
+# Choose a displacement supported by the current/previous color pair at flow boundaries.
+p=root/'source/v117_extrapolation.h'
+s=p.read_text()
+mark='float4 PS(V i):SV_Target {'
+s=once(s,mark,'''float motionError(float2 dest,float2 v) {
+    float2 src=dest+horizon*v, old=src+v;
+    if(any(src<0)||any(src>1)||any(old<0)||any(old>1)||dot(v,v)>maxMotion*maxMotion)return 100;
+    float2 mismatch=(flow(src)-v)/motionInv;
+    float3 delta=abs(currentFrame.SampleLevel(samp,src,0).rgb-previousFrame.SampleLevel(samp,old,0).rgb);
+    return dot(delta,float3(.299,.587,.114))+.012*min(16,length(mismatch));
+}
+'''+mark)
+s=once(s,'float2 v=flow(uv),q=uv+horizon*v;','''float2 v=flow(uv);
+    if(top<0 && length((flow(uv+horizon*v)-v)/motionInv)>1.25) {
+        float best=motionError(uv,v);
+        float2 stepUV=1/max(gridExtent,1);
+        const float2 axis[4]={float2(-1,0),float2(1,0),float2(0,-1),float2(0,1)};
+        [unroll]for(int k=0;k<4;++k) {
+            float2 alt=flow(uv+axis[k]*stepUV);
+            float cost=motionError(uv,alt);
+            if(cost+.012<best){v=alt;best=cost;}
+        }
+    }
+    float2 q=uv+horizon*v;''')
+p.write_text(s)
+
+p=root/'source/ultra_native_framewarp.h'
+s=p.read_text()
+s=once(s,'dh.NumDescriptors=12','dh.NumDescriptors=20')
+s=once(s,'range.NumDescriptors=3','range.NumDescriptors=5')
+s=once(s,'foreground.Mask(i)}','foreground.Mask(i),foreground.Original(1-i),foreground.Mask(1-i)}')
+s=once(s,'params[1].Constants={0,0,6}','params[1].Constants={0,0,8}')
+s=once(s,'float tanY,UINT foreground)','float tanY,UINT foreground,float oldYaw,float oldPitch)')
+s=once(s,'1.f/w_,1.f/h_};','1.f/w_,1.f/h_,oldYaw,oldPitch};')
+s=once(s,'SetGraphicsRoot32BitConstants(1,6,args','SetGraphicsRoot32BitConstants(1,8,args')
+s=once(s,'float2 invSize;};','float2 invSize;float2 toPrevious;};')
+s=once(s,'float4 PSGenerated(float4 pos:SV_Position):SV_Target {','''Texture2D<float4> Previous:register(t3);
+Texture2D<float> PreviousMask:register(t4);
+float2 mapPrevious(float2 uv) {
+    float3 r=float3((2*uv-1)*tanHalf,1);
+    float sy,cy,sp,cp;sincos(toPrevious.x,sy,cy);sincos(toPrevious.y,sp,cp);
+    r=float3(cy*r.x+sy*r.z,r.y,cy*r.z-sy*r.x);
+    r=float3(r.x,cp*r.y+sp*r.z,cp*r.z-sp*r.y);
+    return .5+.5*r.xy/(max(.05,r.z)*tanHalf);
+}
+float4 PSGenerated(float4 pos:SV_Position):SV_Target {''')
+s=once(s,'return Warped.SampleLevel(linearClamp,mapped,0);','''float4 scene=Warped.SampleLevel(linearClamp,mapped,0);
+    float edge=saturate(Mask.SampleLevel(linearClamp,mapped,0)-weight);
+    if(edge>.12 && max(abs(toPrevious.x),abs(toPrevious.y))<.30) {
+        float2 prev=mapPrevious(uv);
+        if(all(prev>invSize*3) && all(prev<1-invSize*3)) {
+            float clean=1-smoothstep(.05,.38,PreviousMask.SampleLevel(linearClamp,prev,0));
+            // Verify the background on the visible side of the foreground boundary.
+            float2 outward=(uv-mapped)/invSize;
+            float2 probe=uv+invSize*3*outward/max(1,length(outward));
+            float2 ref=mapPrevious(probe);
+            if(all(probe>=0)&&all(probe<=1)&&all(ref>=0)&&all(ref<=1)){
+                float3 a=Warped.SampleLevel(linearClamp,probe,0).rgb;
+                float3 b=Previous.SampleLevel(linearClamp,ref,0).rgb;
+                float agree=1-smoothstep(.025,.105,dot(abs(a-b),float3(.299,.587,.114)));
+                clean*=1-smoothstep(.05,.38,PreviousMask.SampleLevel(linearClamp,ref,0));
+                float4 recovered=Previous.SampleLevel(linearClamp,prev,0);
+                scene=lerp(lerp(scene,base,.65*edge),recovered,agree*clean*edge);
+            }
+        }
+    }
+    return scene;''')
+p.write_text(s)
+p=root/'source/main.cpp'
+s=p.read_text()
+s=once(s,'float gV131PoseAgeMs=','bool gGeneratedMouseCorrection=true;\nfloat gV131PoseAgeMs=')
+s=once(s,'    gDedicatedMouseThread=GetPrivateProfileIntW','    gGeneratedMouseCorrection=GetPrivateProfileIntW(L"Warp",L"generated_mouse_correction",1,mouseIni.c_str())!=0;\n    gDedicatedMouseThread=GetPrivateProfileIntW')
+s=once(s,'if(nativeWarp_ && previousTime>0','if(nativeWarp_ && gGeneratedMouseCorrection && previousTime>0')
+s=once(s,'dx,dy,v130TanX,v130TanY,d.v130Warp.ForegroundIndex());','dx,dy,v130TanX,v130TanY,d.v130Warp.ForegroundIndex(),current.first+prior.first,current.second+prior.second);')
+p.write_text(s)
+p=root/'FrameWarp.ini'
+s=p.read_text()
+if '[Warp]' in s:s=s.replace('[Warp]','[Warp]\ngenerated_mouse_correction=1',1)
+else:s+='\\n[Warp]\\ngenerated_mouse_correction=1\\n'.replace('\\n','\n')
+p.write_text(s)
