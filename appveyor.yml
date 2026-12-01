@@ -1,4 +1,4 @@
-version: '5060.9.{build}'
+version: '5060.10.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -35,6 +35,58 @@ build_script:
       & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 300 --retry 2 --output fg\ai-runtime\ai-depth.onnx 'https://huggingface.co/CodeChefJeff/depth2depth-vits-hypersim/resolve/main/da2_metric_hypersim_vits.onnx'
       if ($LASTEXITCODE -ne 0) { throw 'AI model download failed' }
       if ((Get-FileHash fg\ai-runtime\ai-depth.onnx -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beaeaeacdb66fc067fc82dd30463b255549367dc251d6cdff3db31bc3edf0750') { throw 'AI model hash mismatch' }
+      Write-Host 'Specialize metric depth for DirectML: fixed 1x3x252x336, normalize Reshape allowzero'
+      & python -m pip install --disable-pip-version-check onnx==1.19.1 onnxruntime==1.23.2
+      if ($LASTEXITCODE -ne 0) { throw 'ONNX model preparation dependencies failed' }
+      $prepareDepth = @'
+      from pathlib import Path
+      import onnx
+      import onnxruntime as ort
+      import numpy as np
+      p = Path("fg/ai-runtime/ai-depth.onnx")
+      model = onnx.load(str(p))
+      assert len(model.graph.input) == 1 and len(model.graph.output) == 1
+      shape = (1, 3, 252, 336)
+      dims = model.graph.input[0].type.tensor_type.shape.dim
+      assert len(dims) == 4
+      for d, value in zip(dims, shape):
+          assert not d.HasField("dim_value") or d.dim_value == value
+          d.dim_value = value
+      count = 0
+      for node in model.graph.node:
+          if node.op_type != "Reshape" or node.domain not in ("", "ai.onnx"):
+              continue
+          for attr in node.attribute:
+              if attr.name == "allowzero" and attr.i == 1:
+                  attr.i = 0
+                  count += 1
+      # The dense vision network uses positive spatial/token extents. Validate
+      # the specialized graph against the untouched export before packaging.
+      model = onnx.shape_inference.infer_shapes(model)
+      onnx.checker.check_model(model)
+      out = p.with_name("ai-depth-dml-fixed.onnx")
+      onnx.save(model, str(out))
+      opts = ort.SessionOptions()
+      opts.intra_op_num_threads = 2
+      opts.inter_op_num_threads = 1
+      opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+      original = ort.InferenceSession(str(p), sess_options=opts, providers=["CPUExecutionProvider"])
+      patched = ort.InferenceSession(str(out), sess_options=opts, providers=["CPUExecutionProvider"])
+      assert patched.get_inputs()[0].shape == list(shape)
+      rng = np.random.default_rng(5060)
+      for sample in (np.zeros(shape, dtype=np.float32), rng.uniform(-2, 2, shape).astype(np.float32)):
+          expected = original.run(None, {original.get_inputs()[0].name: sample})[0]
+          actual = patched.run(None, {patched.get_inputs()[0].name: sample})[0]
+          assert np.isfinite(expected).all() and np.isfinite(actual).all()
+          np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+      del original, patched
+      out.replace(p)
+      print(f"Fixed input {shape}; normalized {count} Reshape attributes; CPU equivalence passed")
+      '@
+      Set-Content -LiteralPath prepare-depth-dml.py -Value $prepareDepth -Encoding ASCII
+      & python prepare-depth-dml.py
+      if ($LASTEXITCODE -ne 0) { throw 'DirectML model specialization or CPU equivalence failed' }
+      Add-Content -LiteralPath AI-DEPTH-EXPERIMENTAL.txt -Value 'DirectML compatibility revision: fixed 252x336 inference input (4:3), Reshape allowzero normalization, CPU equivalence checked against the hash-pinned original export during build. DirectML execution on actual GPU remains unverified.'
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -160,11 +212,11 @@ build_script:
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
         'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation. Experimental NGX Frame Warp requires user-supplied nvngx_latewarp.dll.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-Native-AI-Depth-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-Native-AI-Depth-DML-Fix-Windows-x64.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
         "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation. Tensor Core inference not implemented." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-Native-AI-Depth-Update-Windows-x64.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-UltraLite-Native-AI-Depth-DML-Fix-Update-Windows-x64.zip -Force
       }
 artifacts:
   - path: artifacts\*
