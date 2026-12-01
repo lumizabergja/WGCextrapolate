@@ -129,7 +129,7 @@ public:
         if(session_->GetInputCount()!=1||session_->GetOutputCount()!=1)throw std::runtime_error("AI depth: unsupported model signature");
         Ort::AllocatorWithDefaultOptions allocator;
         inputName_=session_->GetInputNameAllocated(0,allocator).get();outputName_=session_->GetOutputNameAllocated(0,allocator).get();
-        auto ti=session_->GetInputTypeInfo();auto in=ti.GetTensorTypeAndShapeInfo();auto dims=in.GetShape();
+        auto ti=session_->GetInputTypeInfo(0);auto in=ti.GetTensorTypeAndShapeInfo();auto dims=in.GetShape();
         if(dims.size()!=4||in.GetElementType()!=ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT||(dims[0]>0&&dims[0]!=1)||(dims[1]>0&&dims[1]!=3))throw std::runtime_error("AI depth: expected RGB NCHW float32");
         if(dims[2]>0)ih_=UINT(dims[2]);if(dims[3]>0)iw_=UINT(dims[3]);
         if(!iw_||!ih_||iw_>1024||ih_>1024)throw std::runtime_error("AI depth: input extent out of range");
