@@ -120,11 +120,34 @@ static void capture(Presenter& p,std::filesystem::path model){
  }
  }catch(const std::exception&e){failure=e.what();run=false;}
 }
+// The GPU-dependent imports are delay-loaded, so CPU-only CI can run real shader validation.
+static void checkDriverLibraries(){
+ HMODULE driver=LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+ if(!driver)throw std::runtime_error("NVIDIA CUDA driver unavailable. Install a supported NVIDIA display driver. Win32 "+std::to_string(GetLastError()));
+ // Retain successful modules for the process lifetime so delay imports resolve normally.
+ HMODULE infer=LoadLibraryExW(L"nvinfer_10.dll",nullptr,LOAD_LIBRARY_SEARCH_APPLICATION_DIR|LOAD_LIBRARY_SEARCH_SYSTEM32);
+ if(!infer)throw std::runtime_error("TensorRT or one of its DLL dependencies is missing. Win32 "+std::to_string(GetLastError()));
+}
+static int validateShaders(){
+ wchar_t exe[32768]{};
+ if(!GetModuleFileNameW(nullptr,exe,32768))return 1;
+ auto file=std::filesystem::path(exe).parent_path()/L"scene.hlsl";
+ const char* entries[]={"baseVS","sceneVS","sceneGS","pixel"};
+ const char* targets[]={"vs_5_0","vs_5_0","gs_5_0","ps_5_0"};
+ for(int i=0;i<4;++i){
+  ComPtr<ID3DBlob> code,errors;
+  HRESULT result=D3DCompileFromFile(file.c_str(),nullptr,D3D_COMPILE_STANDARD_FILE_INCLUDE,entries[i],targets[i],D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);
+  if(FAILED(result)){std::cerr<<"Shader "<<entries[i]<<" failed: ";if(errors)std::cerr.write((const char*)errors->GetBufferPointer(),errors->GetBufferSize());std::cerr<<'\n';return 1;}
+  std::cout<<"Shader "<<entries[i]<<" passed\n";
+ }
+ return 0;
+}
 int wmain(int argc,wchar_t**argv){
- if(argc>1&&std::wstring(argv[1])==L"--version"){std::cout<<"FG Scene3D live experimental 1.0\n";return 0;}
+ if(argc>1&&std::wstring(argv[1])==L"--validate-shaders")return validateShaders();
+ if(argc>1&&std::wstring(argv[1])==L"--version"){std::cout<<"FG Scene3D live experimental 1.1\n";return 0;}
  if(argc<2){std::cerr<<"Use Start-FG.cmd (F10 stops).\n";return 2;}
  HWND win=nullptr;std::thread worker;
- try{double hz=argc>2?std::stod(argv[2]):320,deg=argc>3?std::stod(argv[3]):.033;if(!std::isfinite(hz)||hz<30||hz>1000||!std::isfinite(deg)||deg<=0||deg>1)throw std::runtime_error("Invalid Hz/sensitivity");
+ try{checkDriverLibraries();double hz=argc>2?std::stod(argv[2]):320,deg=argc>3?std::stod(argv[3]):.033;if(!std::isfinite(hz)||hz<30||hz>1000||!std::isfinite(deg)||deg<=0||deg>1)throw std::runtime_error("Invalid Hz/sensitivity");
  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);auto inst=GetModuleHandleW(nullptr);WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=inst;wc.lpszClassName=L"FGScene3D";if(!RegisterClassW(&wc))throw std::runtime_error("Register window");int w=GetSystemMetrics(SM_CXSCREEN),h=GetSystemMetrics(SM_CYSCREEN);win=CreateWindowExW(WS_EX_TOPMOST|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TRANSPARENT,wc.lpszClassName,L"FG Scene3D",WS_POPUP,0,0,w,h,nullptr,nullptr,inst,nullptr);if(!win)throw std::runtime_error("Create window");
  if(!SetWindowDisplayAffinity(win,WDA_EXCLUDEFROMCAPTURE))throw std::runtime_error("Cannot request capture exclusion");RAWINPUTDEVICE rid{1,2,RIDEV_INPUTSINK,win};if(!RegisterRawInputDevices(&rid,1,sizeof(rid)))throw std::runtime_error("Raw input registration");if(!RegisterHotKey(win,1,MOD_NOREPEAT,VK_F10))throw std::runtime_error("F10 registration");
  wchar_t exe[32768]{};if(!GetModuleFileNameW(nullptr,exe,32768))throw std::runtime_error("Executable path");Presenter p(win,w,h,std::filesystem::path(exe).parent_path()/L"scene.hlsl");worker=std::thread(capture,std::ref(p),std::filesystem::path(argv[1]));

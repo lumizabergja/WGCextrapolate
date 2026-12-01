@@ -32,7 +32,7 @@ $vswhere=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 
 $vs=(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath).Trim()
 if (!$vs) { throw 'MSVC missing' }
 $vc=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
-$cmd='call "'+$vc+'" && "'+$cuda+'\bin\nvcc.exe" -std=c++17 -O3 -arch=sm_120 -Xcompiler="/EHsc /MD" -I"sdk" -I"'+$trt+'\include" scene.cu -o portable\FGScene3D.exe -L"'+$trt+'\lib" -lnvinfer_10 -lcuda -ld3d11 -ldxgi -ld3dcompiler -luser32'
+$cmd='call "'+$vc+'" && "'+$cuda+'\bin\nvcc.exe" -std=c++17 -O3 -arch=sm_120 -Xcompiler="/EHsc /MD" -I"sdk" -I"'+$trt+'\include" scene.cu -o portable\FGScene3D.exe -L"'+$trt+'\lib" -lnvinfer_10 -lcuda -ld3d11 -ldxgi -ld3dcompiler -luser32 -ldelayimp -Xlinker /DELAYLOAD:nvcuda.dll -Xlinker /DELAYLOAD:nvinfer_10.dll'
 @('@echo off',$cmd,'exit /b %errorlevel%') | Set-Content -Encoding ascii build-native.cmd
 Run 'cmd.exe' @('/d','/c','build-native.cmd')
 if (!(Test-Path portable\FGScene3D.exe)) { throw 'Executable missing' }
@@ -46,7 +46,29 @@ foreach ($name in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
 GetFile 'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/4472b7362082ad9968fee890ca0f1e5aca36b93d/onnx/model.onnx' 'portable\depth.onnx'
 GetFile 'https://raw.githubusercontent.com/DepthAnything/Depth-Anything-V2/main/LICENSE' 'portable\DEPTH-LICENSE.txt'
 if (Test-Path "$trt\LICENSE") { Copy-Item "$trt\LICENSE" portable\TENSORRT-LICENSE.txt }
+# Inspect dependencies rather than substituting dummy NVIDIA driver DLLs on CPU CI.
+$depCmd='call "'+$vc+'" >nul && dumpbin /dependents portable\FGScene3D.exe'
+@('@echo off',$depCmd,'exit /b %errorlevel%') | Set-Content -Encoding ascii inspect-deps.cmd
+$deps=(& cmd.exe /d /c inspect-deps.cmd | Out-String)
+if ($LASTEXITCODE -ne 0) { throw 'dumpbin dependency inspection failed' }
+Write-Host $deps
+$deps | Set-Content -Encoding ascii portable\DEPENDENCIES.txt
+foreach ($dll in @('nvinfer_10.dll','cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
+    if (!(Test-Path "portable\$dll")) { throw "Required packaged runtime missing: $dll" }
+}
+foreach ($m in [regex]::Matches($deps,'(?im)^\s+([a-z0-9_.-]+\.dll)\s*
+if ($env:GITHUB_ACTIONS -eq 'true') { Write-Host 'Portable files built and version check passed'; return }
+New-Item -ItemType Directory -Force ..\artifacts | Out-Null
+Run '7z.exe' @('a','-tzip','-mx=1','-v500m','..\artifacts\FG-Scene3D-Windows-x64.zip','.\portable\*')
+Run '7z.exe' @('t','..\artifacts\FG-Scene3D-Windows-x64.zip.001')
+Get-ChildItem ..\artifacts -Filter '*.zip.*' | Sort-Object Name | ForEach-Object { "$( (Get-FileHash $_.FullName -Algorithm SHA256).Hash )  $($_.Name)" } | Set-Content -Encoding ascii ..\artifacts\SHA256SUMS.txt
+)) {
+    $dll=$m.Groups[1].Value
+    if ($dll -ieq 'nvcuda.dll' -or $dll -match '^(api-ms-|ext-ms-)') { continue }
+    if (!(Test-Path "portable\$dll") -and !(Test-Path "$env:windir\System32\$dll")) { throw "Missing executable dependency: $dll" }
+}
 Run '.\portable\FGScene3D.exe' @('--version')
+Run '.\portable\FGScene3D.exe' @('--validate-shaders')
 if ($env:GITHUB_ACTIONS -eq 'true') { Write-Host 'Portable files built and version check passed'; return }
 New-Item -ItemType Directory -Force ..\artifacts | Out-Null
 Run '7z.exe' @('a','-tzip','-mx=1','-v500m','..\artifacts\FG-Scene3D-Windows-x64.zip','.\portable\*')
