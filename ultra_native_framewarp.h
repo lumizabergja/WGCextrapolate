@@ -22,7 +22,7 @@ class UltraNativeFrameWarp {
     };
     std::array<Slot,Count> slots_{};
     PreFgWarp native_;
-    Resource depth_,motion_,ui_,result_;
+    Resource source_,depth_,motion_,ui_,result_;
     Ptr<ID3D12DescriptorHeap> clearHeap_,sampleHeap_;
     Ptr<ID3D12RootSignature> root_;
     Ptr<ID3D12PipelineState> blit_;
@@ -49,6 +49,7 @@ public:
         native_.Initialize(dev,directory);
         // Flat depth and zero screen-space vectors are deliberately labeled estimates.
         // A desktop capture cannot supply the game's actual depth or motion planes.
+        Texture(dev,source_,w,h,DXGI_FORMAT_B8G8R8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         Texture(dev,depth_,mw_,mh_,DXGI_FORMAT_R32_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
         Texture(dev,motion_,mw_,mh_,DXGI_FORMAT_R16G16_FLOAT,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
         Texture(dev,ui_,w_,h_,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -120,29 +121,39 @@ float4 PS(float4 position:SV_Position):SV_Target {
         if(index>=Count)throw std::runtime_error("Native Frame Warp: invalid buffer index");
         return slots_[index].busy>completed?slots_[index].busy:0;
     }
-    void Submit(ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 done,UINT index,ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE rtv,LONGLONG timestamp,std::pair<float,float>(*sample)(LONGLONG),float aspect,float vertical,float horizontal) {
+    void Submit(ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 done,UINT index,ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE rtv,LONGLONG timestamp,std::pair<float,float>(*sample)(LONGLONG),float aspect,float vertical,float horizontal,bool fresh) {
         if(!native_.Ready()||!back||!queue||!fence||index>=Count)throw std::runtime_error("Native Frame Warp: not initialized");
         if(Pending(index,fence->GetCompletedValue()))throw std::runtime_error("Native Frame Warp: allocator still in use");
         auto& slot=slots_[index];auto* list=slot.list.Get();
         Check(slot.alloc->Reset(),"frame allocator");Check(list->Reset(slot.alloc.Get(),nullptr),"frame list");
-        Barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (fresh) {
+            Barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Barrier(list,source_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(source_.Get(),back);
+            Barrier(list,source_.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            Barrier(list,back,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
+        }
         PreFgWarp::Frame input{};
-        input.color=back;input.transparentUi=ui_.Get();input.depth=depth_.Get();input.motion=motion_.Get();input.output=result_.Get();
+        input.registerSource=fresh;input.color=source_.Get();input.transparentUi=ui_.Get();input.depth=depth_.Get();input.motion=motion_.Get();input.output=result_.Get();
         input.colorWidth=w_;input.colorHeight=h_;input.motionWidth=mw_;input.motionHeight=mh_;
         input.captureTimestampQpc=timestamp;input.sampleLatestCamera=sample;input.verticalFovDegrees=vertical;input.horizontalFovDegrees=horizontal;input.gameAspectRatio=aspect;
         input.fixedOutputExtent=true;input.collectMouseTiming=false;input.skipIdentityEvaluation=true;
         const auto actual=native_.WarpRealFrame(list,input);
         if(actual.yawRadians!=0.0f||actual.pitchRadians!=0.0f) {
             Barrier(list,result_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            Barrier(list,back,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            Barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
             list->SetGraphicsRootSignature(root_.Get());list->SetPipelineState(blit_.Get());
             ID3D12DescriptorHeap* heaps[]={sampleHeap_.Get()};list->SetDescriptorHeaps(1,heaps);list->SetGraphicsRootDescriptorTable(0,sampleHeap_->GetGPUDescriptorHandleForHeapStart());
             const D3D12_VIEWPORT vp{0,0,float(w_),float(h_),0,1};const D3D12_RECT rect{0,0,LONG(w_),LONG(h_)};
             list->RSSetViewports(1,&vp);list->RSSetScissorRects(1,&rect);list->OMSetRenderTargets(1,&rtv,FALSE,nullptr);list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list->DrawInstanced(3,1,0,0);
             Barrier(list,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
             Barrier(list,result_.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        }else{
-            Barrier(list,back,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PRESENT);
+        }else if (!fresh) {
+            Barrier(list,source_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            Barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(back,source_.Get());
+            Barrier(list,back,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
+            Barrier(list,source_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
         Check(list->Close(),"frame close");ID3D12CommandList* submitted[]={list};queue->ExecuteCommandLists(1,submitted);
         Check(queue->Signal(fence,done),"frame fence");slot.busy=done;
