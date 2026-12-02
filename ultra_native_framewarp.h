@@ -135,17 +135,20 @@ cbuffer Scan : register(b0) {
 float4 PSFrameless(float4 position:SV_Position):SV_Target {
     float2 extent=float2(width,height);
     float2 uv=position.xy/extent;
-    float t=saturate(uv.y);
-    float2 a=float2(yaw,pitch)+t*float2(dyaw,dpitch);
+    // One coherent pose across all rows. No row-dependent shear and no double image.
+    float2 a=float2(yaw,pitch);
     float cy=cos(a.x),sy=sin(a.x),cp=cos(a.y),sp=sin(a.y);
     float3 r=float3((2*uv.x-1)*tanX,(1-2*uv.y)*tanY,1);
     r=float3(r.x,cp*r.y-sp*r.z,sp*r.y+cp*r.z);
     r=float3(cy*r.x+sy*r.z,r.y,-sy*r.x+cy*r.z);
     float2 q=float2(r.x/(max(r.z,0.05)*tanX),-r.y/(max(r.z,0.05)*tanY))*0.5+0.5;
-    float2 edge=min(q,1-q)*extent;
-    float valid=saturate(min(edge.x,edge.y)/8.0)*step(0.05,r.z);
-    return float4(lerp(Warped.SampleLevel(LinearClamp,uv,0).rgb,
-                       Warped.SampleLevel(LinearClamp,q,0).rgb,valid),1);
+    // Taper only the displacement near the relevant border, never blend two images.
+    float2 delta=(q-uv)*extent;
+    float2 room=lerp(uv,1-uv,step(0,delta))*extent;
+    float2 taper=smoothstep(0.5,64.0,room);
+    delta=clamp(delta,-12.0,12.0)*taper;
+    float2 safeUV=clamp(uv+delta/extent,0.5/extent,1-0.5/extent);
+    return float4(Warped.SampleLevel(LinearClamp,safeUV,0).rgb,1);
 }
 )SHADER";
         Check(D3DCompile(shader,sizeof(shader)-1,nullptr,nullptr,nullptr,"VS","vs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&vs,&error),"blit VS");
@@ -176,22 +179,15 @@ float4 PSFrameless(float4 position:SV_Position):SV_Target {
             Barrier(list,back,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);
         }
         if(scanout_) {
-            // Sample at the last possible CPU point. Estimate velocity only within the same source anchor.
-            LARGE_INTEGER q{},frequency{};QueryPerformanceCounter(&q);QueryPerformanceFrequency(&frequency);
+            // Conservative capture-relative correction; no future pose guessing or accumulated drift.
             const auto angles=sample(timestamp);
-            if(!fresh && lastPose_==timestamp && q.QuadPart>lastSample_) {
-                const float dt=float(double(q.QuadPart-lastSample_)/double(frequency.QuadPart));
-                if(dt>=0.0005f && dt<=0.020f) {
-                    yawVelocity_=0.5f*yawVelocity_+0.5f*std::clamp((angles.first-lastAngles_.first)/dt,-12.0f,12.0f);
-                    pitchVelocity_=0.5f*pitchVelocity_+0.5f*std::clamp((angles.second-lastAngles_.second)/dt,-12.0f,12.0f);
-                } else { yawVelocity_=pitchVelocity_=0; }
-            } else { yawVelocity_=pitchVelocity_=0; }
-            lastPose_=timestamp;lastSample_=q.QuadPart;lastAngles_=angles;
             const float ty=std::tan(std::clamp(vertical,10.0f,170.0f)*0.00872664626f);
             const float tx=horizontal>10 && horizontal<170 ? std::tan(horizontal*0.00872664626f):ty*std::max(0.5f,aspect);
-            const float constants[]={angles.first,angles.second,
-                std::clamp(yawVelocity_*scanSeconds_,-0.015f,0.015f),
-                std::clamp(pitchVelocity_*scanSeconds_,-0.015f,0.015f),tx,ty,float(w_),float(h_)};
+            const float limit=0.012f;
+            const float magnitude=std::sqrt(angles.first*angles.first+angles.second*angles.second);
+            const float gain=std::isfinite(magnitude) && magnitude>0 ? std::min(0.65f,limit/magnitude):0.0f;
+            const float constants[]={gain>0?angles.first*gain:0.0f,gain>0?angles.second*gain:0.0f,
+                0.0f,0.0f,tx,ty,float(w_),float(h_)};
             Barrier(list,source_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             Barrier(list,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
             list->SetGraphicsRootSignature(root_.Get());list->SetPipelineState(blit_.Get());

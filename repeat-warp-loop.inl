@@ -87,7 +87,7 @@ while (!stop_ && IsWindow(target) && IsWindow(outputWindow)) {
         WaitForSingleObject(mailboxEvent,4);
         continue;
     }
-    const auto poseTime=std::max<LONGLONG>(1,anchor-LONGLONG(gV131PoseAgeMs*double(freq)/1000.0));
+    const auto poseTime=UltraNativeFrameWarp::FramelessRequested() ? std::max<LONGLONG>(1,anchor) : std::max<LONGLONG>(1,anchor-LONGLONG(gV131PoseAgeMs*double(freq)/1000.0));
     const UINT64 done=d.nextAllocatorFenceValue++;
     d.experimentalWarp.Submit(d.queue.Get(),d.frameFence.Get(),done,frame,d.backBuffers[frame].Get(),
         d.cachedBackbufferRtvs[frame],poseTime,&SampleUltraNativeCamera,aspect,
