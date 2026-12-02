@@ -178,7 +178,7 @@ p.write_bytes(s.encode('utf-8'))
 p=root/'tests/compile_shaders.cpp'
 s=p.read_text(encoding='utf-8')
 sub('for(const char* entry : {"VS","PS","CachePS","TilePS"})','for(const char* entry : {"VS","PS","CachePS","TilePS","FeatureCS"})')
-sub('entry[0]==\'V\'?"vs_5_0":"ps_5_0"','entry[0]==\'V\'?"vs_5_0":(entry[0]==\'F\'?"cs_5_0":"ps_5_0")')
+sub('entry[0]==\'V\'?"vs_5_0":"ps_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);\n        if(errors) std::fwrite(errors->GetBufferPointer(),1,errors->GetBufferSize(),stderr);\n        if(FAILED(hr))return 1;\n        std::printf("Compiled V117','entry[0]==\'V\'?"vs_5_0":(entry[0]==\'F\'?"cs_5_0":"ps_5_0"),D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&code,&errors);\n        if(errors) std::fwrite(errors->GetBufferPointer(),1,errors->GetBufferSize(),stderr);\n        if(FAILED(hr))return 1;\n        std::printf("Compiled V117')
 p.write_bytes(s.encode('utf-8'))
 (root/'START-HERE.txt').write_text('FG Blackwell ExtraSS + GFFE + FP16 learned tile confidence experimental. Offline testing only. NvFBC CUDA / NvOFA 4x4 FAST / Reflex + Boost. DirectML FP16 learned confidence head runs once per admitted real-frame pair; GFFE and motion hypotheses perform pixel repair. Trained on synthetic features, not game images. DirectML may choose Tensor Core or shader execution; no hardware utilization or latency claim. DirectML initialization failure stops FG; uncertain pixels may retain real color. No alternate capture/synthesis path. Extract all files and run FG.exe.\n',encoding='utf-8')
 print('Blackwell FP16 confidence head added; no CPU readback or per-generated-frame inference.')
