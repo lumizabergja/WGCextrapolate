@@ -6,7 +6,11 @@ a=s.index("    HWND fw=CreateWindowW")
 b=s.index("    CreateWindowW",a+6)
 s=s[:a]+'    label(UltraNativeFrameWarp::FramelessRequested()?L"Scanout prediction (experimental)":L"NGX Frame Warp (experimental)",18,154,542,29);\n'+s[b:]
 a=s.index("    nativeWarp_=SendDlgItemMessageW")
-b=s.index("    if(nativeWarp_)",a)
+b=s.index("    if(nativeWarp_ && !UltraNativeFrameWarp::FramelessRequested()) {",a)
+# Replace only the obsolete checkbox assignment and its Off-mode guard.
+removed=s[a:b]
+if removed.count("\n") != 5 or "BST_CHECKED" not in removed or "multiplier_==1" not in removed or "return;" not in removed:
+    raise RuntimeError("Unexpected Start guard; refusing to remove unrelated code")
 s=s[:a]+"    nativeWarp_=multiplier_!=1;\n"+s[b:]
 a=s.index("        // V117 owns every output")
 b=s.index("        auto lastReport=",a)
