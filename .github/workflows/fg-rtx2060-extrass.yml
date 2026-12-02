@@ -1,0 +1,85 @@
+name: RTX 2060 ExtraSS Windows x64
+on:
+  push:
+    branches: [fg-rtx2060-extrass]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Reconstruct delivered source
+        run: python apply-extrass-2060.py
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile Windows x64
+        shell: pwsh
+        working-directory: fg
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:GIT_TERMINAL_PROMPT = '0'
+          & .\Build-V117.ps1
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path bin/FG.exe)) { throw 'Compilation failed' }
+      - name: Compile embedded HLSL
+        shell: cmd
+        working-directory: fg
+        run: |
+          python tests/extract_shaders.py || exit /b 1
+          cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib || exit /b 1
+          shader-check.exe || exit /b 1
+      - name: Package executable and recover original runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force artifacts, package, package/D3D12 | Out-Null
+          Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,fg/START-HERE.txt package -Force
+          Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12 -Force
+          $hashes = @{
+            'nvngx.dll' = '9e5c1f46ea88e21716bb1f3579e58fd0ad8531b179bbe5e86b768b5686e69e5c'
+            'sl.common.dll' = '38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75'
+            'sl.interposer.dll' = 'b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf'
+            'sl.pcl.dll' = '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770'
+            'sl.reflex.dll' = '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122'
+          }
+          try {
+            curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 180 --retry 2 --output streamline-runtime.zip https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip
+            if ($LASTEXITCODE -ne 0) { throw 'Runtime download failed' }
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PWD 'streamline-runtime.zip'))
+            try {
+              foreach ($name in $hashes.Keys) {
+                $dest = Join-Path $PWD "package/$name"
+                foreach ($entry in @($archive.Entries | Where-Object { $_.Name -ieq $name -or ($name -eq 'nvngx.dll' -and $_.Name -ieq '_nvngx.dll') })) {
+                  [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$dest,$true)
+                  if ((Get-FileHash $dest -Algorithm SHA256).Hash.ToLowerInvariant() -eq $hashes[$name]) { break }
+                  Remove-Item $dest -Force
+                }
+              }
+            } finally { $archive.Dispose() }
+          } catch { Write-Warning $_ }
+          if (!(Test-Path package/nvngx.dll)) {
+            curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 90 --retry 1 --output package/nvngx.dll https://driver-symbols.nvidia.com/nvngx.dll/6824E2EC175000/nvngx.dll
+            if (Test-Path package/nvngx.dll) {
+              if ((Get-FileHash package/nvngx.dll -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hashes['nvngx.dll']) { Remove-Item package/nvngx.dll }
+            }
+          }
+          $missing = @($hashes.Keys | Where-Object { !(Test-Path "package/$_") })
+          if ($missing.Count -eq 0) {
+            'Compiled Windows x64 and HLSL. Original runtime hashes matched. No live RTX validation.' | Set-Content package/BUILD-VERIFICATION.txt
+            Compress-Archive -Path package/* -DestinationPath artifacts/FG-RTX2060-ExtraSS-ReadyToRun.zip
+          } else {
+            "Compiled Windows x64 and HLSL. Missing original runtime: $($missing -join ', '). Copy these from original FG.zip. No live RTX validation." | Set-Content package/BUILD-VERIFICATION.txt
+            Compress-Archive -Path package/* -DestinationPath artifacts/FG-RTX2060-ExtraSS-Update.zip
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-RTX2060-ExtraSS-Windows-x64
+          path: artifacts/*.zip
+          if-no-files-found: error
