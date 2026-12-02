@@ -1,0 +1,28 @@
+name: NGX temporal probe
+on:
+  push:
+    branches: [fg-direct-ngx-temporal-probe]
+    paths: ['ngx-probe/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch official NVIDIA SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git sdk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C sdk sparse-checkout set include lib/Windows_x86_64/x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build probe
+        shell: cmd
+        run: ngx-probe\Build.cmd "%GITHUB_WORKSPACE%\sdk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Direct-NGX-Temporal-Probe-exe
+          path: ngx-probe/Probe.exe
+          if-no-files-found: error
