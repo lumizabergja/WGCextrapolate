@@ -1,0 +1,1 @@
+RTX 2060 ExtraSS-inspired external experiment. The Windows workflow reconstructs the exact delivered shader from the verified V133 source archive and compiles FG.exe and embedded HLSL. It uploads a ready-to-run ZIP only if all original runtime hashes match; otherwise an update ZIP is uploaded. No live RTX GPU validation.
