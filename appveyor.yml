@@ -1,4 +1,4 @@
-version: '2060.extrass.3.{build}'
+version: '2060.extrass.gffe.1.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -6,12 +6,14 @@ clone_depth: 1
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
-      Write-Host 'RTX 2060 ExtraSS: verifying and reconstructing source'
+      Write-Host 'RTX 2060 ExtraSS + GFFE: verifying and reconstructing source'
       $zip = 'FG-RTX5060Ti-V133-Source.zip'
       $expected = 'fea09eda8bac77d2c1f316b2f727bf633ae00c77e8ea5f5f86d2ba4a9ad98fd5'
       if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Source archive hash mismatch' }
       & python apply-extrass-2060.py
       if ($LASTEXITCODE -ne 0) { throw 'ExtraSS source reconstruction failed' }
+      & python apply-gffe-2060.py
+      if ($LASTEXITCODE -ne 0) { throw 'GFFE patch failed' }
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -133,11 +135,11 @@ build_script:
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
         'Compiled and passed shader and pacing tests. Original runtime hashes matched. No live GPU validation.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX2060-ExtraSS-ReadyToRun.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX2060-ExtraSS-GFFE-ReadyToRun.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
         "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). No live GPU validation." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX2060-ExtraSS-Update.zip -Force
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX2060-ExtraSS-GFFE-Update.zip -Force
       }
 artifacts:
   - path: artifacts\*
