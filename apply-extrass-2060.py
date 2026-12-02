@@ -1,3 +1,6 @@
+import sys, traceback
+# Keep Python errors on stdout so Windows PowerShell cannot hide traceback details.
+sys.stderr = sys.stdout
 from pathlib import Path
 import hashlib, zipfile
 archive=Path('FG-RTX5060Ti-V133-Source.zip')
@@ -5,7 +8,7 @@ assert hashlib.sha256(archive.read_bytes()).hexdigest()=='fea09eda8bac77d2c1f316
 with zipfile.ZipFile(archive) as z: z.extractall('fg')
 root=Path('fg')
 p=root/'source/v117_extrapolation.h'
-s=p.read_text()
+s=p.read_text(encoding='utf-8')
 s=s.replace('pso_,fastPSO_;','pso_;')
 start=s.index('#ifndef FG_FAST_PATH')
 end=s.index(')HLSL";', start)
@@ -126,12 +129,12 @@ p.write_bytes(s.encode('utf-8'))
 assert hashlib.sha256(p.read_bytes()).hexdigest()=='f6fd884b8c7cc3eb62bc0a3f83b8ccd886010efd5f3dc527071e5a43d051dc78', 'ExtraSS shader header differs from delivered source'
 assert hashlib.sha256((root/'source/main.cpp').read_bytes()).hexdigest()=='50aa389cd8ac79a8a4154086451110c877dd050d3b3062762f32a51f6ac89990', 'Presenter differs'
 p=root/'build-v64.cmd'
-p.write_text(p.read_text().replace('/O2 /GL /MD','/O2 /MD').replace('/link /LTCG /SUBSYSTEM','/link /SUBSYSTEM'))
+p.write_bytes(p.read_text(encoding='utf-8').replace('/O2 /GL /MD','/O2 /MD').replace('/link /LTCG /SUBSYSTEM','/link /SUBSYSTEM').encode('utf-8'))
 p=root/'FrameWarp.ini'
-p.write_bytes(p.read_text().encode())
-assert hashlib.sha256(p.read_bytes()).hexdigest()=='15f088832438ba7edbb45a90c4f02e2647ed72ddcb65c3e10208562348d711ce'
+p.write_bytes(p.read_text(encoding='utf-8').encode())
+assert hashlib.sha256(p.read_bytes()).hexdigest()=='15f088832438ba7edbb45a90c4f02e2647ed72ddcb65c3e10208562348d711ce', 'FrameWarp.ini hash mismatch: '+hashlib.sha256(p.read_bytes()).hexdigest()
 p=root/'tests/compile_shaders.cpp'
-s=p.read_text()
+s=p.read_text(encoding='utf-8')
 a=s.index('    for(const char* value : {"0.0","1.0"})')
 b=s.index('    for(const char* entry : {"VS","PSMask","PSWarp"})',a)
 s=s[:a]+'''    for(const char* entry : {"VS","PS"}) {
@@ -143,6 +146,6 @@ s=s[:a]+'''    for(const char* entry : {"VS","PS"}) {
         std::printf("Compiled V117 %s\\n",entry);
     }
 '''+s[b:]
-p.write_text(s)
+p.write_bytes(s.encode('utf-8'))
 (root/'START-HERE.txt').write_text('FG RTX 2060 ExtraSS-inspired experimental build. Extract all files and launch FG.exe. Select game, multiplier Off/2x-6x/Dynamic and Start. NvFBC CUDA + NvOFA 4x4 FAST, Reflex + Boost. No official ExtraSS neural model, no live GPU validation. Test offline first.\n')
 print('Verified exact delivered ExtraSS shader and original presenter.')
