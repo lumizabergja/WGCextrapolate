@@ -4,7 +4,7 @@ main=root/"main.cpp"
 s=main.read_text()
 a=s.index("    HWND fw=CreateWindowW")
 b=s.index("    CreateWindowW",a+6)
-s=s[:a]+'    label(L"NGX Frame Warp (experimental)",18,154,542,29);\n'+s[b:]
+s=s[:a]+'    label(UltraNativeFrameWarp::FramelessRequested()?L"Scanout prediction (experimental)":L"NGX Frame Warp (experimental)",18,154,542,29);\n'+s[b:]
 a=s.index("    nativeWarp_=SendDlgItemMessageW")
 b=s.index("    if(nativeWarp_)",a)
 s=s[:a]+"    nativeWarp_=multiplier_!=1;\n"+s[b:]

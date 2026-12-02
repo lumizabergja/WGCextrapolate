@@ -15,6 +15,7 @@ if (!GetMonitorInfoW(MonitorFromWindow(outputWindow,MONITOR_DEFAULTTONEAREST),
     !EnumDisplaySettingsW(monitor.szDevice,ENUM_CURRENT_SETTINGS,&mode) ||
     mode.dmDisplayFrequency<2)
     throw std::runtime_error("Frame Warp could not determine the monitor refresh rate.");
+d.experimentalWarp.SetRefresh(mode.dmDisplayFrequency);
 const UINT targetHz=dynamicTargetFps_ ? std::min<UINT>(mode.dmDisplayFrequency,dynamicTargetFps_) : mode.dmDisplayFrequency;
 const LONGLONG freq=d.qpcFrequency.QuadPart;
 const LONGLONG targetStep=std::max<LONGLONG>(1,(freq+targetHz-1)/targetHz);

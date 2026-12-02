@@ -30,7 +30,7 @@ change("    nvofGrid_=4; // Turing: 4x4 FAST only.", '''    nativeWarp_=SendDlgI
         SetWindowTextW(status_,L"Experimental native Frame Warp requires 2x-6x or Dynamic. Off remains the original native-only path.");
         return;
     }
-    if(nativeWarp_) {
+    if(nativeWarp_ && !UltraNativeFrameWarp::FramelessRequested()) {
         wchar_t exe[MAX_PATH]{};
         if(!GetModuleFileNameW(nullptr,exe,MAX_PATH) || !std::filesystem::is_regular_file(std::filesystem::path(exe).parent_path()/L"nvngx_latewarp.dll")) {
             SetWindowTextW(status_,L"Native Frame Warp unavailable: put nvngx_latewarp.dll beside FG.exe.");
