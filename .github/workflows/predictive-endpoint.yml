@@ -1,0 +1,47 @@
+name: Predictive endpoint DLSS-G
+on:
+  push:
+    branches: [fg-predictive-endpoint-dlssg]
+  pull_request:
+    branches: [main]
+    paths: ['predictive-endpoint/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore verified source and integrate
+        shell: pwsh
+        run: |
+          python predictive-endpoint/apply.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows x64 FG
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (!$vs) { throw 'MSVC missing' }
+          $vcvars = Join-Path $vs.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+          Push-Location fg
+          try {
+            & cmd.exe /d /s /c ('call "'+$vcvars+'" && powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1')
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path 'bin/FG.exe')) { throw "FG compilation failed ($LASTEXITCODE)" }
+          } finally { Pop-Location }
+      - name: Stage native executable and source
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force artifacts,artifacts/D3D12 | Out-Null
+          Copy-Item fg/bin/FG.exe artifacts
+          Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll artifacts/D3D12
+          Copy-Item fg/FrameWarp.ini artifacts/Source-FrameWarp.ini
+          Compress-Archive -Path fg/source,fg/build-v64.cmd,fg/Build-V117.ps1,fg/FrameWarp.ini -DestinationPath artifacts/FG-Predictive-Endpoint-Source.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Predictive-Endpoint-DLSSG-x64
+          path: artifacts/
+          if-no-files-found: error
