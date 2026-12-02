@@ -2,6 +2,9 @@ name: Predictive endpoint DLSS-G
 on:
   push:
     branches: [fg-predictive-endpoint-dlssg]
+  pull_request:
+    branches: [main]
+    paths: ['predictive-endpoint/**']
   workflow_dispatch:
 permissions:
   contents: read
