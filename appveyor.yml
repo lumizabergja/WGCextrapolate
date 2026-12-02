@@ -1,4 +1,4 @@
-version: '2060.extrass.{build}'
+version: '2060.extrass.2.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -20,35 +20,40 @@ build_script:
       function Invoke-FGNative {
         $exe = [string]$args[0]
         $nativeArgs = @($args | Select-Object -Skip 1)
-        $out = [IO.Path]::GetTempFileName()
-        $err = [IO.Path]::GetTempFileName()
-        $process = $null
+        $info = New-Object System.Diagnostics.ProcessStartInfo
+        $info.FileName = $exe
+        $info.Arguments = ($nativeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+        $info.WorkingDirectory = (Get-Location).Path
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardOutput = $true
+        $info.RedirectStandardError = $true
+        $process = New-Object System.Diagnostics.Process
+        $process.StartInfo = $info
         try {
-          $arguments = ($nativeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
-          Write-Host "START: $exe $arguments"
-          $process = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          Write-Host "START: $exe $($info.Arguments)"
+          if (!$process.Start()) { throw "Could not start $exe" }
+          # Own and retain the real process handle until the exit code is read.
+          $null = $process.Handle
+          $stdout = $process.StandardOutput.ReadToEndAsync()
+          $stderr = $process.StandardError.ReadToEndAsync()
           $clock = [Diagnostics.Stopwatch]::StartNew()
-          $outCount = 0; $errCount = 0
-          do {
-            $done = $process.WaitForExit(15000)
-            $lines = @(Get-Content -LiteralPath $out -ErrorAction SilentlyContinue)
-            if ($lines.Count -gt $outCount) { $lines | Select-Object -Skip $outCount | Write-Host; $outCount = $lines.Count }
-            $lines = @(Get-Content -LiteralPath $err -ErrorAction SilentlyContinue)
-            if ($lines.Count -gt $errCount) { $lines | Select-Object -Skip $errCount | Write-Host; $errCount = $lines.Count }
-            if (!$done) { Write-Host ("RUNNING: {0} ({1:n0}s)" -f $exe,$clock.Elapsed.TotalSeconds) }
-            if (!$done -and $clock.Elapsed.TotalSeconds -ge 600) {
+          while (!$process.WaitForExit(15000)) {
+            Write-Host ("RUNNING: {0} ({1:n0}s)" -f $exe,$clock.Elapsed.TotalSeconds)
+            if ($clock.Elapsed.TotalSeconds -ge 600) {
               & taskkill.exe /PID $process.Id /T /F 2>&1 | Out-Host
               throw "$exe exceeded 600-second timeout"
             }
-          } until ($done)
+          }
+          $exitCode = $process.ExitCode
           $process.WaitForExit()
-          $process.Refresh()
-          if ($null -eq $process.ExitCode) { throw 'Native exit code unavailable' }
-          $global:LASTEXITCODE = $process.ExitCode
-          if ($process.ExitCode -ne 0) { throw "$exe exited with code $($process.ExitCode)" }
-          Write-Host "DONE: $exe"
+          $stdout.GetAwaiter().GetResult() | Write-Host
+          $stderr.GetAwaiter().GetResult() | Write-Host
+          $global:LASTEXITCODE = [int]$exitCode
+          if ($exitCode -ne 0) { throw "$exe exited with code $exitCode" }
+          Write-Host "DONE: $exe (exit $exitCode)"
         } finally {
-          Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue
+          $process.Dispose()
         }
       }
       '@
