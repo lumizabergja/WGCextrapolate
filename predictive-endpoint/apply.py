@@ -106,7 +106,9 @@ edit(source/'dlss_bridge.cpp',bridge)
 # The successful isolated native probe used the static NGX loader.
 def build(s):
     s=replace(s,'/MD /EHsc','/MT /EHsc')
-    s=replace(s,'nvsdk_ngx_d.lib"','nvsdk_ngx_s.lib" shlwapi.lib version.lib advapi32.lib')
+    assert s.count('nvsdk_ngx_d.lib') == 2, 'Expected library check and link argument'
+    s=s.replace('nvsdk_ngx_d.lib','nvsdk_ngx_s.lib')
+    s=replace(s,'windowsapp.lib ','windowsapp.lib shlwapi.lib version.lib advapi32.lib ')
     return s
 edit(fg/'build-v64.cmd',build)
 print('Applied strict predictive endpoint DLSS-G integration; verified all source anchors.')
