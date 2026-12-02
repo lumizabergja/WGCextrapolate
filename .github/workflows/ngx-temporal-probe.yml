@@ -3,6 +3,9 @@ on:
   push:
     branches: [fg-direct-ngx-temporal-probe]
     paths: ['ngx-probe/**']
+  pull_request:
+    branches: [main]
+    paths: ['ngx-probe/**']
   workflow_dispatch:
 permissions:
   contents: read
