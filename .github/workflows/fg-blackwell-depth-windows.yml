@@ -1,4 +1,4 @@
-name: FG Blackwell depth-guided Windows build
+name: FG Blackwell matched Frame Warp Windows build
 on:
   workflow_dispatch:
   push:
@@ -60,6 +60,8 @@ jobs:
           $body = $body.Replace($historyCall,$historyCall + "`n                    " + $depthCall)
           [IO.File]::WriteAllText($main,$body)
           if ($LASTEXITCODE -ne 0) { throw 'Depth-guided motion patch failed' }
+          & python apply-matched-warp.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched Frame Warp source patch failed' }
           $python64 = (Get-Command python.exe -ErrorAction Stop).Source
           if (!(Test-Path -LiteralPath $python64)) { throw 'Python 3.12 x64 missing from runner' }
           & $python64 -c "import struct; assert struct.calcsize('P') == 8"
@@ -278,17 +280,17 @@ jobs:
           $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
           if ($missing.Count -eq 0) {
             'Compiled and passed shader and pacing tests. Original runtime hashes matched. Metric depth model CPU equivalence checked; GPU depth inference, output quality and latency unverified.' | Set-Content package\BUILD-VERIFICATION.txt
-            Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-NvOFA-Depth-Guided-ReadyToRun.zip -Force
+            Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-Matched-FrameWarp-ReadyToRun.zip -Force
           } else {
             Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
             "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). Metric depth model CPU equivalence checked; GPU depth inference, output quality and latency unverified." | Set-Content package\BUILD-VERIFICATION.txt
-            Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-NvOFA-Depth-Guided-Update.zip -Force
+            Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-Matched-FrameWarp-Update.zip -Force
           }
       - name: Upload compiled artifacts
         if: ${{ !cancelled() && hashFiles('artifacts/FG.exe') != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: FG-RTX5060Ti-NvOFA-Depth-Guided-Windows-x64
+          name: FG-RTX5060Ti-Matched-FrameWarp-Windows-x64
           path: |
             artifacts/*
             package/**

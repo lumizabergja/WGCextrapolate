@@ -29,7 +29,7 @@ class FgPairDepth {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT colorFoot_{},depthFoot_{};
     UINT64 colorBytes_{},depthBytes_{};
     UINT w_{},h_{},dw_{},dh_{},iw_{},ih_{};
-    bool bgra_{};
+    bool bgra_{},deviceDepth_{};
     std::unique_ptr<Ort::Env> env_;
     std::unique_ptr<Ort::Session> session_;
     std::string inputName_,outputName_;
@@ -98,7 +98,7 @@ class FgPairDepth {
             float m=z[yy*ow+xx];
             if(!std::isfinite(m)||m<=0)throw std::runtime_error("AI depth: invalid metric estimate");
             m=std::clamp(m,.1f,1000.f);
-            next.depth[size_t(y)*dw_+x]=m;
+            next.depth[size_t(y)*dw_+x]=deviceDepth_?std::clamp(1000.f/999.9f-(100.f/999.9f)/m,0.f,1.f):m;
         }
         {std::lock_guard<std::mutex> lock(resultMutex_);result_=std::move(next);}
     }
@@ -115,8 +115,8 @@ class FgPairDepth {
     }
 public:
     ~FgPairDepth(){Shutdown();}
-    void Init(ID3D12Device* d,UINT w,UINT h,ID3D12Resource* depth,const std::filesystem::path& dir){
-        w_=w;h_=h;auto dd=depth->GetDesc();dw_=UINT(dd.Width);dh_=dd.Height;
+    void Init(ID3D12Device* d,UINT w,UINT h,ID3D12Resource* depth,const std::filesystem::path& dir,bool deviceDepth=false){
+        deviceDepth_=deviceDepth;w_=w;h_=h;auto dd=depth->GetDesc();dw_=UINT(dd.Width);dh_=dd.Height;
         // Choose modest patch-aligned resolution; the dynamic model accepts multiples of 14.
         iw_=336;ih_=std::clamp<UINT>(UINT(std::lround(double(iw_)*h_/w_/14))*14,112,336);
         LARGE_INTEGER f{};QueryPerformanceFrequency(&f);freq_=f.QuadPart;
@@ -152,9 +152,9 @@ public:
     }
     // Queue the depth copy after the pristine color-history copy, on the history
     // queue only. One in-flight job; never wait on the presentation thread.
-    void Capture(ID3D12CommandQueue* q,ID3D12Resource* back,LONGLONG stamp){
+    bool Capture(ID3D12CommandQueue* q,ID3D12Resource* back,LONGLONG stamp,D3D12_RESOURCE_STATES sourceState=static_cast<D3D12_RESOURCE_STATES>(static_cast<UINT>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)|static_cast<UINT>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))){
         if(failed_.load())throw std::runtime_error("AI depth inference failed; no alternate generation backend");
-        if(busy_.load(std::memory_order_acquire)||copyFence_->GetCompletedValue()<copySerial_)return;
+        if(busy_.load(std::memory_order_acquire)||copyFence_->GetCompletedValue()<copySerial_)return false;
         if(!readback_){
             Ptr<ID3D12Device> d;Check(back->GetDevice(IID_PPV_ARGS(&d)),"capture device");
             auto desc=back->GetDesc();bgra_=desc.Format==DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -165,15 +165,15 @@ public:
         Check(copyAlloc_->Reset(),"depth copy allocator reset");
         Check(copyList_->Reset(copyAlloc_.Get(),nullptr),"depth copy list reset");
         auto* l=copyList_.Get();
-        constexpr auto readState=static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Transition(l,back,readState,D3D12_RESOURCE_STATE_COPY_SOURCE);
+        constexpr auto readState=static_cast<D3D12_RESOURCE_STATES>(static_cast<UINT>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)|static_cast<UINT>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+        Transition(l,back,sourceState,D3D12_RESOURCE_STATE_COPY_SOURCE);
         D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=back;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=readback_.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=colorFoot_;
         l->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-        Transition(l,back,D3D12_RESOURCE_STATE_COPY_SOURCE,readState);
+        Transition(l,back,D3D12_RESOURCE_STATE_COPY_SOURCE,sourceState);
         Check(l->Close(),"depth copy close");ID3D12CommandList* lists[]={l};q->ExecuteCommandLists(1,lists);
         Check(q->Signal(copyFence_.Get(),++copySerial_),"depth copy signal");
-        jobFence_=copyFence_;jobValue_=copySerial_;jobTime_=stamp;busy_.store(true,std::memory_order_release);
+        jobFence_=copyFence_;jobValue_=copySerial_;jobTime_=stamp;busy_.store(true,std::memory_order_release);return true;
     }
     // The caller has already observed the previous speculative GPU fence.
     // Accept only current or immediately previous real frame, never a generated frame.
@@ -189,7 +189,7 @@ public:
         upload_->Unmap(0,nullptr);return mode;
     }
     void Record(ID3D12GraphicsCommandList* l,ID3D12Resource* depth){
-        constexpr auto readState=static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        constexpr auto readState=static_cast<D3D12_RESOURCE_STATES>(static_cast<UINT>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)|static_cast<UINT>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
         Transition(l,depth,readState,D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=upload_.Get();src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint=depthFoot_;
         D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=depth;dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
