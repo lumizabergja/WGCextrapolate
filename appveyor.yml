@@ -1,4 +1,4 @@
-version: '5060.extrass.gffe.fp16.1.{build}'
+version: '5060.nvofa.depth.1.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -6,7 +6,7 @@ clone_depth: 1
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
-      Write-Host 'Blackwell ExtraSS + GFFE + FP16 tile head: verifying source'
+      Write-Host 'Blackwell NvOFA depth-guided: verifying source'
       $zip = 'FG-RTX5060Ti-V133-Source.zip'
       $expected = 'fea09eda8bac77d2c1f316b2f727bf633ae00c77e8ea5f5f86d2ba4a9ad98fd5'
       if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Source archive hash mismatch' }
@@ -27,6 +27,110 @@ build_script:
       if (!$dmlHeader) { throw 'DirectML header unavailable' }
       Copy-Item $dmlHeader.FullName fg\source\DirectML.h -Force
 
+      & python apply-depth-guided.py
+      if ($LASTEXITCODE -ne 0) { throw 'Depth-guided motion patch failed' }
+      $python64 = 'C:\Python312-x64\python.exe'
+      if (!(Test-Path -LiteralPath $python64)) { throw 'Python 3.12 x64 missing from worker image' }
+      & $python64 -c "import struct; assert struct.calcsize('P') == 8"
+      if ($LASTEXITCODE -ne 0) { throw 'Expected 64-bit Python' }
+      Write-Host 'Restore pinned ONNX Runtime DirectML dependency'
+      & nuget.exe install Microsoft.ML.OnnxRuntime.DirectML -Version 1.22.0 -OutputDirectory ai-nuget -NonInteractive
+      if ($LASTEXITCODE -ne 0) { throw 'ONNX Runtime NuGet restore failed' }
+      New-Item -ItemType Directory -Force fg\ai-runtime\include | Out-Null
+      $header = Get-ChildItem ai-nuget -Recurse -File -Filter onnxruntime_cxx_api.h | Select-Object -First 1
+      if (!$header) { throw 'ONNX Runtime C++ headers missing' }
+      Copy-Item ($header.Directory.FullName+'\*.h') fg\ai-runtime\include -Force
+      foreach ($name in @('onnxruntime.lib','onnxruntime.dll','DirectML.dll')) {
+        $asset = Get-ChildItem ai-nuget -Recurse -File -Filter $name | Where-Object { $_.FullName -match '[\\/](win-x64|x64-win|x64)[\\/]' } | Select-Object -First 1
+        if (!$asset) { throw "Required x64 AI runtime missing: $name" }
+        Copy-Item $asset.FullName fg\ai-runtime -Force
+      }
+      $providers = Get-ChildItem ai-nuget -Recurse -File -Filter onnxruntime_providers_shared.dll | Where-Object { $_.FullName -match '[\\/](win-x64|x64-win|x64)[\\/]' } | Select-Object -First 1
+      if ($providers) { Copy-Item $providers.FullName fg\ai-runtime -Force }
+      Write-Host 'Download and hash-verify metric depth ONNX'
+      & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 300 --retry 2 --output fg\ai-runtime\ai-depth.onnx 'https://huggingface.co/CodeChefJeff/depth2depth-vits-hypersim/resolve/main/da2_metric_hypersim_vits.onnx'
+      if ($LASTEXITCODE -ne 0) { throw 'AI model download failed' }
+      if ((Get-FileHash fg\ai-runtime\ai-depth.onnx -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'beaeaeacdb66fc067fc82dd30463b255549367dc251d6cdff3db31bc3edf0750') { throw 'AI model hash mismatch' }
+      # Do not let Windows PowerShell turn native stderr warnings into terminating errors.
+      function Invoke-DepthPython([string]$arguments) {
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName = $python64
+        $psi.Arguments = $arguments
+        $psi.WorkingDirectory = (Get-Location).ProviderPath
+        Write-Host "Depth Python working directory: $($psi.WorkingDirectory)"
+        $psi.UseShellExecute = $false
+        $psi.RedirectStandardOutput = $true
+        $psi.RedirectStandardError = $true
+        $psi.CreateNoWindow = $true
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = $psi
+        try {
+          if (!$proc.Start()) { throw 'Could not start depth Python' }
+          $stdout = $proc.StandardOutput.ReadToEndAsync()
+          $stderr = $proc.StandardError.ReadToEndAsync()
+          if (!$proc.WaitForExit(600000)) {
+            $proc.Kill()
+            $proc.WaitForExit()
+            throw 'Depth Python exceeded 600-second timeout'
+          }
+          $proc.WaitForExit()
+          if ($stdout.Result) { Write-Host $stdout.Result }
+          if ($stderr.Result) { Write-Host $stderr.Result }
+          if ($proc.ExitCode -ne 0) { throw "Depth Python exited with code $($proc.ExitCode)" }
+        } finally { $proc.Dispose() }
+      }
+      Write-Host 'Specialize metric depth for DirectML: fixed 1x3x252x336, normalize Reshape allowzero'
+      Invoke-DepthPython '-m pip install --disable-pip-version-check --only-binary=:all: onnx==1.19.1 onnxruntime==1.23.2'
+      $prepareDepth = @'
+      from pathlib import Path
+      import onnx
+      import onnxruntime as ort
+      import numpy as np
+      p = Path("fg/ai-runtime/ai-depth.onnx")
+      model = onnx.load(str(p))
+      assert len(model.graph.input) == 1 and len(model.graph.output) == 1
+      shape = (1, 3, 252, 336)
+      dims = model.graph.input[0].type.tensor_type.shape.dim
+      assert len(dims) == 4
+      for d, value in zip(dims, shape):
+          assert not d.HasField("dim_value") or d.dim_value == value
+          d.dim_value = value
+      count = 0
+      for node in model.graph.node:
+          if node.op_type != "Reshape" or node.domain not in ("", "ai.onnx"):
+              continue
+          for attr in node.attribute:
+              if attr.name == "allowzero" and attr.i == 1:
+                  attr.i = 0
+                  count += 1
+      # The dense vision network uses positive spatial/token extents. Validate
+      # the specialized graph against the untouched export before packaging.
+      model = onnx.shape_inference.infer_shapes(model)
+      onnx.checker.check_model(model)
+      out = p.with_name("ai-depth-dml-fixed.onnx")
+      onnx.save(model, str(out))
+      opts = ort.SessionOptions()
+      opts.intra_op_num_threads = 2
+      opts.inter_op_num_threads = 1
+      opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+      original = ort.InferenceSession(str(p), sess_options=opts, providers=["CPUExecutionProvider"])
+      patched = ort.InferenceSession(str(out), sess_options=opts, providers=["CPUExecutionProvider"])
+      assert patched.get_inputs()[0].shape == list(shape)
+      rng = np.random.default_rng(5060)
+      for sample in (np.zeros(shape, dtype=np.float32), rng.uniform(-2, 2, shape).astype(np.float32)):
+          expected = original.run(None, {original.get_inputs()[0].name: sample})[0]
+          actual = patched.run(None, {patched.get_inputs()[0].name: sample})[0]
+          assert np.isfinite(expected).all() and np.isfinite(actual).all()
+          np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-4)
+      del original, patched
+      out.replace(p)
+      print(f"Fixed input {shape}; normalized {count} Reshape attributes; CPU equivalence passed")
+      '@
+      Set-Content -LiteralPath prepare-depth-dml.py -Value $prepareDepth -Encoding ASCII
+      $depthScript = Join-Path (Get-Location).ProviderPath 'prepare-depth-dml.py'
+      if (!(Test-Path -LiteralPath $depthScript -PathType Leaf)) { throw "Depth preparation script missing: $depthScript" }
+      Invoke-DepthPython ('"' + $depthScript + '"')
+      Set-Content -LiteralPath AI-DEPTH-EXPERIMENTAL.txt -Value 'DirectML compatibility revision: fixed 252x336 inference input (4:3), Reshape allowzero normalization, CPU equivalence checked against the hash-pinned original export during build. DirectML execution on actual GPU remains unverified.'
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -111,6 +215,7 @@ build_script:
       Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt package -Force
       Copy-Item fg\DirectXAgility\build\native\bin\x64\D3D12Core.dll package\D3D12 -Force
       Copy-Item fg\bin\FG.exe artifacts\FG.exe -Force
+      Copy-Item fg\ai-runtime\*.dll,fg\ai-runtime\ai-depth.onnx,AI-DEPTH-EXPERIMENTAL.txt package -Force
       $hashes = @{
         'nvngx.dll' = '9e5c1f46ea88e21716bb1f3579e58fd0ad8531b179bbe5e86b768b5686e69e5c'
         'sl.common.dll' = '38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75'
@@ -147,12 +252,12 @@ build_script:
       } catch { Write-Warning "Optional runtime recovery: $_" }
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
-        'Compiled and passed shader and pacing tests. Original runtime hashes matched. Synthetic confidence training only; no live GPU or Tensor Core utilization validation.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-ExtraSS-GFFE-FP16-ReadyToRun.zip -Force
+        'Compiled and passed shader and pacing tests. Original runtime hashes matched. Metric depth model CPU equivalence checked; GPU depth inference, output quality and latency unverified.' | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-NvOFA-Depth-Guided-ReadyToRun.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
-        "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). Synthetic confidence training only; no live GPU or Tensor Core utilization validation." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-ExtraSS-GFFE-FP16-Update.zip -Force
+        "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). Metric depth model CPU equivalence checked; GPU depth inference, output quality and latency unverified." | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-NvOFA-Depth-Guided-Update.zip -Force
       }
 artifacts:
   - path: artifacts\*
