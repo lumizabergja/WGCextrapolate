@@ -104,3 +104,116 @@ p.write_bytes(s.encode("utf-8"))
 with (root/"START-HERE.txt").open("a",encoding="utf-8") as f:
     f.write("\nOptional checkbox: Reflex 2 / Frame Warp (experimental, slower). Requires supplied NVIDIA runtime, native capture extent, 2x-6x or Dynamic. Uses exact current real-frame AI depth and NvOFA motion; camera projection configured in INI, latest observed mouse rotation. First frame, missed flow, or 250ms geometry timeout: untouched real frame, never fabricated flat depth. Generated frames use existing FG unchanged. No engine HUD-less layer, no visual pose network or translation. Native NGX evaluation is pre-present, not equivalent to engine-native Reflex 2. Test only offline. Unvalidated GPU latency and compatibility.\n")
 print("Matched real-frame native NGX integration applied")
+
+
+# Matched Frame Warp refinement: exact flow lifetime, estimated source camera
+# history, and automatic real-image motion mask. No fabricated camera matrices.
+p=root/"source/pre_fg_warp.h"
+s=p.read_text(encoding="utf-8")
+sub("    void Shutdown();","    void Shutdown();\n    void ResetHistory();")
+sub("        ID3D12Resource* output{};", "        ID3D12Resource* noWarpMask{};\n        bool absolutePose{};\n        float sourceYaw{},sourcePitch{},previousYaw{},previousPitch{};\n        ID3D12Resource* output{};")
+p.write_bytes(s.encode("utf-8"))
+p=root/"source/pre_fg_warp.cpp"
+s=p.read_text(encoding="utf-8")
+sub("void PreFgWarp::Shutdown() {",'''void PreFgWarp::ResetHistory(){
+    if(feature_){Check(NVSDK_NGX_D3D12_ReleaseFeature(feature_),L"NGX reset stale history");feature_=nullptr;}
+    allocatedWidth_=allocatedHeight_=frameId_=0;evaluated_=false;
+}
+void PreFgWarp::Shutdown() {''')
+sub('parameters_->Set("Latewarp.NoWarpMask",static_cast<ID3D12Resource*>(nullptr));','parameters_->Set("Latewarp.NoWarpMask",f.noWarpMask);')
+sub('    auto& source=sourceCamera_;','''    auto source=f.absolutePose?Camera(f.sourceYaw,f.sourcePitch):sourceCamera_;
+    auto previous=f.absolutePose?Camera(f.previousYaw,f.previousPitch):source;''')
+sub('parameters_->Set("Latewarp.PrevRenderedWorldToViewMatrix",static_cast<void*>(source.data()));','parameters_->Set("Latewarp.PrevRenderedWorldToViewMatrix",static_cast<void*>(previous.data()));')
+sub('    auto target=(yaw==0.0f && pitch==0.0f)?sourceCamera_:Camera(yaw,pitch);','''    auto target=f.absolutePose?Camera(std::remainder(f.sourceYaw+yaw,6.28318530718f),
+        std::clamp(f.sourcePitch+pitch,-1.553343f,1.553343f)):
+        ((yaw==0.0f && pitch==0.0f)?sourceCamera_:Camera(yaw,pitch));''')
+p.write_bytes(s.encode("utf-8"))
+p=root/"source/v130_protected_warp.h"
+s=p.read_text(encoding="utf-8")
+a=s.index("float4 PSMask(V v):SV_Target{")
+b=s.index("float maskAt(",a)
+s=s[:a]+'''// Evidence-based temporal foreground detection. No full top/bottom bands.
+float patchCost(float2 u,float2 shift){
+    float total=0;
+    const float2 taps[5]={float2(0,0),float2(2,0),float2(-2,0),float2(0,2),float2(0,-2)};
+    [unroll]for(int k=0;k<5;++k){
+        float2 a=u+taps[k]*pixel;
+        total+=diff(realNow.SampleLevel(bilinear,a,0).rgb,realOld.SampleLevel(bilinear,a+shift,0).rgb);
+    }
+    return total*.2;
+}
+float4 PSMask(V v):SV_Target{
+    float2 u=v.uv,q=project(u,history);
+    float guard=centerGuard(u);
+    if(historyValid<.5||!inside(q))return float4(guard,0,0,1);
+    float travel=length((q-u)/pixel);
+    float old=protectOld.SampleLevel(bilinear,u,0).r;
+    if(travel<.65)return float4(max(guard,old*.98),0,0,1);
+    float world=patchCost(u,q-u);
+    if(world<.020)return float4(guard,0,0,1);
+    float2 offset=0;float best=patchCost(u,offset);
+    if(best>.024){
+        const float2 axes[4]={float2(1,0),float2(-1,0),float2(0,1),float2(0,-1)};
+        [unroll]for(int level=0;level<2;++level){
+            float2 origin=offset;
+            [unroll]for(int k=0;k<4;++k){
+                float2 candidate=origin+axes[k]*pixel*(level==0?4:1);
+                if(inside(u+candidate)){
+                    float cost=patchCost(u,candidate);
+                    if(cost<best){best=cost;offset=candidate;}
+                }
+            }
+        }
+    }
+    float separation=length((q-u-offset)/pixel);
+    float evidence=smoothstep(.014,.075,world-best)*(1-smoothstep(.025,.105,best));
+    float2 cameraPixels=(q-u)/pixel;
+    float follows=saturate(dot(offset/pixel,cameraPixels)/max(dot(cameraPixels,cameraPixels),1e-4));
+    float weight=(1-follows)*evidence*smoothstep(.65,2.5,separation);
+    return float4(max(guard,weight),0,0,1);
+}
+'''+s[b:]
+sub('Params p,ID3D12Resource* generatedSource){','Params p,ID3D12Resource* generatedSource,bool maskOnly=false){')
+sub('        Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);draw(warp_.Get(),(cacheIsReal_?4:0)+index_,target);Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);','''        if(!maskOnly){Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            draw(warp_.Get(),(cacheIsReal_?4:0)+index_,target);Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);}''')
+sub('for(auto& rt:p.BlendState.RenderTarget)rt.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;','''for(auto& rt:p.BlendState.RenderTarget){rt.SrcBlend=D3D12_BLEND_ONE;rt.DestBlend=D3D12_BLEND_ZERO;rt.BlendOp=D3D12_BLEND_OP_ADD;
+            rt.SrcBlendAlpha=D3D12_BLEND_ONE;rt.DestBlendAlpha=D3D12_BLEND_ZERO;rt.BlendOpAlpha=D3D12_BLEND_OP_ADD;
+            rt.LogicOp=D3D12_LOGIC_OP_NOOP;rt.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;}''')
+sub('p.DepthStencilState.DepthEnable=FALSE;p.DepthStencilState.StencilEnable=FALSE;','''p.DepthStencilState.DepthEnable=FALSE;p.DepthStencilState.DepthWriteMask=D3D12_DEPTH_WRITE_MASK_ZERO;
+            p.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_ALWAYS;p.DepthStencilState.StencilEnable=FALSE;
+            p.DepthStencilState.FrontFace={D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_STENCIL_OP_KEEP,D3D12_COMPARISON_FUNC_ALWAYS};
+            p.DepthStencilState.BackFace=p.DepthStencilState.FrontFace;''')
+p.write_bytes(s.encode("utf-8"))
+p=root/"source/main.cpp"
+s=p.read_text(encoding="utf-8")
+sub('if(v130WarpEnabled_)d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),v132Native_);','if(matchedWarp_||v130WarpEnabled_)d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),matchedWarp_||v132Native_);')
+sub('if(v130WarpEnabled_){d.v130Warp.ResetHistory();','if(matchedWarp_||v130WarpEnabled_){d.v130Warp.ResetHistory();')
+sub('if(v130WarpEnabled_ && !d.v130Warp.Available','if((matchedWarp_||v130WarpEnabled_) && !d.v130Warp.Available')
+sub('                        d.v120HistoryQueue->ExecuteCommandLists(1,motion);','''                        // Native NGX also reads this exact packed flow. Its
+                        // consumption cannot end until both queues have read it.
+                        if(matchedWarp_ && lastGpuDone && d.frameFence->GetCompletedValue()<lastGpuDone)
+                            HR(d.v120HistoryQueue->Wait(d.frameFence.Get(),lastGpuDone),"Matched warp flow reader");
+                        d.v120HistoryQueue->ExecuteCommandLists(1,motion);''')
+sub('                if(matchedWarp_ && real && previousTime>0 && jobState.load(std::memory_order_acquire)!=0 &&','''                if(matchedWarp_ && real){
+                    V130ProtectedWarp::Params mp{};
+                    if(previousTime>0 && timestamp>previousTime && timestamp-previousTime<=freq/10){
+                        const auto m=v130CameraBetween(previousTime,timestamp);
+                        mp.historyX=std::clamp(m.first,-.22f,.22f);mp.historyY=std::clamp(m.second,-.22f,.22f);mp.historyValid=1;
+                    }
+                    mp.tanX=v130TanX;mp.tanY=v130TanY;mp.invW=1.f/d.width;mp.invH=1.f/d.height;
+                    mp.keyR=gCrosshairKeyRed;mp.keyG=gCrosshairKeyGreen;mp.keyB=gCrosshairKeyBlue;mp.keyThreshold=gCrosshairColorThreshold;
+                    const UINT64 maskDone=d.nextAllocatorFenceValue++;
+                    d.v130Warp.Submit(d.queue.Get(),d.frameFence.Get(),maskDone,d.backBuffers[frame].Get(),d.cachedBackbufferRtvs[frame],true,true,mp,nullptr,true);
+                    lastGpuDone=maskDone;
+                }
+                if(matchedWarp_ && real && previousTime>0 && jobState.load(std::memory_order_acquire)!=0 &&''')
+sub('                                const UINT64 warpDone=d.nextAllocatorFenceValue++;\n                                d.matchedWarp.Submit', '''                                const auto prevPoseTime=std::max<LONGLONG>(1,previousTime-LONGLONG(gV131PoseAgeMs*double(freq)/1000.0));
+                                const auto stepPose=v130CameraBetween(prevPoseTime,poseTime);
+                                const UINT64 warpDone=d.nextAllocatorFenceValue++;
+                                d.matchedWarp.Submit''')
+sub('gCameraVerticalFovDegrees,gCameraHorizontalFovDegrees,gDLSS.CompactActiveFlowSlot());','''gCameraVerticalFovDegrees,gCameraHorizontalFovDegrees,gDLSS.CompactActiveFlowSlot(),
+                                    d.v130Warp.NativeMask(),timestamp,previousTime,-stepPose.first,-stepPose.second);''')
+p.write_bytes(s.encode("utf-8"))
+with (root/"START-HERE.txt").open("a",encoding="utf-8") as f:
+    f.write("\nRefinement: automatic temporal mask submitted to NGX (heuristic, not learned segmentation). The source and previous rendered rotations follow calibrated observed mouse counts; native history resets after a skipped pair. Translation and auto-FOV models are not integrated. Exact flow remains protected until both consumers finish.\n")
+print("Matched warp pose history, temporal mask and cross-queue flow lifetime patched")

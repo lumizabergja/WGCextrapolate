@@ -30,6 +30,8 @@ class MatchedRealFrameWarp {
     Ptr<ID3D12DescriptorHeap> motionHeap_;
     UINT motionStride_{},motionSlots_{};
     UINT64 lastSubmit_{};
+    LONGLONG registeredStamp_{};
+    float yaw_{},pitch_{};
     Resource depth_,motion_,ui_,result_;
     Ptr<ID3D12DescriptorHeap> clearHeap_,sampleHeap_;
     Ptr<ID3D12RootSignature> root_;
@@ -172,12 +174,18 @@ cbuffer Size:register(b0){uint width;uint height;};
         if(index>=Count)throw std::runtime_error("Native Frame Warp: invalid buffer index");
         return slots_[index].busy>completed?slots_[index].busy:0;
     }
-    void Submit(ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 done,UINT index,ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE rtv,LONGLONG timestamp,std::pair<float,float>(*sample)(LONGLONG),float aspect,float vertical,float horizontal,UINT flowSlot) {
+    void Submit(ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 done,UINT index,ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE rtv,LONGLONG timestamp,std::pair<float,float>(*sample)(LONGLONG),float aspect,float vertical,float horizontal,UINT flowSlot,ID3D12Resource* mask,LONGLONG stamp,LONGLONG previousStamp,float yawStep,float pitchStep) {
         if(!native_.Ready()||!back||!queue||!fence||index>=Count)throw std::runtime_error("Native Frame Warp: not initialized");
         if(Pending(index,fence->GetCompletedValue()))throw std::runtime_error("Native Frame Warp: allocator still in use");
         auto& slot=slots_[index];auto* list=slot.list.Get();
         Check(slot.alloc->Reset(),"frame allocator");Check(list->Reset(slot.alloc.Get(),nullptr),"frame list");
-        if(flowSlot>=motionSlots_)throw std::runtime_error("Frame Warp: invalid exact flow slot");
+        if(flowSlot>=motionSlots_||!mask)throw std::runtime_error("Frame Warp: invalid exact flow or mask");
+        // Capture() checked completion of the prior feature evaluation; it is
+        // now safe to discard history after any skipped real frame.
+        if(registeredStamp_!=previousStamp||!registeredStamp_){native_.ResetHistory();yaw_=pitch_=0;}
+        const float previousYaw=yaw_,previousPitch=pitch_;
+        yaw_=std::remainder(yaw_+yawStep,6.28318530718f);
+        pitch_=std::clamp(pitch_+pitchStep,-1.553343f,1.553343f);
         depthWorker_.Record(list,depth_.Get());
         Barrier(list,motion_.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         ID3D12DescriptorHeap* mh[]={motionHeap_.Get()};list->SetDescriptorHeaps(1,mh);
@@ -192,7 +200,11 @@ cbuffer Size:register(b0){uint width;uint height;};
         input.colorWidth=w_;input.colorHeight=h_;input.motionWidth=mw_;input.motionHeight=mh_;
         input.captureTimestampQpc=timestamp;input.sampleLatestCamera=sample;input.verticalFovDegrees=vertical;input.horizontalFovDegrees=horizontal;input.gameAspectRatio=aspect;
         input.fixedOutputExtent=true;input.collectMouseTiming=false;input.skipIdentityEvaluation=true;
+        input.noWarpMask=mask;input.absolutePose=true;
+        input.sourceYaw=yaw_;input.sourcePitch=pitch_;input.previousYaw=previousYaw;input.previousPitch=previousPitch;
+        Barrier(list,mask,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         const auto actual=native_.WarpRealFrame(list,input);
+        Barrier(list,mask,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         if(actual.yawRadians!=0.0f||actual.pitchRadians!=0.0f) {
             Barrier(list,result_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             Barrier(list,back,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -206,7 +218,7 @@ cbuffer Size:register(b0){uint width;uint height;};
             Barrier(list,back,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_PRESENT);
         }
         Check(list->Close(),"frame close");ID3D12CommandList* submitted[]={list};queue->ExecuteCommandLists(1,submitted);
-        Check(queue->Signal(fence,done),"frame fence");slot.busy=done;lastSubmit_=done;
+        Check(queue->Signal(fence,done),"frame fence");slot.busy=done;lastSubmit_=done;registeredStamp_=stamp;
     }
     void Shutdown() {depthWorker_.Shutdown();native_.Shutdown();}
 };

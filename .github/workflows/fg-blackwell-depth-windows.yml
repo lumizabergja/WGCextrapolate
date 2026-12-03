@@ -60,6 +60,7 @@ jobs:
           $body = $body.Replace($historyCall,$historyCall + "`n                    " + $depthCall)
           [IO.File]::WriteAllText($main,$body)
           if ($LASTEXITCODE -ne 0) { throw 'Depth-guided motion patch failed' }
+          Write-Host 'Matched geometry, pose history, automatic foreground mask and flow lifetime revision 2'
           & python apply-matched-warp.py
           if ($LASTEXITCODE -ne 0) { throw 'Matched Frame Warp source patch failed' }
           $python64 = (Get-Command python.exe -ErrorAction Stop).Source
