@@ -1,4 +1,4 @@
-version: '5060.flowseek.trt.1.{build}'
+version: '5060.flowseek.trt.2.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -43,8 +43,13 @@ build_script:
       $trt = (Get-ChildItem trtsdk -Directory | Where-Object { Test-Path "$($_.FullName)\include\NvInfer.h" } | Select-Object -First 1).FullName
       if (!$trt) { throw 'TensorRT headers missing' }
       Copy-Item "$trt\include\*" fg\source -Recurse -Force
-      $cuda = Get-ChildItem (Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path "$($_.FullName)\include\cuda_runtime_api.h" } | Sort-Object Name -Descending | Select-Object -First 1
-      if ($cuda) { $env:INCLUDE = "$($cuda.FullName)\include;$env:INCLUDE" }
+      & $python64 -u restore-cuda-headers.py
+      if ($LASTEXITCODE -ne 0) { throw 'CUDA development headers restore failed' }
+      # Explicit compiler include path, survives vcvars64 and nested PowerShell.
+      $batch = Get-Content fg\build-v64.cmd -Raw
+      if (!$batch.Contains('/I "."')) { throw 'C++ include path anchor missing' }
+      $batch = $batch.Replace('/I "."','/I "." /I "..\cuda-headers"')
+      [IO.File]::WriteAllText((Join-Path $PWD 'fg\build-v64.cmd'),$batch)
       Copy-Item FLOWSEEK-README.txt fg\START-HERE.txt -Force
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
@@ -100,6 +105,34 @@ build_script:
       $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
       if (!$vs) { throw 'MSVC installation missing' }
       $vcvars = Join-Path $vs.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+      if (!(Test-Path $vcvars)) { throw 'MSVC x64 environment setup missing' }
+      # Header and API smoke test before the longer Streamline and full native build.
+      $smoke = @'
+      #define NOMINMAX
+      #include <windows.h>
+      #include <cstdint>
+      #include "cuda.h"
+      #include "flowseek_engine.h"
+      static_assert(sizeof(void*)==8,"x64 required");
+      static_assert(NV_TENSORRT_MAJOR==10 && NV_TENSORRT_MINOR==13,"TensorRT 10.13 ABI required");
+      void probe(FlowSeekEngine& e, void* stream) { (void)e.Run(stream); }
+      '@
+      Set-Content -LiteralPath fg\source\flowseek-sdk-check.cpp -Value $smoke -Encoding ASCII
+      $sdkCheck = @(
+        '@echo off',
+        ('call "'+$vcvars+'" || exit /b 1'),
+        'where cl.exe || exit /b 1',
+        'where rc.exe || exit /b 1',
+        'pushd fg\source',
+        'cl /nologo /std:c++20 /EHsc /I "." /I "..\cuda-headers" /c flowseek-sdk-check.cpp /Fo:flowseek-sdk-check.obj || exit /b 1',
+        'popd',
+        'exit /b 0'
+      )
+      Set-Content -LiteralPath flowseek-sdk-check.cmd -Value $sdkCheck -Encoding ASCII
+      . ([scriptblock]::Create($nativeHelper))
+      Invoke-FGNative cmd.exe /d /c flowseek-sdk-check.cmd
+      Write-Host 'MSVC x64, Windows SDK, CUDA headers and TensorRT API preflight passed'
+
       $env:GIT_TERMINAL_PROMPT = '0'
       $env:GCM_INTERACTIVE = 'Never'
       Write-Host 'Starting dependency fetch and native compilation'
