@@ -127,44 +127,98 @@ void run(DWORD target,DWORD peer){
     }
     say(L"Stopped. No alternative capture backend used.");
 }
-HWND targetEdit{},peerEdit{},statusText{},startButton{},stopButton{};HFONT font{};HBRUSH dark{},editBrush{};std::thread worker;bool closing=false;
-DWORD pidFrom(HWND h){wchar_t text[32]{};GetWindowTextW(h,text,32);wchar_t* end=nullptr;auto n=wcstoull(text,&end,10);
-    if(!n||n>MAXDWORD||!end||*end)return 0;return static_cast<DWORD>(n);}
+// UI adapted from FG RTX2060 Dynamic: matching colors, layout and owner-drawn controls.
+constexpr COLORREF kUiBackground=RGB(18,21,30),kUiInput=RGB(32,37,49),kUiText=RGB(234,241,251),kUiMuted=RGB(159,172,193);
+enum : UINT {IDC_TARGET=100,IDC_REFRESH=101,IDC_START=102,IDC_STOP=103,IDC_MULTIPLIER=107,IDC_DYNAMIC_TARGET=108,IDC_RECEIVER=110};
+HWND targetEdit{},peerEdit{},statusText{},startButton{},stopButton{},refreshButton{};HFONT font{};HBRUSH dark{},editBrush{};std::thread worker;bool closing=false;
+DWORD selectedPid(HWND h){
+    LRESULT i=SendMessageW(h,CB_GETCURSEL,0,0);if(i==CB_ERR)return 0;
+    auto p=SendMessageW(h,CB_GETITEMDATA,i,0);return p==CB_ERR?0:static_cast<DWORD>(p);
+}
+void refresh(){
+    auto t=selectedPid(targetEdit),p=selectedPid(peerEdit);
+    SendMessageW(targetEdit,CB_RESETCONTENT,0,0);SendMessageW(peerEdit,CB_RESETCONTENT,0,0);
+    EnumWindows([](HWND h,LPARAM)->BOOL{
+        if(!IsWindowVisible(h))return TRUE;
+        DWORD pid{};GetWindowThreadProcessId(h,&pid);
+        if(!pid||pid==GetCurrentProcessId())return TRUE;
+        wchar_t title[512]{};GetWindowTextW(h,title,512);if(!title[0])return TRUE;
+        std::wstring entry=std::wstring(title)+L"  [PID "+std::to_wstring(pid)+L"]";
+        for(HWND combo:{targetEdit,peerEdit}){
+            auto i=SendMessageW(combo,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(entry.c_str()));
+            if(i>=0)SendMessageW(combo,CB_SETITEMDATA,i,pid);
+        }
+        return TRUE;
+    },0);
+    for(HWND combo:{targetEdit,peerEdit}){
+        DWORD want=combo==targetEdit?t:p;
+        for(LRESULT i=0;i<SendMessageW(combo,CB_GETCOUNT,0,0);++i)
+            if(want&&static_cast<DWORD>(SendMessageW(combo,CB_GETITEMDATA,i,0))==want){SendMessageW(combo,CB_SETCURSEL,i,0);break;}
+    }
+}
 HWND control(HWND w,const wchar_t* cls,const wchar_t* txt,DWORD style,int x,int y,int a,int b,UINT id=0){
     auto c=CreateWindowExW(0,cls,txt,WS_CHILD|WS_VISIBLE|style,x,y,a,b,w,reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),GetModuleHandleW(nullptr),nullptr);
     SendMessageW(c,WM_SETFONT,reinterpret_cast<WPARAM>(font),TRUE);return c;
 }
+void enableInputs(bool idle){
+    EnableWindow(startButton,idle);EnableWindow(stopButton,!idle);EnableWindow(targetEdit,idle);
+    EnableWindow(peerEdit,idle);EnableWindow(refreshButton,idle);
+}
 LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
     switch(msg){
-    case WM_CREATE:
-        font=CreateFontW(-17,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Segoe UI");
-        dark=CreateSolidBrush(RGB(25,27,33));editBrush=CreateSolidBrush(RGB(43,46,54));
-        control(w,L"STATIC",L"FG / SurgeBridge - NvFBC CUDA only",0,20,18,530,27);
-        control(w,L"STATIC",L"Source process ID (offline test)",0,20,60,280,26);
-        targetEdit=control(w,L"EDIT",L"",WS_BORDER|ES_NUMBER,310,58,230,30);
-        control(w,L"STATIC",L"Compatible receiver process ID",0,20,100,280,26);
-        peerEdit=control(w,L"EDIT",L"",WS_BORDER|ES_NUMBER,310,98,230,30);
-        startButton=control(w,L"BUTTON",L"Connect / Start",BS_PUSHBUTTON,20,146,250,36,1);
-        stopButton=control(w,L"BUTTON",L"Stop",BS_PUSHBUTTON,290,146,250,36,2);EnableWindow(stopButton,FALSE);
-        statusText=control(w,L"STATIC",L"",SS_LEFT,20,203,520,110);
-        control(w,L"STATIC",L"Transport prototype. Stock DraFG has no receiver for this interface.",0,20,325,530,48);
-        SetTimer(w,1,100,nullptr);return 0;
-    case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:{
-        HDC dc=reinterpret_cast<HDC>(wp);SetTextColor(dc,RGB(225,230,238));SetBkColor(dc,msg==WM_CTLCOLOREDIT?RGB(43,46,54):RGB(25,27,33));
-        return reinterpret_cast<LRESULT>(msg==WM_CTLCOLOREDIT?editBrush:dark);}
+    case WM_CREATE:{
+        font=CreateFontW(-18,0,0,0,FW_MEDIUM,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
+        dark=CreateSolidBrush(kUiBackground);editBrush=CreateSolidBrush(kUiInput);
+        constexpr DWORD combo=CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL|WS_TABSTOP;
+        control(w,L"STATIC",L"Game (offline test)",0,18,17,260,22);
+        targetEdit=control(w,L"COMBOBOX",L"",combo,18,42,419,260,IDC_TARGET);
+        refreshButton=control(w,L"BUTTON",L"Refresh",BS_OWNERDRAW|WS_TABSTOP,450,42,110,34,IDC_REFRESH);
+        control(w,L"STATIC",L"Multiplier",0,18,90,150,22);
+        auto multiplier=control(w,L"COMBOBOX",L"",combo,18,115,153,220,IDC_MULTIPLIER);
+        for(const wchar_t* item:{L"Off",L"2x",L"3x",L"4x",L"5x",L"6x",L"Dynamic"})SendMessageW(multiplier,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(item));
+        SendMessageW(multiplier,CB_SETCURSEL,0,0);EnableWindow(multiplier,FALSE);
+        control(w,L"STATIC",L"Dynamic target (receiver required)",0,197,90,363,22);
+        auto dynamic=control(w,L"EDIT",L"320",WS_BORDER|ES_NUMBER,197,115,155,32,IDC_DYNAMIC_TARGET);EnableWindow(dynamic,FALSE);
+        control(w,L"STATIC",L"Compatible receiver (not stock DraFG)",0,18,157,542,22);
+        peerEdit=control(w,L"COMBOBOX",L"",combo,18,182,542,260,IDC_RECEIVER);
+        startButton=control(w,L"BUTTON",L"Start",BS_OWNERDRAW|WS_TABSTOP,18,230,263,34,IDC_START);
+        stopButton=control(w,L"BUTTON",L"Stop",BS_OWNERDRAW|WS_TABSTOP,297,230,263,34,IDC_STOP);EnableWindow(stopButton,FALSE);
+        control(w,L"STATIC",L"Status / error",0,18,278,542,24);
+        statusText=control(w,L"EDIT",L"",WS_BORDER|WS_VSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_READONLY,18,306,542,98);
+        refresh();SetTimer(w,1,100,nullptr);return 0;}
+    case WM_CTLCOLORSTATIC:case WM_CTLCOLOREDIT:case WM_CTLCOLORLISTBOX:{
+        HDC dc=reinterpret_cast<HDC>(wp);SetTextColor(dc,kUiText);
+        bool input=msg!=WM_CTLCOLORSTATIC||reinterpret_cast<HWND>(lp)==statusText;
+        SetBkColor(dc,input?kUiInput:kUiBackground);return reinterpret_cast<LRESULT>(input?editBrush:dark);}
+    case WM_MEASUREITEM:{auto* mi=reinterpret_cast<MEASUREITEMSTRUCT*>(lp);
+        if(mi&&(mi->CtlID==IDC_TARGET||mi->CtlID==IDC_RECEIVER||mi->CtlID==IDC_MULTIPLIER)){mi->itemHeight=30;return TRUE;}break;}
+    case WM_DRAWITEM:{
+        auto* di=reinterpret_cast<DRAWITEMSTRUCT*>(lp);if(!di)return FALSE;
+        const UINT id=di->CtlID;HDC dc=di->hDC;RECT rc=di->rcItem;SetBkMode(dc,TRANSPARENT);
+        const bool disabled=(di->itemState&ODS_DISABLED)!=0,pressed=(di->itemState&ODS_SELECTED)!=0;
+        if(id==IDC_TARGET||id==IDC_RECEIVER||id==IDC_MULTIPLIER){
+            HBRUSH fill=CreateSolidBrush(pressed?RGB(49,73,95):kUiInput);FillRect(dc,&rc,fill);DeleteObject(fill);
+            if(di->itemID!=UINT(-1)){wchar_t item[620]{};SendMessageW(di->hwndItem,CB_GETLBTEXT,di->itemID,reinterpret_cast<LPARAM>(item));rc.left+=10;rc.right-=8;SetTextColor(dc,disabled?kUiMuted:kUiText);DrawTextW(dc,item,-1,&rc,DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);}return TRUE;
+        }
+        if(id==IDC_REFRESH||id==IDC_START||id==IDC_STOP){
+            const COLORREF base=disabled?RGB(47,52,62):pressed?RGB(40,116,153):id==IDC_START?RGB(35,150,190):RGB(47,60,78);
+            FillRect(dc,&rc,dark);HBRUSH brush=CreateSolidBrush(base);HPEN pen=CreatePen(PS_SOLID,1,disabled?RGB(63,68,79):RGB(73,118,145));
+            auto oldBrush=SelectObject(dc,brush);auto oldPen=SelectObject(dc,pen);RoundRect(dc,rc.left+1,rc.top+1,rc.right-1,rc.bottom-1,11,11);
+            SelectObject(dc,oldPen);SelectObject(dc,oldBrush);DeleteObject(brush);DeleteObject(pen);SetTextColor(dc,disabled?kUiMuted:RGB(248,252,255));
+            DrawTextW(dc,id==IDC_REFRESH?L"Refresh":id==IDC_START?L"Start":L"Stop",-1,&rc,DT_CENTER|DT_VCENTER|DT_SINGLELINE);return TRUE;
+        }break;}
     case WM_ERASEBKGND:{RECT rc{};GetClientRect(w,&rc);FillRect(reinterpret_cast<HDC>(wp),&rc,dark);return 1;}
     case WM_COMMAND:
-        if(LOWORD(wp)==1&&!running.load()&&!closing){
-            DWORD t=pidFrom(targetEdit),p=pidFrom(peerEdit);
-            if(!t||!p||p==t||p==GetCurrentProcessId()||t==GetCurrentProcessId()){say(L"Enter different valid source and receiver process IDs.");return 0;}
-            if(worker.joinable())worker.join();stop=false;running=true;
-            EnableWindow(startButton,FALSE);EnableWindow(stopButton,TRUE);EnableWindow(targetEdit,FALSE);EnableWindow(peerEdit,FALSE);
+        if(LOWORD(wp)==IDC_REFRESH&&!running.load()){refresh();return 0;}
+        if(LOWORD(wp)==IDC_START&&!running.load()&&!closing){
+            DWORD t=selectedPid(targetEdit),p=selectedPid(peerEdit);
+            if(!t||!p||p==t){say(L"Select different game and compatible receiver windows. Stock DraFG has no receiver.");return 0;}
+            if(worker.joinable())worker.join();stop=false;running=true;enableInputs(false);
             worker=std::thread([t,p](){try{run(t,p);}catch(const Error& e){say(e.text);}catch(...){say(L"Unexpected transport error. Capture stopped.");}running=false;});
-        }else if(LOWORD(wp)==2){stop=true;say(L"Stopping capture...");}return 0;
+        }else if(LOWORD(wp)==IDC_STOP){stop=true;say(L"Stopping capture...");}return 0;
     case WM_TIMER:{
-        {std::lock_guard<std::mutex> l(statusMutex);SetWindowTextW(statusText,status.c_str());}
-        if(!running.load()){if(worker.joinable())worker.join();if(closing){DestroyWindow(w);return 0;}
-            EnableWindow(startButton,TRUE);EnableWindow(stopButton,FALSE);EnableWindow(targetEdit,TRUE);EnableWindow(peerEdit,TRUE);}return 0;}
+        {std::lock_guard<std::mutex> l(statusMutex);wchar_t old[2048]{};GetWindowTextW(statusText,old,2048);if(status!=old)SetWindowTextW(statusText,status.c_str());}
+        if(!running.load()){if(worker.joinable())worker.join();if(closing){DestroyWindow(w);return 0;}enableInputs(true);}return 0;}
     case WM_CLOSE:closing=true;stop=true;if(!running.load()){if(worker.joinable())worker.join();DestroyWindow(w);}return 0;
     case WM_DESTROY:KillTimer(w,1);DeleteObject(font);DeleteObject(dark);DeleteObject(editBrush);PostQuitMessage(0);return 0;
     }return DefWindowProcW(w,msg,wp,lp);
@@ -176,6 +230,6 @@ int WINAPI wWinMain(HINSTANCE inst,HINSTANCE,LPWSTR args,int show){
         h.h.ver++;return valid(h,hello)?2:0;
     }
     WNDCLASSW wc{};wc.lpfnWndProc=proc;wc.hInstance=inst;wc.lpszClassName=L"FGSurgeBridge";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);
-    if(!RegisterClassW(&wc))return 1;HWND w=CreateWindowExW(0,wc.lpszClassName,L"FG SurgeBridge",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,580,425,nullptr,nullptr,inst,nullptr);
+    if(!RegisterClassW(&wc))return 1;HWND w=CreateWindowExW(0,wc.lpszClassName,L"FG SurgeBridge",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,CW_USEDEFAULT,CW_USEDEFAULT,600,465,nullptr,nullptr,inst,nullptr);
     if(!w)return 1;ShowWindow(w,show);MSG m{};while(GetMessageW(&m,nullptr,0,0)>0){TranslateMessage(&m);DispatchMessageW(&m);}return 0;
 }
