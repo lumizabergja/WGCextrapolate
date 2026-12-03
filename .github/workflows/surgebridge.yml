@@ -1,0 +1,48 @@
+name: NvFBC SurgeBridge transport prototype
+on:
+  push:
+    branches: [fg-surgebridge-nvfbc]
+    paths: ['surgebridge/**', '.github/workflows/surgebridge.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source archive and extract capture backend
+        shell: pwsh
+        run: |
+          $p = 'FG-RTX5060Ti-V133-Source.zip'
+          if ((Get-FileHash $p -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'fea09eda8bac77d2c1f316b2f727bf633ae00c77e8ea5f5f86d2ba4a9ad98fd5') { throw 'Source hash mismatch' }
+          Expand-Archive -LiteralPath $p -DestinationPath base -Force
+          foreach ($f in @('nvfbc_cuda_capture.cpp','nvfbc_cuda_capture.h','v102_direct_layout.h')) {
+            Copy-Item ("base/source/"+$f) surgebridge
+          }
+      - name: Compile Windows x64 and test
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (!$vs) { throw 'MSVC missing' }
+          $vcvars = Join-Path $vs.Trim() 'VC\Auxiliary\Build\vcvars64.bat'
+          Push-Location surgebridge
+          try {
+            @('call "'+$vcvars+'"','if errorlevel 1 exit /b 1','cl /nologo /EHsc /std:c++20 /O2 /MT /DUNICODE /D_UNICODE bridge.cpp nvfbc_cuda_capture.cpp /Fe:FG-SurgeBridge.exe /link /SUBSYSTEM:WINDOWS d3d12.lib dxgi.lib ole32.lib user32.lib gdi32.lib','if errorlevel 1 exit /b 1','start "" /wait FG-SurgeBridge.exe --self-test','exit /b %errorlevel%') | Set-Content build.cmd -Encoding ascii
+            cmd /d /c build.cmd
+            if ($LASTEXITCODE -ne 0 -or !(Test-Path FG-SurgeBridge.exe)) { throw 'Build/self-test failed' }
+          } finally { Pop-Location }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package -Force | Out-Null
+          Copy-Item surgebridge/FG-SurgeBridge.exe,surgebridge/README.md,surgebridge/protocol.h package
+          Copy-Item surgebridge/bridge.cpp,surgebridge/nvfbc_cuda_capture.cpp,surgebridge/nvfbc_cuda_capture.h,surgebridge/v102_direct_layout.h package
+          Compress-Archive -Path package/* -DestinationPath FG-SurgeBridge-Transport-Windows-x64.zip -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-SurgeBridge-Transport-Windows-x64
+          path: FG-SurgeBridge-Transport-Windows-x64.zip
+          if-no-files-found: error
