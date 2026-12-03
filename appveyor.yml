@@ -1,4 +1,4 @@
-version: '5060.extrass.gffe.fp16.1.{build}'
+version: '5060.flowseek.trt.1.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -6,7 +6,7 @@ clone_depth: 1
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
-      Write-Host 'Blackwell ExtraSS + GFFE + FP16 tile head: verifying source'
+      Write-Host 'Blackwell FlowSeek-T TensorRT: verifying source'
       $zip = 'FG-RTX5060Ti-V133-Source.zip'
       $expected = 'fea09eda8bac77d2c1f316b2f727bf633ae00c77e8ea5f5f86d2ba4a9ad98fd5'
       if ((Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Source archive hash mismatch' }
@@ -27,6 +27,25 @@ build_script:
       if (!$dmlHeader) { throw 'DirectML header unavailable' }
       Copy-Item $dmlHeader.FullName fg\source\DirectML.h -Force
 
+      & python apply-flowseek.py
+      if ($LASTEXITCODE -ne 0) { throw 'FlowSeek bridge patch failed' }
+      $python64 = $null
+      foreach ($candidate in @('C:\Python312-x64\python.exe','C:\Python311-x64\python.exe','C:\Python313-x64\python.exe')) {
+        if (Test-Path $candidate) { $python64 = $candidate; break }
+      }
+      if (!$python64) { throw '64-bit Python required for CUDA NVRTC' }
+      & $python64 -u compile-tensor.py
+      if ($LASTEXITCODE -ne 0) { throw 'FlowSeek CUDA kernel compilation failed' }
+      & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 900 --retry 2 --output trt.zip 'https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/10.13.0/zip/TensorRT-10.13.0.35.Windows.win10.cuda-12.9.zip'
+      if ($LASTEXITCODE -ne 0) { throw 'TensorRT SDK download failed' }
+      & 7z.exe x -y -otrtsdk trt.zip
+      if ($LASTEXITCODE -ne 0) { throw 'TensorRT SDK extraction failed' }
+      $trt = (Get-ChildItem trtsdk -Directory | Where-Object { Test-Path "$($_.FullName)\include\NvInfer.h" } | Select-Object -First 1).FullName
+      if (!$trt) { throw 'TensorRT headers missing' }
+      Copy-Item "$trt\include\*" fg\source -Recurse -Force
+      $cuda = Get-ChildItem (Join-Path $env:ProgramFiles 'NVIDIA GPU Computing Toolkit\CUDA') -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path "$($_.FullName)\include\cuda_runtime_api.h" } | Sort-Object Name -Descending | Select-Object -First 1
+      if ($cuda) { $env:INCLUDE = "$($cuda.FullName)\include;$env:INCLUDE" }
+      Copy-Item FLOWSEEK-README.txt fg\START-HERE.txt -Force
       $path = 'fg\Build-V117.ps1'
       $script = Get-Content -LiteralPath $path -Raw
       # Run native tools outside PowerShell's stderr-to-ErrorRecord adapter.
@@ -111,6 +130,7 @@ build_script:
       Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt package -Force
       Copy-Item fg\DirectXAgility\build\native\bin\x64\D3D12Core.dll package\D3D12 -Force
       Copy-Item fg\bin\FG.exe artifacts\FG.exe -Force
+      Copy-Item Prepare-FlowSeek.ps1,FLOWSEEK-README.txt package -Force
       $hashes = @{
         'nvngx.dll' = '9e5c1f46ea88e21716bb1f3579e58fd0ad8531b179bbe5e86b768b5686e69e5c'
         'sl.common.dll' = '38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75'
@@ -147,12 +167,12 @@ build_script:
       } catch { Write-Warning "Optional runtime recovery: $_" }
       $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
       if ($missing.Count -eq 0) {
-        'Compiled and passed shader and pacing tests. Original runtime hashes matched. Synthetic confidence training only; no live GPU or Tensor Core utilization validation.' | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-ExtraSS-GFFE-FP16-ReadyToRun.zip -Force
+        'Compiled and passed shader and pacing tests. Original runtime hashes matched. Requires a locally built FlowSeek engine and matching TensorRT runtime. No live inference or latency validation.' | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-FlowSeek-EngineRequired.zip -Force
       } else {
         Write-Warning "Original runtime DLLs unavailable: $($missing -join ', '). Full package not produced; use FG.exe with the original FG folder."
-        "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). Synthetic confidence training only; no live GPU or Tensor Core utilization validation." | Set-Content package\BUILD-VERIFICATION.txt
-        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-ExtraSS-GFFE-FP16-Update.zip -Force
+        "Compiled and passed shader and pacing tests. Requires the original FG folder and runtime DLLs: $($missing -join ', '). Requires a locally built FlowSeek engine and matching TensorRT runtime. No live inference or latency validation." | Set-Content package\BUILD-VERIFICATION.txt
+        Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-FlowSeek-Update-EngineRequired.zip -Force
       }
 artifacts:
   - path: artifacts\*
