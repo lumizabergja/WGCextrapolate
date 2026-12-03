@@ -48,6 +48,17 @@ jobs:
           $workerText = $workerText.Replace('static_cast<D3D12_RESOURCE_STATES>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)', 'static_cast<D3D12_RESOURCE_STATES>(static_cast<UINT>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)|static_cast<UINT>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))')
           [IO.File]::WriteAllText((Join-Path $PWD $workerPath),$workerText)
           & python apply-depth-guided.py
+          if ($LASTEXITCODE -ne 0) { throw 'Depth-guided patch failed' }
+          # Publish history readiness only after queued depth capture, preventing cross-queue read/transition overlap.
+          $main = Join-Path $PWD 'fg\source\main.cpp'
+          $body = [IO.File]::ReadAllText($main)
+          $depthCall = 'd.extrapolator.CaptureDepth(d.v120HistoryQueue.Get(),color,timestamp);'
+          if ([regex]::Matches($body,[regex]::Escape($depthCall)).Count -ne 1) { throw 'Depth capture anchor missing' }
+          $body = $body.Replace($depthCall,'')
+          $historyCall = 'd.v120HistoryQueue->ExecuteCommandLists(1,histories);'
+          if ([regex]::Matches($body,[regex]::Escape($historyCall)).Count -ne 1) { throw 'History submission anchor missing' }
+          $body = $body.Replace($historyCall,$historyCall + "`n                    " + $depthCall)
+          [IO.File]::WriteAllText($main,$body)
           if ($LASTEXITCODE -ne 0) { throw 'Depth-guided motion patch failed' }
           $python64 = (Get-Command python.exe -ErrorAction Stop).Source
           if (!(Test-Path -LiteralPath $python64)) { throw 'Python 3.12 x64 missing from runner' }
@@ -261,15 +272,9 @@ jobs:
                 }
               }
             } finally { $archive.Dispose() }
-            if (!(Test-Path package\nvngx.dll)) {
-              $dest = Join-Path $PWD 'package\nvngx.dll'
-              Write-Host 'Downloading original NGX runtime (bounded)'
-              & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 90 --retry 1 --retry-max-time 180 --output $dest 'https://driver-symbols.nvidia.com/nvngx.dll/6824E2EC175000/nvngx.dll'
-              if ($LASTEXITCODE -ne 0 -or !(Test-Path $dest) -or (Get-FileHash $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hashes['nvngx.dll']) {
-                if (Test-Path $dest) { Remove-Item $dest -Force }
-              }
-            }
+            Write-Host 'NGX DLL will be supplied from the user-provided matching local runtime after artifact download.'
           } catch { Write-Warning "Optional runtime recovery: $_" }
+          $global:LASTEXITCODE = 0
           $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
           if ($missing.Count -eq 0) {
             'Compiled and passed shader and pacing tests. Original runtime hashes matched. Metric depth model CPU equivalence checked; GPU depth inference, output quality and latency unverified.' | Set-Content package\BUILD-VERIFICATION.txt
@@ -280,8 +285,11 @@ jobs:
             Compress-Archive -Path package\* -DestinationPath artifacts\FG-RTX5060Ti-NvOFA-Depth-Guided-Update.zip -Force
           }
       - name: Upload compiled artifacts
+        if: ${{ !cancelled() && hashFiles('artifacts/FG.exe') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: FG-RTX5060Ti-NvOFA-Depth-Guided-Windows-x64
-          path: artifacts/*
+          path: |
+            artifacts/*
+            package/**
           if-no-files-found: error
