@@ -308,3 +308,70 @@ capture_change('source/nvfbc_cuda_capture.cpp','bool NvFbcCudaCaptureBackend::In
 capture_change('source/nvfbc_cuda_capture.cpp','if(fi.pid&&fi.pid!=targetPid_)','if(!displayMode_&&fi.pid&&fi.pid!=targetPid_)')
 capture_change('build-v64.cmd','/SUBSYSTEM:WINDOWS d3d12.lib','/SUBSYSTEM:WINDOWS d3d9.lib d3d12.lib')
 print('NvFBC display-head selection enabled, with separate extended display output; no change to driver content protection or frame generation.')
+
+# Experimental same-monitor display mode. Do not circumvent protected-content
+# results. WDA is a request to Windows, not proof that NvFBC excludes the HWND.
+capture_change('source/main.cpp',
+'''    return false;
+}
+std::wstring MonitorLabel(HMONITOR m)''',
+'''    // No second extended head: request same-monitor capture exclusion.
+    output=source;
+    return true;
+}
+bool ValidDisplayRoute(HMONITOR source,HMONITOR output) {
+    if(source&&source==output) {
+        MONITORINFO mi{sizeof(mi)};
+        return GetMonitorInfoW(source,&mi)!=FALSE;
+    }
+    return SeparateDisplays(source,output);
+}
+std::wstring MonitorLabel(HMONITOR m)''')
+capture_change('source/main.cpp',
+'''(pair?L" -> "+MonitorLabel(output):L" (needs second display)")''',
+'''(pair?(source==output?L" (single screen, experimental)":L" -> "+MonitorLabel(output)):L" (unavailable)")''')
+capture_change('source/main.cpp',
+'''SetWindowTextW(status_,L"Display mode requires two extended displays on the NVIDIA GPU. Use window mode for one screen.");''',
+'''SetWindowTextW(status_,L"Could not resolve an NVIDIA display. Refresh and select a connected display.");''')
+p=root/'source/main.cpp'
+s=p.read_text(encoding='utf-8')
+needle='SeparateDisplays(displaySource_,displayOutput_)'
+assert s.count(needle)==4,(needle,s.count(needle))
+s=s.replace(needle,'ValidDisplayRoute(displaySource_,displayOutput_)')
+p.write_bytes(s.encode('utf-8'))
+capture_change('source/main.cpp',
+'''    // NvFBC-only build: do not mark the presenter as capture-protected.
+    // WDA_EXCLUDEFROMCAPTURE makes NvFBC report NVFBC_ERROR_PROTECTED_CONTENT.
+    ShowWindow(presenter_, SW_HIDE);''',
+'''    // Experimental same-monitor mode: Windows must accept the exclusion request.
+    // Some NvFBC drivers still return protected content; stop if that happens.
+    // This does not establish that NvFBC honors the exclusion.
+    if(displayCapture_ && displaySource_==displayOutput_) {
+        constexpr DWORD kExcludeFromCapture=0x00000011;
+        DWORD affinity=0;
+        if(!SetWindowDisplayAffinity(presenter_,kExcludeFromCapture)||
+           !GetWindowDisplayAffinity(presenter_,&affinity)||affinity!=kExcludeFromCapture) {
+            gLog.Write(L"Single-display NvFBC: presenter exclusion unavailable.");
+            DestroyWindow(presenter_); presenter_=nullptr; return false;
+        }
+        gLog.Write(L"Experimental single-display NvFBC: Windows accepted presenter exclusion; driver support unverified.");
+    }
+    ShowWindow(presenter_, SW_HIDE);''')
+capture_change('source/main.cpp',
+'''            if(nvfbcEarlyError.find(L"NvFBC result -4")==std::wstring::npos||GetTickCount64()>=protectionDeadline)''',
+'''            if(displayCapture_&&displaySource_==displayOutput_&&nvfbcEarlyError.find(L"NvFBC result -4")!=std::wstring::npos)
+                throw std::runtime_error("Single-display NvFBC rejected capture as protected. Presenter exclusion is incompatible on this driver or protected content is present. Use window capture or a separate display.");
+            if(nvfbcEarlyError.find(L"NvFBC result -4")==std::wstring::npos||GetTickCount64()>=protectionDeadline)''')
+capture_change('source/main.cpp',
+'''if(gr==NvFbcGrabResult::Protected){if(workerControlEvent_)WaitForSingleObject(workerControlEvent_,250);continue;}''',
+'''if(gr==NvFbcGrabResult::Protected){
+                            if(displayCapture_&&displaySource_==displayOutput_)
+                                throw std::runtime_error("Single-display NvFBC capture rejected as protected. Use window capture or a separate display.");
+                            if(workerControlEvent_)WaitForSingleObject(workerControlEvent_,250);continue;
+                        }''')
+capture_change('source/main.cpp',
+'''                    const DWORD observedPid=captured.pid;''',
+'''                    const DWORD observedPid=captured.pid;
+                    if(displayCapture_&&displaySource_==displayOutput_&&observedPid==GetCurrentProcessId())
+                        throw std::runtime_error("NvFBC reported our own presenter as source. Single-display capture stopped to prevent feedback.");''')
+print('Experimental single-display NvFBC mode: exclusion requested; protection and identified self-capture stop the session. Runtime compatibility not verified.')
