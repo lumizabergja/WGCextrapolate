@@ -375,3 +375,73 @@ capture_change('source/main.cpp',
                     if(displayCapture_&&displaySource_==displayOutput_&&observedPid==GetCurrentProcessId())
                         throw std::runtime_error("NvFBC reported our own presenter as source. Single-display capture stopped to prevent feedback.");''')
 print('Experimental single-display NvFBC mode: exclusion requested; protection and identified self-capture stop the session. Runtime compatibility not verified.')
+
+# Experimental full-screen capture: filter frame provenance, not capture target.
+# The presenter is our own ordinary unprotected window. Never remove protection
+# from another application, ignore a protected-content result, or use WGC.
+capture_change('source/main.cpp','L" (single screen, experimental)"','L" (single screen, PID guard test)"')
+capture_change('source/main.cpp',
+'''    // Experimental same-monitor mode: Windows must accept the exclusion request.
+    // Some NvFBC drivers still return protected content; stop if that happens.
+    // This does not establish that NvFBC honors the exclusion.
+    if(displayCapture_ && displaySource_==displayOutput_) {
+        constexpr DWORD kExcludeFromCapture=0x00000011;
+        DWORD affinity=0;
+        if(!SetWindowDisplayAffinity(presenter_,kExcludeFromCapture)||
+           !GetWindowDisplayAffinity(presenter_,&affinity)||affinity!=kExcludeFromCapture) {
+            gLog.Write(L"Single-display NvFBC: presenter exclusion unavailable.");
+            DestroyWindow(presenter_); presenter_=nullptr; return false;
+        }
+        gLog.Write(L"Experimental single-display NvFBC: Windows accepted presenter exclusion; driver support unverified.");
+    }
+    ShowWindow(presenter_, SW_HIDE);''',
+'''    // Do not request capture exclusion for our own window: this driver
+    // rejects it. Instead test NvFBC's source metadata. A different source
+    // PID does NOT prove that the image excludes the presenter.
+    if(displayCapture_&&displaySource_==displayOutput_)
+        gLog.Write(L"Experimental full-display NvFBC: source-PID guard. Stop if feedback is visible; exclusion not guaranteed.");
+    ShowWindow(presenter_, SW_HIDE);''')
+capture_change('source/main.cpp',
+'''Single-display NvFBC rejected capture as protected. Presenter exclusion is incompatible on this driver or protected content is present. Use window capture or a separate display.''',
+'''Single-display NvFBC rejected protected content. Close protected content and retry; no capture is published.''')
+capture_change('source/main.cpp',
+'''nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError,displayCapture_,displayAdapter_)''',
+'''nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError,displayCapture_,displayAdapter_,displayCapture_&&displaySource_==displayOutput_)''')
+capture_change('source/main.cpp',
+'''                    if(displayCapture_&&displaySource_==displayOutput_&&observedPid==GetCurrentProcessId())
+                        throw std::runtime_error("NvFBC reported our own presenter as source. Single-display capture stopped to prevent feedback.");''',
+'''                    // Same-display self/unknown-source samples are rejected
+                    // by the backend before publishing any CUDA-ready fence.''')
+capture_change('source/nvfbc_cuda_capture.h',
+'''bool Init(DWORD targetPid, std::wstring& error, bool displayMode=false, UINT adapterIndex=0);''',
+'''bool Init(DWORD targetPid, std::wstring& error, bool displayMode=false, UINT adapterIndex=0, bool guardOwnFrames=false);''')
+capture_change('source/nvfbc_cuda_capture.h',
+'''    bool displayMode_{};
+    UINT adapterIndex_{};''',
+'''    bool displayMode_{};
+    bool guardOwnFrames_{};
+    ULONGLONG rejectedSince_{};
+    UINT adapterIndex_{};''')
+capture_change('source/nvfbc_cuda_capture.cpp',
+'''bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e,bool displayMode,UINT adapterIndex){Shutdown();targetPid_=pid;displayMode_=displayMode;adapterIndex_=adapterIndex;''',
+'''bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e,bool displayMode,UINT adapterIndex,bool guardOwnFrames){Shutdown();targetPid_=pid;displayMode_=displayMode;adapterIndex_=adapterIndex;guardOwnFrames_=displayMode&&guardOwnFrames;rejectedSince_=0;''')
+capture_change('source/nvfbc_cuda_capture.cpp',
+'''    if(directBytes_ && (width_!=directWidth_||height_!=directHeight_||bufferWidth_!=directBufferWidth_))''',
+'''    if(guardOwnFrames_ && (fi.pid==0 || fi.pid==GetCurrentProcessId())) {
+        // No consumer may see this slot. Finish the capture write before
+        // recycling it. Do not signal the timeline or prime optical flow.
+        if(!cuCtxSync_) {e=L"Source-PID guard cannot synchronize a discarded frame.";return NvFbcGrabResult::Fatal;}
+        const int sync=cuCtxSync_();
+        if(sync){e=L"Source-PID guard CUDA synchronization failed: "+CuResult(sync);return NvFbcGrabResult::Fatal;}
+        const auto now=GetTickCount64();
+        if(!rejectedSince_)rejectedSince_=now;
+        if(now-rejectedSince_>=2000ull) {
+            e=L"Single-display NvFBC: no usable external source PID for 2 seconds (last PID="+std::to_wstring(fi.pid)+L"). Feedback-free capture is not supported by this test.";
+            return NvFbcGrabResult::Fatal;
+        }
+        Sleep(1);
+        return NvFbcGrabResult::Timeout;
+    }
+    rejectedSince_=0;
+    if(directBytes_ && (width_!=directWidth_||height_!=directHeight_||bufferWidth_!=directBufferWidth_))''')
+print('NvFBC-only display PID-guard test applied. Non-self PID does not guarantee uncontaminated image; no WGC or protection override.')
