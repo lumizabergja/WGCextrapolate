@@ -257,3 +257,192 @@ capture_change('source/nvfbc_cuda_capture.cpp',
     }
     lastSourcePid_=fi.pid;''')
 print('Original NvFBC PID mode: changed-layout frames are drained and never published; parent recreates the engine up to three times per 30 seconds.')
+
+# Dual target: capture selected DraFG HWND/PID and use a separately selected
+# game HWND/PID for activation, focus gating and Raw Input. All changes live
+# in FG; no hooks in DraFG or game and no capture-protection bypass.
+def dual(a,b):
+    capture_change('source/main.cpp',a,b)
+
+dual('IDC_DYNAMIC_TARGET=108','IDC_DYNAMIC_TARGET=108, IDC_INPUT_TARGET=109')
+dual('    HWND targetCombo_{};','    HWND targetCombo_{};\n    HWND inputCombo_{};\n    HWND inputTarget_{};\n    DWORD inputPid_{};')
+dual('    bool TargetForeground() const;', '    bool TargetForeground() const;\n    bool InputWindowValid() const;')
+dual('CW_USEDEFAULT, CW_USEDEFAULT, 600, 398,','CW_USEDEFAULT, CW_USEDEFAULT, 600, 468,')
+dual('        engineMultiplierIndex_=multiplierIndex;',
+'''        unsigned long long inputValue=0;
+        unsigned inputProcess=0;
+        if(!(args>>inputValue>>inputProcess)||!inputValue||!inputProcess)return 2;
+        inputTarget_=reinterpret_cast<HWND>(static_cast<uintptr_t>(inputValue));
+        inputPid_=static_cast<DWORD>(inputProcess);
+        if(!InputWindowValid())return 4;
+        engineMultiplierIndex_=multiplierIndex;''')
+dual('    label(L"Window",18,17,80,22);','    label(L"Capture window (NvFBC PID)",18,17,420,22);')
+dual('    label(L"Mode",18,90,150,22);',
+'''    label(L"Input / focus window (optional)",18,90,542,22);
+    inputCombo_=CreateWindowW(WC_COMBOBOXW,nullptr,
+        WS_CHILD|WS_VISIBLE|CBS_DROPDOWNLIST|CBS_OWNERDRAWFIXED|CBS_HASSTRINGS|WS_VSCROLL,
+        18,115,542,260,control_,reinterpret_cast<HMENU>(IDC_INPUT_TARGET),instance_,nullptr);
+    SetWindowTheme(inputCombo_,L"DarkMode_Explorer",nullptr);
+    label(L"Mode",18,160,150,22);''')
+dual('18,115,200,220,control_,reinterpret_cast<HMENU>(IDC_MULTIPLIER)','18,185,200,220,control_,reinterpret_cast<HMENU>(IDC_MULTIPLIER)')
+dual('label(L"Optical flow",240,90,320,22);','label(L"Optical flow",240,160,320,22);')
+dual('197,115,155,32,control_,reinterpret_cast<HMENU>(IDC_DYNAMIC_TARGET)','197,185,155,32,control_,reinterpret_cast<HMENU>(IDC_DYNAMIC_TARGET)')
+dual('240,121,320,24);','240,191,320,24);')
+dual('18,163,263,34,control_','18,233,263,34,control_')
+dual('297,163,263,34,control_','297,233,263,34,control_')
+dual('label(L"Status / error",18,211,542,24);','label(L"Status / error",18,281,542,24);')
+dual('18,239,542,98,control_','18,309,542,98,control_')
+dual('''    if (!IsWindowVisible(hwnd) || hwnd == self->control_ || hwnd == self->presenter_) return TRUE;
+    wchar_t title[512]{};
+    GetWindowTextW(hwnd, title, 512);
+    if (!title[0]) return TRUE;
+    std::wstring text(title);
+    DWORD pid{};
+    GetWindowThreadProcessId(hwnd, &pid);''',
+'''    if(hwnd==self->control_||hwnd==self->presenter_)return TRUE;
+    DWORD pid{};GetWindowThreadProcessId(hwnd,&pid);
+    if(!pid||pid==GetCurrentProcessId())return TRUE;
+    wchar_t title[512]{};
+    GetWindowTextW(hwnd,title,512);
+    const bool visible=IsWindowVisible(hwnd)!=FALSE;
+    bool dra=false;
+    if(!visible||!title[0]){
+        // Enumerate only DraFG's otherwise hidden/untitled top-level surfaces.
+        // Query the public executable path, not its process memory.
+        HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+        if(process){
+            wchar_t path[MAX_PATH]{};DWORD size=MAX_PATH;
+            if(QueryFullProcessImageNameW(process,0,path,&size)){
+                const auto name=std::filesystem::path(path).filename().wstring();
+                dra=_wcsicmp(name.c_str(),L"drafg.exe")==0;
+            }
+            CloseHandle(process);
+        }
+        if(!dra)return TRUE;
+        RECT r{};if(!GetWindowRect(hwnd,&r)||r.right-r.left<320||r.bottom-r.top<200)return TRUE;
+    }
+    std::wstring text(title);
+    if(!title[0]){
+        wchar_t cls[128]{};GetClassNameW(hwnd,cls,128);
+        RECT r{};GetWindowRect(hwnd,&r);
+        text=L"DraFG output ["+std::wstring(cls)+L"] "+std::to_wstring(r.right-r.left)+L"x"+std::to_wstring(r.bottom-r.top);
+    }
+    if(!visible)text+=L" (hidden)";''')
+dual('''    SendMessageW(self->targetCombo_, CB_SETITEMDATA, index, reinterpret_cast<LPARAM>(hwnd));
+    if (text.find''',
+'''    if(index>=0)SendMessageW(self->targetCombo_,CB_SETITEMDATA,index,reinterpret_cast<LPARAM>(hwnd));
+    if(visible&&title[0]){
+        const auto inputIndex=SendMessageW(self->inputCombo_,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(entry));
+        if(inputIndex>=0)SendMessageW(self->inputCombo_,CB_SETITEMDATA,inputIndex,reinterpret_cast<LPARAM>(hwnd));
+    }
+    if (text.find''')
+dual('''    SendMessageW(targetCombo_, CB_RESETCONTENT, 0, 0);
+    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(this));''',
+'''    const auto oldInputIndex=SendMessageW(inputCombo_,CB_GETCURSEL,0,0);
+    const auto oldInput=oldInputIndex==CB_ERR?LPARAM(0):SendMessageW(inputCombo_,CB_GETITEMDATA,oldInputIndex,0);
+    SendMessageW(targetCombo_, CB_RESETCONTENT, 0, 0);
+    SendMessageW(inputCombo_,CB_RESETCONTENT,0,0);
+    SendMessageW(inputCombo_,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(L"Same as capture window"));
+    SendMessageW(inputCombo_,CB_SETITEMDATA,0,0);
+    SendMessageW(inputCombo_,CB_SETCURSEL,0,0);
+    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(this));
+    const auto inputCount=SendMessageW(inputCombo_,CB_GETCOUNT,0,0);
+    for(LRESULT i=1;oldInput&&i<inputCount;++i)
+        if(SendMessageW(inputCombo_,CB_GETITEMDATA,i,0)==oldInput){
+            SendMessageW(inputCombo_,CB_SETCURSEL,i,0);break;
+        }''')
+dual('''bool App::TargetForeground() const {
+    if (!target_ || !IsWindow(target_) || IsIconic(target_)) return false;
+    HWND foreground=GetForegroundWindow();
+    return foreground && (foreground==target_ || foreground==presenter_ ||
+        GetAncestor(foreground,GA_ROOT)==target_);
+}''',
+'''bool App::InputWindowValid() const {
+    if(!inputTarget_||!inputPid_||!IsWindow(inputTarget_))return false;
+    DWORD pid=0;GetWindowThreadProcessId(inputTarget_,&pid);
+    return pid==inputPid_;
+}
+bool App::TargetForeground() const {
+    if(!target_||!IsWindow(target_)||IsIconic(target_)||!InputWindowValid()||IsIconic(inputTarget_))return false;
+    if(inputTarget_!=target_&&!IsWindowVisible(target_))return false;
+    const HWND foreground=GetForegroundWindow();
+    return foreground&&(foreground==inputTarget_||GetAncestor(foreground,GA_ROOT)==inputTarget_||
+        (inputTarget_==target_&&foreground==presenter_));
+}''')
+dual('''std::to_wstring(multiplierIndex)+L" "+std::to_wstring(dynamicTargetFps_)+L" 0 4 "+engineStopEventName_;''',
+'''std::to_wstring(multiplierIndex)+L" "+std::to_wstring(dynamicTargetFps_)+L" 0 4 "+engineStopEventName_+
+        L" "+std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(inputTarget_)))+
+        L" "+std::to_wstring(inputPid_);''')
+dual('''    const LRESULT selectedMultiplier=0;''',
+'''    if(!engineMode_){
+        const auto index=SendMessageW(inputCombo_,CB_GETCURSEL,0,0);
+        const auto data=index==CB_ERR?LPARAM(0):SendMessageW(inputCombo_,CB_GETITEMDATA,index,0);
+        inputTarget_=data?reinterpret_cast<HWND>(data):target;
+        inputPid_=0;
+        if(IsWindow(inputTarget_))GetWindowThreadProcessId(inputTarget_,&inputPid_);
+    }
+    if(!InputWindowValid()){
+        SetWindowTextW(status_,L"Select a running input / focus window.");return;
+    }
+    const LRESULT selectedMultiplier=0;''')
+dual('''        StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));
+        return;''',
+'''        if(StartEngineProcess(target,static_cast<UINT>(selectedMultiplier))&&inputTarget_!=target){
+            // User explicitly selected this window and pressed Start.
+            // Only activate the input window; never activate DraFG here.
+            if(IsIconic(inputTarget_))ShowWindow(inputTarget_,SW_RESTORE);
+            SetForegroundWindow(inputTarget_);
+            SetWindowTextW(status_,L"Overlay mode: switch to the selected input window if needed. Waiting for DraFG output.");
+        }
+        return;''')
+# Preserve the selected input HWND/PID during bounded automatic recovery.
+dual('restartTarget&&IsWindow(restartTarget)&&restartPid&&currentPid==restartPid&&captureRebuildCount_<3;',
+     'restartTarget&&IsWindow(restartTarget)&&restartPid&&currentPid==restartPid&&InputWindowValid()&&captureRebuildCount_<3;')
+dual('mouseInputPump_.Start(targetPid_,presenter_)','mouseInputPump_.Start(inputPid_,presenter_)')
+# Ordinary window mode retains its existing focus behavior.
+dual('    if (IsIconic(target)) ShowWindow(target, SW_RESTORE); else ShowWindow(target, SW_SHOW);',
+'''    if(inputTarget_==target){
+        if(IsIconic(target))ShowWindow(target,SW_RESTORE);else ShowWindow(target,SW_SHOW);
+    }''')
+dual('    SetForegroundWindow(target);','    if(inputTarget_==target)SetForegroundWindow(target);')
+dual('''        if(!nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError))''','''        if(!nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError))''') if False else None
+dual('''        // Retry only transient CUDA creation failures, never alter capture permissions.''',
+'''        if(inputTarget_!=target){
+            // DraFG may hide its overlay until the game is foreground.
+            // Let the user focus the game before probing the selected PID.
+            PostStatus(L"Waiting for input focus and visible DraFG overlay...");
+            const auto deadline=GetTickCount64()+20000ull;
+            while(!TargetForeground()){
+                if(stop_||!IsWindow(target)||!InputWindowValid())
+                    throw std::runtime_error("Overlay startup cancelled or selected window closed.");
+                if(GetTickCount64()>=deadline)
+                    throw std::runtime_error("Overlay not visible with selected input window focused. Enable DraFG overlay and recordings, then retry.");
+                Sleep(20);
+            }
+            // Allow the overlay to submit its first frames after focus.
+            Sleep(200);
+        }
+        // Retry only transient CUDA creation failures, never alter capture permissions.''')
+dual('''            HWND foreground=GetForegroundWindow();
+            bool active=foregroundActive_.load(std::memory_order_acquire) &&
+                (foreground==target||foreground==outputWindow||GetAncestor(foreground,GA_ROOT)==target);''',
+'''            const bool active=foregroundActive_.load(std::memory_order_acquire)&&TargetForeground();''')
+dual('''            HWND currentForeground=GetForegroundWindow();
+            if(IsIconic(target)||(currentForeground!=target&&currentForeground!=outputWindow&&GetAncestor(currentForeground,GA_ROOT)!=target)) {''',
+'''            if(!TargetForeground()) {''')
+dual('''                if(!currentPid || currentPid!=targetPid_ || processExited) {''',
+'''                if(!currentPid||currentPid!=targetPid_||processExited||!InputWindowValid()) {''')
+dual('mi->CtlID==IDC_TARGET||mi->CtlID==IDC_MULTIPLIER','mi->CtlID==IDC_TARGET||mi->CtlID==IDC_INPUT_TARGET||mi->CtlID==IDC_MULTIPLIER')
+dual('id==IDC_TARGET||id==IDC_MULTIPLIER','id==IDC_TARGET||id==IDC_INPUT_TARGET||id==IDC_MULTIPLIER')
+dual('        case IDC_TARGET:\n            if(HIWORD(wp)==CBN_DROPDOWN','        case IDC_INPUT_TARGET:\n        case IDC_TARGET:\n            if(HIWORD(wp)==CBN_DROPDOWN')
+# Apply to all matching parent/child enable transitions.
+p=root/'source/main.cpp'
+s=p.read_text(encoding='utf-8')
+for state in ['TRUE','FALSE']:
+    a='EnableWindow(GetDlgItem(control_, IDC_TARGET), '+state+');'
+    assert s.count(a)>=1,(a,s.count(a))
+    s=s.replace(a,a+'\n    EnableWindow(inputCombo_,'+state+');')
+# Fullscreen hotkey must preserve the selected game's actual focus.
+s=s.replace('SWP_FRAMECHANGED | SWP_SHOWWINDOW);','SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOACTIVATE);')
+p.write_bytes(s.encode('utf-8'))
+print('Dual target NvFBC overlay mode: input HWND/PID carried across engine launch and layout recovery; capture PID preserved; nonactivating overlay and raw-input focus guard.')
