@@ -1,0 +1,34 @@
+name: Compile FG Latewarp 310
+on:
+  push:
+    branches: [fg-rtx2060-latewarp310]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Reconstruct verified source
+        run: python apply-latewarp310.py
+      - name: Compile Windows x64
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location latewarp310
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path 'bin/FG.exe')) { throw 'Compilation failed' }
+          New-Item -ItemType Directory -Force 'ci-output/D3D12' | Out-Null
+          Copy-Item 'bin/FG.exe' 'ci-output/'
+          Copy-Item 'DirectXAgility/build/native/bin/x64/D3D12Core.dll' 'ci-output/D3D12/'
+          Get-FileHash 'ci-output/FG.exe' -Algorithm SHA256 | Out-File 'ci-output/BUILD-HASH.txt'
+          'Compile only. Use the original Latewarp310 ZIP configuration and runtime locally. No GPU runtime validation.' | Out-File 'ci-output/README.txt'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Latewarp310-compiled-x64
+          path: latewarp310/ci-output/
+          if-no-files-found: error
