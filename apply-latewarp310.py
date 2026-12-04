@@ -171,3 +171,140 @@ capture_change('source/main.cpp',
 '''            throw std::runtime_error("Present failed. Verify the driver and Streamline runtime.");''',
 '''            throw std::runtime_error("Present failed. Verify the native D3D12 device and NGX runtime.");''')
 print('Direct NGX mode no longer loads Streamline; motion and confidence input initialization enabled.')
+
+# Add a genuine NvFBC display-head mode. Output must be on another extended
+# monitor on the same GPU; the legacy capture API cannot reliably exclude FG.
+capture_change('source/main.cpp','#include <d3d11_4.h>','#include <d3d11_4.h>\n#include <d3d9.h>')
+capture_change('source/main.cpp','enum ControlId : int {',r'''// Tagged values live only in the selection box and engine command line.
+constexpr uintptr_t kDisplayTag=0x100000000ull;
+bool IsDisplayTarget(HWND h) {
+    const auto v=reinterpret_cast<uintptr_t>(h);
+    return v>=kDisplayTag && v<kDisplayTag+65536;
+}
+UINT DisplayOrdinal(HWND h) {return UINT(reinterpret_cast<uintptr_t>(h)-kDisplayTag);}
+HWND DisplayToken(UINT ordinal) {return reinterpret_cast<HWND>(kDisplayTag+ordinal);}
+bool SeparateDisplays(HMONITOR a,HMONITOR b) {
+    MONITORINFO x{sizeof(x)},y{sizeof(y)};RECT overlap{};
+    return a&&b&&a!=b&&GetMonitorInfoW(a,&x)&&GetMonitorInfoW(b,&y)&&
+        !IntersectRect(&overlap,&x.rcMonitor,&y.rcMonitor);
+}
+bool DisplayPair(IDirect3D9Ex* d3d,UINT ordinal,HMONITOR& source,HMONITOR& output) {
+    source=output=nullptr;
+    if(!d3d||ordinal>=d3d->GetAdapterCount())return false;
+    D3DADAPTER_IDENTIFIER9 id{};LUID luid{};
+    if(FAILED(d3d->GetAdapterIdentifier(ordinal,0,&id))||id.VendorId!=0x10de||
+       FAILED(d3d->GetAdapterLUID(ordinal,&luid)))return false;
+    source=d3d->GetAdapterMonitor(ordinal);
+    if(!source)return false;
+    for(UINT j=0;j<d3d->GetAdapterCount();++j) {
+        const auto m=d3d->GetAdapterMonitor(j);LUID other{};
+        if(j!=ordinal&&SeparateDisplays(source,m)&&SUCCEEDED(d3d->GetAdapterLUID(j,&other))&&
+           other.HighPart==luid.HighPart&&other.LowPart==luid.LowPart) {
+            output=m;return true;
+        }
+    }
+    return false;
+}
+std::wstring MonitorLabel(HMONITOR m) {
+    MONITORINFOEXW mi{};mi.cbSize=sizeof(mi);
+    if(!GetMonitorInfoW(m,reinterpret_cast<MONITORINFO*>(&mi)))return L"Unavailable display";
+    return std::wstring(mi.szDevice)+L" "+std::to_wstring(mi.rcMonitor.right-mi.rcMonitor.left)+
+        L"x"+std::to_wstring(mi.rcMonitor.bottom-mi.rcMonitor.top);
+}
+enum ControlId : int {''')
+capture_change('source/main.cpp','    DWORD targetPid_{};\n    bool closeRequested_', '''    DWORD targetPid_{};
+    bool displayCapture_{};
+    UINT displayAdapter_{};
+    HMONITOR displaySource_{},displayOutput_{};
+    bool closeRequested_''')
+capture_change('source/main.cpp','if(!IsWindow(engineTarget_)) {DestroyWindow(control_);return 4;}','if(!IsDisplayTarget(engineTarget_)&&!IsWindow(engineTarget_)) {DestroyWindow(control_);return 4;}')
+capture_change('source/main.cpp','label(L"Window",18,17,80,22);','label(L"Window / display capture",18,17,400,22);')
+capture_change('source/main.cpp','    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(this));\n    const auto count=',r'''    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(this));
+    ComPtr<IDirect3D9Ex> d3d;
+    if(SUCCEEDED(Direct3DCreate9Ex(D3D_SDK_VERSION,&d3d))) {
+        for(UINT i=0;i<d3d->GetAdapterCount()&&i<65536;++i) {
+            HMONITOR source{},output{};
+            const bool pair=DisplayPair(d3d.Get(),i,source,output);
+            if(!source)continue;
+            const auto name=L"Display capture: "+MonitorLabel(source)+
+                (pair?L" -> "+MonitorLabel(output):L" (needs second display)");
+            const auto index=SendMessageW(targetCombo_,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
+            if(index>=0)SendMessageW(targetCombo_,CB_SETITEMDATA,index,reinterpret_cast<LPARAM>(DisplayToken(i)));
+        }
+    }
+    const auto count=''')
+capture_change('source/main.cpp','bool App::TargetForeground() const {\n    if (!target_',r'''bool App::TargetForeground() const {
+    if(displayCapture_) {
+        HWND fg=GetForegroundWindow();
+        return SeparateDisplays(displaySource_,displayOutput_)&&fg&&
+            MonitorFromWindow(fg,MONITOR_DEFAULTTONULL)==displaySource_;
+    }
+    if (!target_''')
+capture_change('source/main.cpp','    target_=target;\n    GetWindowThreadProcessId(target_,&targetPid_);\n    targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);',r'''    target_=displayCapture_?GetDesktopWindow():target;
+    targetPid_=0;
+    if(!displayCapture_) {
+        GetWindowThreadProcessId(target_,&targetPid_);
+        targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);
+    }''')
+capture_change('source/main.cpp','SetWindowTextW(status_, L"Select the game window first.");','SetWindowTextW(status_, L"Select a window or display first.");')
+capture_change('source/main.cpp','''    HWND target = reinterpret_cast<HWND>(SendMessageW(targetCombo_, CB_GETITEMDATA, selected, 0));
+    if (!IsWindow(target)) {''',r'''    HWND selection=reinterpret_cast<HWND>(SendMessageW(targetCombo_,CB_GETITEMDATA,selected,0));
+    displayCapture_=IsDisplayTarget(selection);
+    displaySource_=displayOutput_=nullptr;
+    displayAdapter_=0;
+    if(displayCapture_) {
+        displayAdapter_=DisplayOrdinal(selection);
+        ComPtr<IDirect3D9Ex> d3d;
+        if(FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION,&d3d))||
+           !DisplayPair(d3d.Get(),displayAdapter_,displaySource_,displayOutput_)) {
+            SetWindowTextW(status_,L"Display mode requires two extended displays on the NVIDIA GPU. Use window mode for one screen.");
+            return;
+        }
+    }
+    HWND target=displayCapture_?GetDesktopWindow():selection;
+    if (!IsWindow(target)) {''')
+capture_change('source/main.cpp','    GetWindowThreadProcessId(target,&targetPid);\n    if(!targetPid) {','    if(!displayCapture_)GetWindowThreadProcessId(target,&targetPid);\n    if(!displayCapture_&&!targetPid) {')
+capture_change('source/main.cpp','StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));','StartEngineProcess(selection,static_cast<UINT>(selectedMultiplier));')
+capture_change('source/main.cpp','    targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);\n    if (!CreatePresenter','    if(!displayCapture_)targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);\n    if (!CreatePresenter')
+capture_change('source/main.cpp','if(v130WarpEnabled_ || ((frameWarpEnabled_ || standaloneLatewarp_) && gDedicatedMouseThread) || v118Mouse) {','if(!displayCapture_ && (v130WarpEnabled_ || ((frameWarpEnabled_ || standaloneLatewarp_) && gDedicatedMouseThread) || v118Mouse)) {')
+capture_change('source/main.cpp','HMONITOR monitor = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);','HMONITOR monitor = displayCapture_?displayOutput_:MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);')
+capture_change('source/main.cpp','    if (IsIconic(target)) ShowWindow(target, SW_RESTORE); else ShowWindow(target, SW_SHOW);','    if(!displayCapture_) {if (IsIconic(target)) ShowWindow(target, SW_RESTORE); else ShowWindow(target, SW_SHOW);}')
+capture_change('source/main.cpp','    SetForegroundWindow(target);\n    gLog.Write','    if(!displayCapture_)SetForegroundWindow(target);\n    gLog.Write')
+capture_change('source/main.cpp','void App::ToggleFullscreen() {\n    if (!presenter_) return;','void App::ToggleFullscreen() {\n    if (!presenter_||displayCapture_) return;')
+capture_change('source/main.cpp','HMONITOR sourceMonitor = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);','HMONITOR sourceMonitor = displayCapture_?displaySource_:MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);')
+capture_change('source/main.cpp','        DWORD selectedGamePid=0; GetWindowThreadProcessId(target,&selectedGamePid);\n        if(!selectedGamePid) throw std::runtime_error("Could not resolve the selected game\\\'s process ID.");'.replace("\\'","'"),'''        DWORD selectedGamePid=0;
+        if(!displayCapture_)GetWindowThreadProcessId(target,&selectedGamePid);
+        if(!displayCapture_&&!selectedGamePid) throw std::runtime_error("Could not resolve the selected game's process ID.");''')
+capture_change('source/main.cpp','nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError)','nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError,displayCapture_,displayAdapter_)')
+capture_change('source/main.cpp','if(nvfbcEarly.LastSourcePid()!=0 && nvfbcEarly.LastSourcePid()!=selectedGamePid)','if(!displayCapture_ && nvfbcEarly.LastSourcePid()!=0 && nvfbcEarly.LastSourcePid()!=selectedGamePid)')
+capture_change('source/main.cpp','        const uint32_t initialBufferWidth=nvfbcEarly.BufferWidth();',r'''        if(displayCapture_) {
+            MONITORINFO mi{sizeof(mi)};
+            if(!SeparateDisplays(displaySource_,displayOutput_)||!GetMonitorInfoW(displaySource_,&mi)||
+               width!=UINT(mi.rcMonitor.right-mi.rcMonitor.left)||
+               height!=UINT(mi.rcMonitor.bottom-mi.rcMonitor.top))
+                throw std::runtime_error("NvFBC display dimensions or topology mismatch. Stop and refresh displays.");
+        }
+        const uint32_t initialBufferWidth=nvfbcEarly.BufferWidth();''')
+p=root/'source/main.cpp'
+s=p.read_text(encoding='utf-8')
+needle='observedPid && observedPid!=nvfbc.TargetPid()'
+assert s.count(needle)==2
+s=s.replace(needle,'nvfbc.TargetPid() && observedPid && observedPid!=nvfbc.TargetPid()')
+needle='if(observedPid&&observedPid!=nvfbc.TargetPid())'
+assert s.count(needle)==1
+s=s.replace(needle,'if(nvfbc.TargetPid()&&observedPid&&observedPid!=nvfbc.TargetPid())')
+p.write_bytes(s.encode('utf-8'))
+capture_change('source/main.cpp','(foreground==target||foreground==outputWindow||GetAncestor(foreground,GA_ROOT)==target);','(displayCapture_?TargetForeground():(foreground==target||foreground==outputWindow||GetAncestor(foreground,GA_ROOT)==target));')
+capture_change('source/main.cpp','if(IsIconic(target)||(currentForeground!=target&&currentForeground!=outputWindow&&GetAncestor(currentForeground,GA_ROOT)!=target)) {','if(displayCapture_?!TargetForeground():(IsIconic(target)||(currentForeground!=target&&currentForeground!=outputWindow&&GetAncestor(currentForeground,GA_ROOT)!=target))) {')
+capture_change('source/main.cpp','                if(!stop_) {\n                    DWORD currentPid=0;','                if(!stop_&&displayCapture_&&!SeparateDisplays(displaySource_,displayOutput_))RequestStop();\n                if(!stop_&&!displayCapture_) {\n                    DWORD currentPid=0;')
+capture_change('source/main.cpp','            if(!stop_ && target_) {\n                DWORD currentPid=0;','            if(!stop_&&displayCapture_&&!SeparateDisplays(displaySource_,displayOutput_)){RequestStop();return 0;}\n            if(!stop_ && target_ && !displayCapture_) {\n                DWORD currentPid=0;')
+capture_change('source/main.cpp','    case WM_HOTKEY:\n','    case WM_DISPLAYCHANGE:\n        if(running_&&displayCapture_)RequestStop();\n        else if(!engineMode_&&!running_)RefreshTargets();\n        return 0;\n    case WM_HOTKEY:\n')
+capture_change('source/nvfbc_cuda_capture.h','bool Init(DWORD targetPid, std::wstring& error);','bool Init(DWORD targetPid, std::wstring& error, bool displayMode=false, UINT adapterIndex=0);')
+capture_change('source/nvfbc_cuda_capture.h','    DWORD targetPid_{};','    DWORD targetPid_{};\n    bool displayMode_{};\n    UINT adapterIndex_{};')
+capture_change('source/nvfbc_cuda_capture.cpp','st.adapter=0;ps.v=Ver(sizeof(ps),1);st.priv=&ps;st.privSize=sizeof(ps);','st.adapter=adapterIndex_;ps.v=Ver(sizeof(ps),1);if(!displayMode_){st.priv=&ps;st.privSize=sizeof(ps);}')
+capture_change('source/nvfbc_cuda_capture.cpp','cp.adapter=0;NvU32 compat[4]{};','cp.adapter=adapterIndex_;NvU32 compat[4]{};')
+capture_change('source/nvfbc_cuda_capture.cpp','pp.pid=targetPid_;cp.priv2=&pp;cp.priv2Size=sizeof(pp);','pp.pid=targetPid_;if(!displayMode_){cp.priv2=&pp;cp.priv2Size=sizeof(pp);}')
+capture_change('source/nvfbc_cuda_capture.cpp','bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e){Shutdown();targetPid_=pid;if(!pid){','bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e,bool displayMode,UINT adapterIndex){Shutdown();targetPid_=pid;displayMode_=displayMode;adapterIndex_=adapterIndex;if(!displayMode_&&!pid){')
+capture_change('source/nvfbc_cuda_capture.cpp','if(fi.pid&&fi.pid!=targetPid_)','if(!displayMode_&&fi.pid&&fi.pid!=targetPid_)')
+capture_change('build-v64.cmd','/SUBSYSTEM:WINDOWS d3d12.lib','/SUBSYSTEM:WINDOWS d3d9.lib d3d12.lib')
+print('NvFBC display-head selection enabled, with separate extended display output; no change to driver content protection or frame generation.')
