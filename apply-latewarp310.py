@@ -55,3 +55,84 @@ p=root/"build-v64.cmd"
 s=p.read_text(encoding="utf-8").replace("/GL ","").replace("/LTCG ","")
 p.write_text(s,encoding="utf-8")
 print("Standalone main.cpp and pre_fg_warp.cpp verified against supplied source. Build only; no runtime uploaded.")
+
+# Bounded retry and explicit CUDA error reporting. No permission or backend changes.
+def capture_change(file,before,after):
+    p=root/file
+    s=p.read_text(encoding='utf-8')
+    assert s.count(before)==1,(file,before[:100],s.count(before))
+    p.write_bytes(s.replace(before,after,1).encode('utf-8'))
+capture_change('source/nvfbc_cuda_capture.cpp',
+'''std::wstring NvFbcCudaCaptureBackend::NvResult(int r) const { return L"NvFBC result "+std::to_wstring(r); }''',
+'''std::wstring NvFbcCudaCaptureBackend::NvResult(int r) const {
+    std::wstring result=L"NvFBC result "+std::to_wstring(r);
+    switch(r) {
+        case -3: return result+L" (invalidated session)";
+        case -4: return result+L" (protected content; driver blocked capture)";
+        case -6: return result+L" (CUDA driver failure)";
+        case -9: return result+L" (incompatible driver)";
+        default: return result;
+    }
+}''')
+capture_change('source/nvfbc_cuda_capture.cpp',
+'''r=nvCreate_(&cp);if(r||!cp.object){e=L"NvFBC CUDA CreateEx failed: "+NvResult(r);return false;}object_=cp.object;''',
+'''r=nvCreate_(&cp);if(r||!cp.object){
+        e=L"NvFBC CUDA CreateEx failed: "+NvResult(r);
+        using QueryInt=int(__stdcall*)(int*);
+        int version=0,count=0;
+        auto getVersion=Sym<QueryInt>(cudaDll_,"cuDriverGetVersion");
+        auto getCount=Sym<QueryInt>(cudaDll_,"cuDeviceGetCount");
+        if(getVersion&&getVersion(&version)==0)e+=L"; CUDA driver API="+std::to_wstring(version);
+        if(getCount){const int cr=getCount(&count);e+=cr?L"; cuDeviceGetCount="+CuResult(cr):L"; CUDA devices="+std::to_wstring(count);}
+        e+=L"; NvFBC SDK="+std::to_wstring(sdkVersion_)+L"; PID="+std::to_wstring(targetPid_);
+        return false;
+    }object_=cp.object;''')
+capture_change('source/nvfbc_cuda_capture.cpp',
+'''bool NvFbcCudaCaptureBackend::Preflight(LARGE_INTEGER& ts,std::wstring& e){if(!object_||!preflightBuffer_){e=L"CUDA NvFBC session unavailable.";return false;}if(!Push(e))return false;FrameInfo fi{};Grab gp{};gp.v=Ver(sizeof(gp),1);gp.flags=NVFBC_TOCUDA_NOFLAGS;gp.buffer=preflightBuffer_;gp.info=&fi;int r=fbcGrab_(object_,&gp);if(!r&&cuCtxSync_)cuCtxSync_();Pop();if(r){e=L"NvFBCCuda preflight grab failed: "+NvResult(r);return false;}width_=fi.w;height_=fi.h;bufferWidth_=fi.bw;lastSourcePid_=fi.pid;QueryPerformanceCounter(&ts);if(lastSourcePid_&&lastSourcePid_!=targetPid_){e=L"NvFBC CUDA PID preflight mismatch.";return false;}return width_&&height_&&bufferWidth_;}''',
+'''bool NvFbcCudaCaptureBackend::Preflight(LARGE_INTEGER& ts,std::wstring& e) {
+    e.clear();
+    if(!object_||!preflightBuffer_) {e=L"CUDA NvFBC session unavailable.";return false;}
+    if(!Push(e)) return false;
+    FrameInfo fi{};Grab gp{};gp.v=Ver(sizeof(gp),1);
+    gp.flags=NVFBC_TOCUDA_NOFLAGS;gp.buffer=preflightBuffer_;gp.info=&fi;
+    const int r=fbcGrab_(object_,&gp);
+    const int syncResult=(!r&&cuCtxSync_)?cuCtxSync_():0;
+    Pop();
+    if(r==-4||fi.protectedContent) {e=L"NvFBCCuda preflight grab failed: "+NvResult(-4);return false;}
+    if(r||fi.recreate) {e=L"NvFBCCuda preflight grab failed: "+NvResult(r?r:-3)+L"; driver status="+std::to_wstring(fi.driverError);return false;}
+    if(syncResult) {e=L"CUDA preflight synchronization failed: "+CuResult(syncResult);return false;}
+    if(fi.pid&&fi.pid!=targetPid_) {e=L"NvFBC CUDA PID preflight mismatch.";return false;}
+    if(!fi.w||!fi.h||fi.bw<fi.w||UINT64(fi.bw)*fi.h*4ull>maxBufferBytes_) {e=L"NvFBC returned invalid capture dimensions.";return false;}
+    width_=fi.w;height_=fi.h;bufferWidth_=fi.bw;lastSourcePid_=fi.pid;
+    QueryPerformanceCounter(&ts);return true;
+}''')
+capture_change('source/nvfbc_cuda_capture.cpp',
+'''int r=fbcGrab_(object_,&gp);if(r){if(r==-3||fi.recreate)return NvFbcGrabResult::Recreate;if(r==-4||fi.protectedContent)return NvFbcGrabResult::Protected;''',
+'''int r=fbcGrab_(object_,&gp);if(r==-4||fi.protectedContent)return NvFbcGrabResult::Protected;if(r||fi.recreate){if(r==-3||fi.recreate)return NvFbcGrabResult::Recreate;''')
+capture_change('source/main.cpp',
+'''        if(!nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError))
+            throw std::runtime_error(std::string("NvFBC CUDA PID initialization failed (compatible NVIDIA driver required): ")+std::string(nvfbcEarlyError.begin(),nvfbcEarlyError.end()));
+        LARGE_INTEGER probeTimestamp{};
+        if(!nvfbcEarly.Preflight(probeTimestamp,nvfbcEarlyError))
+            throw std::runtime_error(std::string("NvFBC CUDA PID preflight failed before Streamline: ")+std::string(nvfbcEarlyError.begin(),nvfbcEarlyError.end()));''',
+'''        // Retry only transient CUDA creation failures, never alter capture permissions.
+        for(int attempt=0;;++attempt) {
+            if(stop_||!IsWindow(target)) throw std::runtime_error("Capture startup cancelled.");
+            if(nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError)) break;
+            gLog.Write(nvfbcEarlyError);
+            if(attempt>=2||nvfbcEarlyError.find(L"NvFBC result -6")==std::wstring::npos)
+                throw std::runtime_error(std::string("NvFBC CUDA PID initialization failed: ")+std::string(nvfbcEarlyError.begin(),nvfbcEarlyError.end()));
+            Sleep(500u*static_cast<DWORD>(attempt+1));
+        }
+        LARGE_INTEGER probeTimestamp{};
+        const ULONGLONG protectionDeadline=GetTickCount64()+12000ull;
+        bool reportedProtection=false;
+        for(;;) {
+            if(stop_||!IsWindow(target)) throw std::runtime_error("Capture startup cancelled.");
+            if(nvfbcEarly.Preflight(probeTimestamp,nvfbcEarlyError)) break;
+            if(nvfbcEarlyError.find(L"NvFBC result -4")==std::wstring::npos||GetTickCount64()>=protectionDeadline)
+                throw std::runtime_error(std::string("NvFBC CUDA PID preflight failed: ")+std::string(nvfbcEarlyError.begin(),nvfbcEarlyError.end()));
+            if(!reportedProtection){gLog.Write(L"Protected content: waiting for driver to allow capture; no frame will be published.");reportedProtection=true;}
+            Sleep(250);
+        }''')
+print('NvFBC startup recovery and CUDA diagnostics applied; no alternate capture or protection override.')
