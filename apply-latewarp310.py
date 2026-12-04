@@ -136,3 +136,38 @@ capture_change('source/main.cpp',
             Sleep(250);
         }''')
 print('NvFBC startup recovery and CUDA diagnostics applied; no alternate capture or protection override.')
+
+# Direct NGX warp-only mode does not use the Streamline interposer.
+capture_change('source/dlss_bridge.cpp',
+'''    if(nativeLatewarp) throw std::runtime_error("FG does not support Frame Warp.");''',
+'''    if(nativeLatewarp) {
+        // Use native OS exports, not Streamline's DXGI or D3D12 proxies.
+        factory=&::CreateDXGIFactory1;
+        createDevice=&::D3D12CreateDevice;
+        log(L"Standalone NGX: native DXGI/D3D12, no Streamline runtime or DLSS-G.");
+        return;
+    }''')
+capture_change('source/dlss_bridge.h',
+'''    void BindDevice(ID3D12Device* d) {if(v132Runtime_)v124::Bind(d);else Check(setDevice(d),"slSetD3DDevice");}''',
+'''    void BindDevice(ID3D12Device* d) {
+        if(v132Runtime_) v124::Bind(d);
+        else if(initialized && setDevice) Check(setDevice(d),"slSetD3DDevice");
+        // Direct NGX binds its own native device in PreFgWarp::Initialize.
+    }''')
+capture_change('source/dlss_bridge.cpp',
+'''    if(useFG || needWarpConfidence) throw std::runtime_error("FG supports custom extrapolation only.");''',
+'''    if(useFG) throw std::runtime_error("Frame generation is disabled.");
+    // Warp-only mode uses the existing motion and confidence resolve, not DLSS-G.
+    if(needWarpConfidence && multiplier!=1)
+        throw std::runtime_error("Standalone warp requires one present per source frame.");''')
+capture_change('source/main.cpp',
+'''        try { gDLSS.Load(false); } catch(const std::exception& e) {
+            throw std::runtime_error(std::string("Streamline load failed after successful raw NvFBC preflight: ")+e.what());
+        }''',
+'''        try { gDLSS.Load(standaloneLatewarp_); } catch(const std::exception& e) {
+            throw std::runtime_error(std::string("Presenter runtime initialization failed after successful raw NvFBC preflight: ")+e.what());
+        }''')
+capture_change('source/main.cpp',
+'''            throw std::runtime_error("Present failed. Verify the driver and Streamline runtime.");''',
+'''            throw std::runtime_error("Present failed. Verify the native D3D12 device and NGX runtime.");''')
+print('Direct NGX mode no longer loads Streamline; motion and confidence input initialization enabled.')
