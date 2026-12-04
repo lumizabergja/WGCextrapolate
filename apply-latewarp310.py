@@ -172,276 +172,88 @@ capture_change('source/main.cpp',
 '''            throw std::runtime_error("Present failed. Verify the native D3D12 device and NGX runtime.");''')
 print('Direct NGX mode no longer loads Streamline; motion and confidence input initialization enabled.')
 
-# Add a genuine NvFBC display-head mode. Output must be on another extended
-# monitor on the same GPU; the legacy capture API cannot reliably exclude FG.
-capture_change('source/main.cpp','#include <d3d11_4.h>','#include <d3d11_4.h>\n#include <d3d9.h>')
-capture_change('source/main.cpp','enum ControlId : int {',r'''// Tagged values live only in the selection box and engine command line.
-constexpr uintptr_t kDisplayTag=0x100000000ull;
-bool IsDisplayTarget(HWND h) {
-    const auto v=reinterpret_cast<uintptr_t>(h);
-    return v>=kDisplayTag && v<kDisplayTag+65536;
-}
-UINT DisplayOrdinal(HWND h) {return UINT(reinterpret_cast<uintptr_t>(h)-kDisplayTag);}
-HWND DisplayToken(UINT ordinal) {return reinterpret_cast<HWND>(kDisplayTag+ordinal);}
-bool SeparateDisplays(HMONITOR a,HMONITOR b) {
-    MONITORINFO x{sizeof(x)},y{sizeof(y)};RECT overlap{};
-    return a&&b&&a!=b&&GetMonitorInfoW(a,&x)&&GetMonitorInfoW(b,&y)&&
-        !IntersectRect(&overlap,&x.rcMonitor,&y.rcMonitor);
-}
-bool DisplayPair(IDirect3D9Ex* d3d,UINT ordinal,HMONITOR& source,HMONITOR& output) {
-    source=output=nullptr;
-    if(!d3d||ordinal>=d3d->GetAdapterCount())return false;
-    D3DADAPTER_IDENTIFIER9 id{};LUID luid{};
-    if(FAILED(d3d->GetAdapterIdentifier(ordinal,0,&id))||id.VendorId!=0x10de||
-       FAILED(d3d->GetAdapterLUID(ordinal,&luid)))return false;
-    source=d3d->GetAdapterMonitor(ordinal);
-    if(!source)return false;
-    for(UINT j=0;j<d3d->GetAdapterCount();++j) {
-        const auto m=d3d->GetAdapterMonitor(j);LUID other{};
-        if(j!=ordinal&&SeparateDisplays(source,m)&&SUCCEEDED(d3d->GetAdapterLUID(j,&other))&&
-           other.HighPart==luid.HighPart&&other.LowPart==luid.LowPart) {
-            output=m;return true;
-        }
+
+# Original native NGX / NvFBC PID build: automatically rebuild after a
+# capture footprint change. Keep the GPU bounds checks; never reuse stale
+# dimensions, signal an invalid frame, or restart on protected content.
+capture_change('source/main.cpp',
+'''    ULONGLONG engineStopTick_{};''',
+'''    ULONGLONG engineStopTick_{};
+    ULONGLONG captureRebuildEpoch_{};
+    unsigned captureRebuildCount_{};''')
+capture_change('source/main.cpp',
+'''    const bool expected=stop_.load(std::memory_order_acquire);
+    const bool gameClosed=target_ && (!IsWindow(target_) ||
+        (targetProcess_ && WaitForSingleObject(targetProcess_,0)==WAIT_OBJECT_0));''',
+'''    const bool expected=stop_.load(std::memory_order_acquire);
+    const HWND restartTarget=target_;
+    const DWORD restartPid=targetPid_;
+    DWORD currentPid=0;
+    if(restartTarget) GetWindowThreadProcessId(restartTarget,&currentPid);
+    const auto detail=ReadEngineError(engineStopEventName_);
+    const bool gameClosed=target_ && (!IsWindow(target_) ||
+        (targetProcess_ && WaitForSingleObject(targetProcess_,0)==WAIT_OBJECT_0));
+    const bool dimensionsChanged=detail.find(L"FG_CAPTURE_LAYOUT_CHANGED")!=std::wstring::npos;
+    const auto now=GetTickCount64();
+    if(captureRebuildEpoch_==0 || now-captureRebuildEpoch_>30000ull) {
+        captureRebuildEpoch_=now;captureRebuildCount_=0;
     }
-    return false;
-}
-std::wstring MonitorLabel(HMONITOR m) {
-    MONITORINFOEXW mi{};mi.cbSize=sizeof(mi);
-    if(!GetMonitorInfoW(m,reinterpret_cast<MONITORINFO*>(&mi)))return L"Unavailable display";
-    return std::wstring(mi.szDevice)+L" "+std::to_wstring(mi.rcMonitor.right-mi.rcMonitor.left)+
-        L"x"+std::to_wstring(mi.rcMonitor.bottom-mi.rcMonitor.top);
-}
-enum ControlId : int {''')
-capture_change('source/main.cpp','    DWORD targetPid_{};\n    bool closeRequested_', '''    DWORD targetPid_{};
-    bool displayCapture_{};
-    UINT displayAdapter_{};
-    HMONITOR displaySource_{},displayOutput_{};
-    bool closeRequested_''')
-capture_change('source/main.cpp','if(!IsWindow(engineTarget_)) {DestroyWindow(control_);return 4;}','if(!IsDisplayTarget(engineTarget_)&&!IsWindow(engineTarget_)) {DestroyWindow(control_);return 4;}')
-capture_change('source/main.cpp','label(L"Window",18,17,80,22);','label(L"Window / display capture",18,17,400,22);')
-capture_change('source/main.cpp','    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(this));\n    const auto count=',r'''    EnumWindows(EnumWindowsProc, reinterpret_cast<LPARAM>(this));
-    ComPtr<IDirect3D9Ex> d3d;
-    if(SUCCEEDED(Direct3DCreate9Ex(D3D_SDK_VERSION,&d3d))) {
-        for(UINT i=0;i<d3d->GetAdapterCount()&&i<65536;++i) {
-            HMONITOR source{},output{};
-            const bool pair=DisplayPair(d3d.Get(),i,source,output);
-            if(!source)continue;
-            const auto name=L"Display capture: "+MonitorLabel(source)+
-                (pair?L" -> "+MonitorLabel(output):L" (needs second display)");
-            const auto index=SendMessageW(targetCombo_,CB_ADDSTRING,0,reinterpret_cast<LPARAM>(name.c_str()));
-            if(index>=0)SendMessageW(targetCombo_,CB_SETITEMDATA,index,reinterpret_cast<LPARAM>(DisplayToken(i)));
-        }
-    }
-    const auto count=''')
-capture_change('source/main.cpp','bool App::TargetForeground() const {\n    if (!target_',r'''bool App::TargetForeground() const {
-    if(displayCapture_) {
-        HWND fg=GetForegroundWindow();
-        return SeparateDisplays(displaySource_,displayOutput_)&&fg&&
-            MonitorFromWindow(fg,MONITOR_DEFAULTTONULL)==displaySource_;
-    }
-    if (!target_''')
-capture_change('source/main.cpp','    target_=target;\n    GetWindowThreadProcessId(target_,&targetPid_);\n    targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);',r'''    target_=displayCapture_?GetDesktopWindow():target;
-    targetPid_=0;
-    if(!displayCapture_) {
-        GetWindowThreadProcessId(target_,&targetPid_);
-        targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);
-    }''')
-capture_change('source/main.cpp','SetWindowTextW(status_, L"Select the game window first.");','SetWindowTextW(status_, L"Select a window or display first.");')
-capture_change('source/main.cpp','''    HWND target = reinterpret_cast<HWND>(SendMessageW(targetCombo_, CB_GETITEMDATA, selected, 0));
-    if (!IsWindow(target)) {''',r'''    HWND selection=reinterpret_cast<HWND>(SendMessageW(targetCombo_,CB_GETITEMDATA,selected,0));
-    displayCapture_=IsDisplayTarget(selection);
-    displaySource_=displayOutput_=nullptr;
-    displayAdapter_=0;
-    if(displayCapture_) {
-        displayAdapter_=DisplayOrdinal(selection);
-        ComPtr<IDirect3D9Ex> d3d;
-        if(FAILED(Direct3DCreate9Ex(D3D_SDK_VERSION,&d3d))||
-           !DisplayPair(d3d.Get(),displayAdapter_,displaySource_,displayOutput_)) {
-            SetWindowTextW(status_,L"Display mode requires two extended displays on the NVIDIA GPU. Use window mode for one screen.");
+    const bool retry=dimensionsChanged&&!expected&&!closeRequested_&&!gameClosed&&
+        restartTarget&&IsWindow(restartTarget)&&restartPid&&currentPid==restartPid&&captureRebuildCount_<3;''')
+capture_change('source/main.cpp',
+'''    if(closeRequested_) {DestroyWindow(control_);return;}
+    if(gameClosed)RefreshTargets();''',
+'''    if(closeRequested_) {DestroyWindow(control_);return;}
+    if(retry) {
+        ++captureRebuildCount_;
+        // Child process is fully stopped, so all CUDA, NvOFA, NGX, and
+        // swapchain resources will be created with fresh capture dimensions.
+        if(StartEngineProcess(restartTarget,0)) {
+            SetWindowTextW(status_,L"Capture size changed: rebuilding NvFBC and Latewarp automatically...");
             return;
         }
     }
-    HWND target=displayCapture_?GetDesktopWindow():selection;
-    if (!IsWindow(target)) {''')
-capture_change('source/main.cpp','    GetWindowThreadProcessId(target,&targetPid);\n    if(!targetPid) {','    if(!displayCapture_)GetWindowThreadProcessId(target,&targetPid);\n    if(!displayCapture_&&!targetPid) {')
-capture_change('source/main.cpp','StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));','StartEngineProcess(selection,static_cast<UINT>(selectedMultiplier));')
-capture_change('source/main.cpp','    targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);\n    if (!CreatePresenter','    if(!displayCapture_)targetProcess_=OpenProcess(SYNCHRONIZE,FALSE,targetPid_);\n    if (!CreatePresenter')
-capture_change('source/main.cpp','if(v130WarpEnabled_ || ((frameWarpEnabled_ || standaloneLatewarp_) && gDedicatedMouseThread) || v118Mouse) {','if(!displayCapture_ && (v130WarpEnabled_ || ((frameWarpEnabled_ || standaloneLatewarp_) && gDedicatedMouseThread) || v118Mouse)) {')
-capture_change('source/main.cpp','HMONITOR monitor = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);','HMONITOR monitor = displayCapture_?displayOutput_:MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);')
-capture_change('source/main.cpp','    if (IsIconic(target)) ShowWindow(target, SW_RESTORE); else ShowWindow(target, SW_SHOW);','    if(!displayCapture_) {if (IsIconic(target)) ShowWindow(target, SW_RESTORE); else ShowWindow(target, SW_SHOW);}')
-capture_change('source/main.cpp','    SetForegroundWindow(target);\n    gLog.Write','    if(!displayCapture_)SetForegroundWindow(target);\n    gLog.Write')
-capture_change('source/main.cpp','void App::ToggleFullscreen() {\n    if (!presenter_) return;','void App::ToggleFullscreen() {\n    if (!presenter_||displayCapture_) return;')
-capture_change('source/main.cpp','HMONITOR sourceMonitor = MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);','HMONITOR sourceMonitor = displayCapture_?displaySource_:MonitorFromWindow(target, MONITOR_DEFAULTTOPRIMARY);')
-capture_change('source/main.cpp','        DWORD selectedGamePid=0; GetWindowThreadProcessId(target,&selectedGamePid);\n        if(!selectedGamePid) throw std::runtime_error("Could not resolve the selected game\\\'s process ID.");'.replace("\\'","'"),'''        DWORD selectedGamePid=0;
-        if(!displayCapture_)GetWindowThreadProcessId(target,&selectedGamePid);
-        if(!displayCapture_&&!selectedGamePid) throw std::runtime_error("Could not resolve the selected game's process ID.");''')
-capture_change('source/main.cpp','nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError)','nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError,displayCapture_,displayAdapter_)')
-capture_change('source/main.cpp','if(nvfbcEarly.LastSourcePid()!=0 && nvfbcEarly.LastSourcePid()!=selectedGamePid)','if(!displayCapture_ && nvfbcEarly.LastSourcePid()!=0 && nvfbcEarly.LastSourcePid()!=selectedGamePid)')
-capture_change('source/main.cpp','        const uint32_t initialBufferWidth=nvfbcEarly.BufferWidth();',r'''        if(displayCapture_) {
-            MONITORINFO mi{sizeof(mi)};
-            if(!SeparateDisplays(displaySource_,displayOutput_)||!GetMonitorInfoW(displaySource_,&mi)||
-               width!=UINT(mi.rcMonitor.right-mi.rcMonitor.left)||
-               height!=UINT(mi.rcMonitor.bottom-mi.rcMonitor.top))
-                throw std::runtime_error("NvFBC display dimensions or topology mismatch. Stop and refresh displays.");
-        }
-        const uint32_t initialBufferWidth=nvfbcEarly.BufferWidth();''')
-p=root/'source/main.cpp'
-s=p.read_text(encoding='utf-8')
-needle='observedPid && observedPid!=nvfbc.TargetPid()'
-assert s.count(needle)==2
-s=s.replace(needle,'nvfbc.TargetPid() && observedPid && observedPid!=nvfbc.TargetPid()')
-needle='if(observedPid&&observedPid!=nvfbc.TargetPid())'
-assert s.count(needle)==1
-s=s.replace(needle,'if(nvfbc.TargetPid()&&observedPid&&observedPid!=nvfbc.TargetPid())')
-p.write_bytes(s.encode('utf-8'))
-capture_change('source/main.cpp','(foreground==target||foreground==outputWindow||GetAncestor(foreground,GA_ROOT)==target);','(displayCapture_?TargetForeground():(foreground==target||foreground==outputWindow||GetAncestor(foreground,GA_ROOT)==target));')
-capture_change('source/main.cpp','if(IsIconic(target)||(currentForeground!=target&&currentForeground!=outputWindow&&GetAncestor(currentForeground,GA_ROOT)!=target)) {','if(displayCapture_?!TargetForeground():(IsIconic(target)||(currentForeground!=target&&currentForeground!=outputWindow&&GetAncestor(currentForeground,GA_ROOT)!=target))) {')
-capture_change('source/main.cpp','                if(!stop_) {\n                    DWORD currentPid=0;','                if(!stop_&&displayCapture_&&!SeparateDisplays(displaySource_,displayOutput_))RequestStop();\n                if(!stop_&&!displayCapture_) {\n                    DWORD currentPid=0;')
-capture_change('source/main.cpp','            if(!stop_ && target_) {\n                DWORD currentPid=0;','            if(!stop_&&displayCapture_&&!SeparateDisplays(displaySource_,displayOutput_)){RequestStop();return 0;}\n            if(!stop_ && target_ && !displayCapture_) {\n                DWORD currentPid=0;')
-capture_change('source/main.cpp','    case WM_HOTKEY:\n','    case WM_DISPLAYCHANGE:\n        if(running_&&displayCapture_)RequestStop();\n        else if(!engineMode_&&!running_)RefreshTargets();\n        return 0;\n    case WM_HOTKEY:\n')
-capture_change('source/nvfbc_cuda_capture.h','bool Init(DWORD targetPid, std::wstring& error);','bool Init(DWORD targetPid, std::wstring& error, bool displayMode=false, UINT adapterIndex=0);')
-capture_change('source/nvfbc_cuda_capture.h','    DWORD targetPid_{};','    DWORD targetPid_{};\n    bool displayMode_{};\n    UINT adapterIndex_{};')
-capture_change('source/nvfbc_cuda_capture.cpp','st.adapter=0;ps.v=Ver(sizeof(ps),1);st.priv=&ps;st.privSize=sizeof(ps);','st.adapter=adapterIndex_;ps.v=Ver(sizeof(ps),1);if(!displayMode_){st.priv=&ps;st.privSize=sizeof(ps);}')
-capture_change('source/nvfbc_cuda_capture.cpp','cp.adapter=0;NvU32 compat[4]{};','cp.adapter=adapterIndex_;NvU32 compat[4]{};')
-capture_change('source/nvfbc_cuda_capture.cpp','pp.pid=targetPid_;cp.priv2=&pp;cp.priv2Size=sizeof(pp);','pp.pid=targetPid_;if(!displayMode_){cp.priv2=&pp;cp.priv2Size=sizeof(pp);}')
-capture_change('source/nvfbc_cuda_capture.cpp','bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e){Shutdown();targetPid_=pid;if(!pid){','bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e,bool displayMode,UINT adapterIndex){Shutdown();targetPid_=pid;displayMode_=displayMode;adapterIndex_=adapterIndex;if(!displayMode_&&!pid){')
-capture_change('source/nvfbc_cuda_capture.cpp','if(fi.pid&&fi.pid!=targetPid_)','if(!displayMode_&&fi.pid&&fi.pid!=targetPid_)')
-capture_change('build-v64.cmd','/SUBSYSTEM:WINDOWS d3d12.lib','/SUBSYSTEM:WINDOWS d3d9.lib d3d12.lib')
-print('NvFBC display-head selection enabled, with separate extended display output; no change to driver content protection or frame generation.')
-
-# Experimental same-monitor display mode. Do not circumvent protected-content
-# results. WDA is a request to Windows, not proof that NvFBC excludes the HWND.
+    if(gameClosed)RefreshTargets();''')
 capture_change('source/main.cpp',
-'''    return false;
-}
-std::wstring MonitorLabel(HMONITOR m)''',
-'''    // No second extended head: request same-monitor capture exclusion.
-    output=source;
-    return true;
-}
-bool ValidDisplayRoute(HMONITOR source,HMONITOR output) {
-    if(source&&source==output) {
-        MONITORINFO mi{sizeof(mi)};
-        return GetMonitorInfoW(source,&mi)!=FALSE;
+'''    auto detail=ReadEngineError(engineStopEventName_);
+    if(!detail.empty()) {''',
+'''    if(dimensionsChanged) {
+        SetWindowTextW(status_,L"Stopped: NvFBC capture dimensions remain unstable. Set the game resolution and press Start.");
+        return;
     }
-    return SeparateDisplays(source,output);
-}
-std::wstring MonitorLabel(HMONITOR m)''')
+    if(!detail.empty()) {''')
 capture_change('source/main.cpp',
-'''(pair?L" -> "+MonitorLabel(output):L" (needs second display)")''',
-'''(pair?(source==output?L" (single screen, experimental)":L" -> "+MonitorLabel(output)):L" (unavailable)")''')
+'''        StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));''',
+'''        captureRebuildEpoch_=GetTickCount64();captureRebuildCount_=0;
+        StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));''')
 capture_change('source/main.cpp',
-'''SetWindowTextW(status_,L"Display mode requires two extended displays on the NVIDIA GPU. Use window mode for one screen.");''',
-'''SetWindowTextW(status_,L"Could not resolve an NVIDIA display. Refresh and select a connected display.");''')
-p=root/'source/main.cpp'
-s=p.read_text(encoding='utf-8')
-needle='SeparateDisplays(displaySource_,displayOutput_)'
-assert s.count(needle)==4,(needle,s.count(needle))
-s=s.replace(needle,'ValidDisplayRoute(displaySource_,displayOutput_)')
-p.write_bytes(s.encode('utf-8'))
+'''                        throw std::runtime_error(std::string("NvFBC CUDA grab failed/recreate required: ")+std::string(nvfbcError.begin(),nvfbcError.end()));''',
+'''                        if(gr==NvFbcGrabResult::Recreate&&nvfbcError.find(L"FG_CAPTURE_LAYOUT_CHANGED")!=std::wstring::npos)
+                            throw std::runtime_error("FG_CAPTURE_LAYOUT_CHANGED: "+std::string(nvfbcError.begin(),nvfbcError.end()));
+                        throw std::runtime_error(std::string("NvFBC CUDA grab failed/recreate required: ")+std::string(nvfbcError.begin(),nvfbcError.end()));''')
 capture_change('source/main.cpp',
-'''    // NvFBC-only build: do not mark the presenter as capture-protected.
-    // WDA_EXCLUDEFROMCAPTURE makes NvFBC report NVFBC_ERROR_PROTECTED_CONTENT.
-    ShowWindow(presenter_, SW_HIDE);''',
-'''    // Experimental same-monitor mode: Windows must accept the exclusion request.
-    // Some NvFBC drivers still return protected content; stop if that happens.
-    // This does not establish that NvFBC honors the exclusion.
-    if(displayCapture_ && displaySource_==displayOutput_) {
-        constexpr DWORD kExcludeFromCapture=0x00000011;
-        DWORD affinity=0;
-        if(!SetWindowDisplayAffinity(presenter_,kExcludeFromCapture)||
-           !GetWindowDisplayAffinity(presenter_,&affinity)||affinity!=kExcludeFromCapture) {
-            gLog.Write(L"Single-display NvFBC: presenter exclusion unavailable.");
-            DestroyWindow(presenter_); presenter_=nullptr; return false;
-        }
-        gLog.Write(L"Experimental single-display NvFBC: Windows accepted presenter exclusion; driver support unverified.");
-    }
-    ShowWindow(presenter_, SW_HIDE);''')
-capture_change('source/main.cpp',
-'''            if(nvfbcEarlyError.find(L"NvFBC result -4")==std::wstring::npos||GetTickCount64()>=protectionDeadline)''',
-'''            if(displayCapture_&&displaySource_==displayOutput_&&nvfbcEarlyError.find(L"NvFBC result -4")!=std::wstring::npos)
-                throw std::runtime_error("Single-display NvFBC rejected capture as protected. Presenter exclusion is incompatible on this driver or protected content is present. Use window capture or a separate display.");
-            if(nvfbcEarlyError.find(L"NvFBC result -4")==std::wstring::npos||GetTickCount64()>=protectionDeadline)''')
-capture_change('source/main.cpp',
-'''if(gr==NvFbcGrabResult::Protected){if(workerControlEvent_)WaitForSingleObject(workerControlEvent_,250);continue;}''',
-'''if(gr==NvFbcGrabResult::Protected){
-                            if(displayCapture_&&displaySource_==displayOutput_)
-                                throw std::runtime_error("Single-display NvFBC capture rejected as protected. Use window capture or a separate display.");
-                            if(workerControlEvent_)WaitForSingleObject(workerControlEvent_,250);continue;
-                        }''')
-capture_change('source/main.cpp',
-'''                    const DWORD observedPid=captured.pid;''',
-'''                    const DWORD observedPid=captured.pid;
-                    if(displayCapture_&&displaySource_==displayOutput_&&observedPid==GetCurrentProcessId())
-                        throw std::runtime_error("NvFBC reported our own presenter as source. Single-display capture stopped to prevent feedback.");''')
-print('Experimental single-display NvFBC mode: exclusion requested; protection and identified self-capture stop the session. Runtime compatibility not verified.')
-
-# Experimental full-screen capture: filter frame provenance, not capture target.
-# The presenter is our own ordinary unprotected window. Never remove protection
-# from another application, ignore a protected-content result, or use WGC.
-capture_change('source/main.cpp','L" (single screen, experimental)"','L" (single screen, PID guard test)"')
-capture_change('source/main.cpp',
-'''    // Experimental same-monitor mode: Windows must accept the exclusion request.
-    // Some NvFBC drivers still return protected content; stop if that happens.
-    // This does not establish that NvFBC honors the exclusion.
-    if(displayCapture_ && displaySource_==displayOutput_) {
-        constexpr DWORD kExcludeFromCapture=0x00000011;
-        DWORD affinity=0;
-        if(!SetWindowDisplayAffinity(presenter_,kExcludeFromCapture)||
-           !GetWindowDisplayAffinity(presenter_,&affinity)||affinity!=kExcludeFromCapture) {
-            gLog.Write(L"Single-display NvFBC: presenter exclusion unavailable.");
-            DestroyWindow(presenter_); presenter_=nullptr; return false;
-        }
-        gLog.Write(L"Experimental single-display NvFBC: Windows accepted presenter exclusion; driver support unverified.");
-    }
-    ShowWindow(presenter_, SW_HIDE);''',
-'''    // Do not request capture exclusion for our own window: this driver
-    // rejects it. Instead test NvFBC's source metadata. A different source
-    // PID does NOT prove that the image excludes the presenter.
-    if(displayCapture_&&displaySource_==displayOutput_)
-        gLog.Write(L"Experimental full-display NvFBC: source-PID guard. Stop if feedback is visible; exclusion not guaranteed.");
-    ShowWindow(presenter_, SW_HIDE);''')
-capture_change('source/main.cpp',
-'''Single-display NvFBC rejected capture as protected. Presenter exclusion is incompatible on this driver or protected content is present. Use window capture or a separate display.''',
-'''Single-display NvFBC rejected protected content. Close protected content and retry; no capture is published.''')
-capture_change('source/main.cpp',
-'''nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError,displayCapture_,displayAdapter_)''',
-'''nvfbcEarly.Init(selectedGamePid,nvfbcEarlyError,displayCapture_,displayAdapter_,displayCapture_&&displaySource_==displayOutput_)''')
-capture_change('source/main.cpp',
-'''                    if(displayCapture_&&displaySource_==displayOutput_&&observedPid==GetCurrentProcessId())
-                        throw std::runtime_error("NvFBC reported our own presenter as source. Single-display capture stopped to prevent feedback.");''',
-'''                    // Same-display self/unknown-source samples are rejected
-                    // by the backend before publishing any CUDA-ready fence.''')
-capture_change('source/nvfbc_cuda_capture.h',
-'''bool Init(DWORD targetPid, std::wstring& error, bool displayMode=false, UINT adapterIndex=0);''',
-'''bool Init(DWORD targetPid, std::wstring& error, bool displayMode=false, UINT adapterIndex=0, bool guardOwnFrames=false);''')
-capture_change('source/nvfbc_cuda_capture.h',
-'''    bool displayMode_{};
-    UINT adapterIndex_{};''',
-'''    bool displayMode_{};
-    bool guardOwnFrames_{};
-    ULONGLONG rejectedSince_{};
-    UINT adapterIndex_{};''')
+'''throw std::runtime_error("The game's capture resolution changed. Press Stop then Start to rebuild for the new 4:3/16:9 size.");''',
+'''throw std::runtime_error("FG_CAPTURE_LAYOUT_CHANGED: Capture width, height or row pitch changed.");''')
+# Always keep NvFBC's capture allocation at the driver's maximum footprint.
+# If legacy direct OFA is enabled, the existing padded copy path is used.
 capture_change('source/nvfbc_cuda_capture.cpp',
-'''bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e,bool displayMode,UINT adapterIndex){Shutdown();targetPid_=pid;displayMode_=displayMode;adapterIndex_=adapterIndex;''',
-'''bool NvFbcCudaCaptureBackend::Init(DWORD pid,std::wstring& e,bool displayMode,UINT adapterIndex,bool guardOwnFrames){Shutdown();targetPid_=pid;displayMode_=displayMode;adapterIndex_=adapterIndex;guardOwnFrames_=displayMode&&guardOwnFrames;rejectedSince_=0;''')
+'''    paddedCapture_=!v102::CaptureFootprintCompatible(maxBufferBytes_,width_,height_,pitch)||pitch!=ofaPitch;''',
+'''    paddedCapture_=true; // Maximum-sized RAW capture is safe across layout transitions.''')
 capture_change('source/nvfbc_cuda_capture.cpp',
-'''    if(directBytes_ && (width_!=directWidth_||height_!=directHeight_||bufferWidth_!=directBufferWidth_))''',
-'''    if(guardOwnFrames_ && (fi.pid==0 || fi.pid==GetCurrentProcessId())) {
-        // No consumer may see this slot. Finish the capture write before
-        // recycling it. Do not signal the timeline or prime optical flow.
-        if(!cuCtxSync_) {e=L"Source-PID guard cannot synchronize a discarded frame.";return NvFbcGrabResult::Fatal;}
+'''width_=fi.w;height_=fi.h;bufferWidth_=fi.bw;lastSourcePid_=fi.pid;
+    if(directBytes_ && (width_!=directWidth_||height_!=directHeight_||bufferWidth_!=directBufferWidth_)) {
+        e=L"V102 direct OFA capture dimensions changed. Restart capture.";return NvFbcGrabResult::Recreate;
+    }''',
+'''if(!fi.w||!fi.h||fi.bw<fi.w||UINT64(fi.bw)*fi.h*4ull>maxBufferBytes_) {
+        e=L"NvFBC reported invalid live capture dimensions.";return NvFbcGrabResult::Fatal;
+    }
+    if(fi.w!=width_||fi.h!=height_||fi.bw!=bufferWidth_) {
+        // No event/fence is published for a differently sized frame.
+        if(!cuCtxSync_) {e=L"Cannot drain changed NvFBC capture layout.";return NvFbcGrabResult::Fatal;}
         const int sync=cuCtxSync_();
-        if(sync){e=L"Source-PID guard CUDA synchronization failed: "+CuResult(sync);return NvFbcGrabResult::Fatal;}
-        const auto now=GetTickCount64();
-        if(!rejectedSince_)rejectedSince_=now;
-        if(now-rejectedSince_>=2000ull) {
-            e=L"Single-display NvFBC: no usable external source PID for 2 seconds (last PID="+std::to_wstring(fi.pid)+L"). Feedback-free capture is not supported by this test.";
-            return NvFbcGrabResult::Fatal;
-        }
-        Sleep(1);
-        return NvFbcGrabResult::Timeout;
+        if(sync){e=L"CUDA drain after capture layout change: "+CuResult(sync);return NvFbcGrabResult::Fatal;}
+        e=L"FG_CAPTURE_LAYOUT_CHANGED: "+std::to_wstring(width_)+L"x"+std::to_wstring(height_)+L" pitch "+std::to_wstring(bufferWidth_)+L" -> "+std::to_wstring(fi.w)+L"x"+std::to_wstring(fi.h)+L" pitch "+std::to_wstring(fi.bw);
+        return NvFbcGrabResult::Recreate;
     }
-    rejectedSince_=0;
-    if(directBytes_ && (width_!=directWidth_||height_!=directHeight_||bufferWidth_!=directBufferWidth_))''')
-print('NvFBC-only display PID-guard test applied. Non-self PID does not guarantee uncontaminated image; no WGC or protection override.')
+    lastSourcePid_=fi.pid;''')
+print('Original NvFBC PID mode: changed-layout frames are drained and never published; parent recreates the engine up to three times per 30 seconds.')
