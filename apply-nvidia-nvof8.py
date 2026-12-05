@@ -31,7 +31,7 @@ def bridge(s):
     if(c.push(cudaContext_)!=0){Shutdown();return false;}
 ''')
     s=between(s,'        NV_OF_STATUS st=c.fn.nvCreateOpticalFlowCuda','        ok=true;','''        grid_=requestedGrid;flowW_=(width_+grid_-1)/grid_;flowH_=(height_+grid_-1)/grid_;
-        if(c.createEvent(&c.inputsReady,2)!=0)break;
+        if(c.createEvent(&c.inputsReady,2)!=0){if(log_)log_(L"NVIDIA NVOF: CUDA dependency event allocation failed");break;}
         if(!c.nvof8.Init()){if(log_)log_(c.nvof8.Error());break;}
         bool buffersReady=true;
         for(UINT i=0;i<3;++i){
@@ -39,7 +39,8 @@ def bridge(s):
             sourceHandles_[i]=reinterpret_cast<void*>(cudaSourcePointers_[i]);
             cudaSourcePitches_[i]=rawPitchBytes_;
         }
-        if(!buffersReady||!InitCudaInterop())break;
+        if(!buffersReady){if(log_)log_(L"NVIDIA NVOF: CUDA history buffer allocation failed");break;}
+        if(!InitCudaInterop()){if(log_)log_(L"NVIDIA NVOF: D3D12 shared flow buffer or fence import failed");break;}
         for(UINT i=0;i<kFlowSlots;++i){
             cudaOutputPointers_[i]=cudaFlowPointers_[i];
             cudaOutputPitches_[i]=flowW_*4;
@@ -94,6 +95,16 @@ def main(s):
     s=s.replace('V52 CUDA-ONLY 100% NvOFA starting. NvFBC CUDA + native 4x4 FAST cost OFF; no DX12 optical-flow backend or scaled motion modes. Independent flip remains OS-selected.','NVIDIA NVOF AI-T TensorRT starting; NvFBC CUDA; no hardware OFA fallback.')
     s=s.replace("nvofGrid_{4}","nvofGrid_{8}").replace("nvofGrid_=4; // Turing: 4x4 FAST only.","nvofGrid_=8; // NVIDIA neural OF, 8x8 grid.")
     if "nvofGrid_=8;" not in s: raise RuntimeError("8x8 selector patch failed")
+    s=replace(s,'                NvofBridge probe;\n                if(probe.InitCuda','''                std::wstring probeDetails;
+                NvofBridge probe;
+                if(probe.InitCuda''')
+    s=replace(s,'[](const std::wstring& line){gLog.Write(L"V102 probe: "+line);},','''[&](const std::wstring& line){
+                                      gLog.Write(L"NVIDIA NVOF probe: "+line);
+                                      if(!probeDetails.empty())probeDetails+=L" | ";
+                                      probeDetails+=line;
+                                  },''')
+    s=replace(s,'else why=L"CUDA OFA capability probe initialization failed";','''else why=L"NVIDIA NVOF AI startup failed: "+(probeDetails.empty()?std::wstring(L"CUDA context or GPU interop failed before engine load"):probeDetails);''')
+    s=s.replace('V106 strict CUDA required; no fallback: ','NVIDIA NVOF 1.0 strict CUDA startup; no fallback: ')
     return s
 edit("main.cpp",main)
 def dlss(s):
@@ -104,3 +115,12 @@ print("Tensor bridge patched; hardware CUDA OFA calls removed.")
 
 import shutil
 shutil.copyfile("nvidia-nvof8/nvof8_engine.h",root/"nvof8_engine.h")
+
+# Fail explicitly before loading TensorRT when the model has not been installed.
+edit("nvof8_engine.h",lambda s:replace(s,'   dll_=LoadLibraryExW','''   const auto model=folder/L"nvidia-nvof-optical-flow.engine";
+   std::error_code ec;
+   if(!std::filesystem::is_regular_file(model,ec)){
+       failure_=L"Official NVIDIA NVOF 1.0 engine missing beside FG.exe: nvidia-nvof-optical-flow.engine";
+       return false;
+   }
+   dll_=LoadLibraryExW'''))
