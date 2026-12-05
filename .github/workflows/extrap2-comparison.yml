@@ -1,7 +1,7 @@
-name: UltraLite Extrap4 Grid4 comparison
+name: UltraLite Extrap5 DirectWarp
 on:
   push:
-    branches: [fg-blackwell-ultralite-extrap4-grid4]
+    branches: [fg-blackwell-ultralite-extrap5-directwarp]
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,6 +29,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python test-extrap4.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python apply-extrap5-directwarp.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python test-extrap5-directwarp.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python fix-streamline-load.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile Windows executable and shader checks
@@ -52,7 +56,7 @@ jobs:
       - name: Preserve compiled executable
         uses: actions/upload-artifact@v4
         with:
-          name: FG-Extrap4-Grid4-Compiled-EXE
+          name: FG-Extrap5-DirectWarp-Compiled-EXE
           path: fg/bin/FG.exe
           if-no-files-found: error
       - name: Package replacement executable
@@ -60,7 +64,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item fg/bin/FG.exe package/
-          Copy-Item EXTRAP4-COMPARISON.txt package/
+          Copy-Item EXTRAP5-DIRECTWARP.txt package/
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -property installationPath | Select-Object -First 1
           $root = Join-Path $vs 'VC/Redist/MSVC'
@@ -77,6 +81,6 @@ jobs:
           Get-FileHash package/FG.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-UltraLite-Extrap4-Grid4-EXE
+          name: FG-UltraLite-Extrap5-DirectWarp-EXE
           path: package/
           if-no-files-found: error
