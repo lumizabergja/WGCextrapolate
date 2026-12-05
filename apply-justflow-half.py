@@ -183,3 +183,79 @@ def main(s):
     return s
 edit("main.cpp",main)
 print("JustFlow half-resolution 4x4 patch applied")
+
+
+# Optional NVIDIA LateWarp after JustFlow extrapolation, with no change to
+# the default OFF path.  UI setting is forwarded to the separate GPU process.
+(root/"justflow-native-latewarp.h").write_text(Path("justflow-native-latewarp.h").read_text(encoding="utf-8"),encoding="utf-8")
+def late_main(s):
+    s=sub(s,"IDC_DYNAMIC_TARGET=108","IDC_DYNAMIC_TARGET=108, IDC_JF_LATEWARP=109")
+    s=sub(s,"static constexpr bool v130WarpEnabled_=false;","bool v130WarpEnabled_=false;")
+    s=sub(s,"warp!=0 || grid!=4","warp>1 || grid!=4")
+    s=sub(s,"engineDynamicTarget_=dynamicTarget;","engineDynamicTarget_=dynamicTarget;\n        v130WarpEnabled_=warp!=0;")
+    s=sub(s,"    EnableWindow(dynamicTarget,FALSE);",'''    EnableWindow(dynamicTarget,FALSE);
+    auto late=CreateWindowW(L"BUTTON",L"NVIDIA LateWarp",WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,
+        363,115,198,32,control_,reinterpret_cast<HMENU>(IDC_JF_LATEWARP),instance_,nullptr);
+    SetWindowTheme(late,L"DarkMode_Explorer",nullptr);
+    SendMessageW(late,BM_SETCHECK,v130WarpEnabled_?BST_CHECKED:BST_UNCHECKED,0);''')
+    s=sub(s,"    if(!engineMode_) {\n        StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));",
+        '''    if(!engineMode_) {
+        v130WarpEnabled_=SendDlgItemMessageW(control_,IDC_JF_LATEWARP,BM_GETCHECK,0,0)==BST_CHECKED;
+        StartEngineProcess(target,static_cast<UINT>(selectedMultiplier));''')
+    s=sub(s,'+L" 0 4 "+engineStopEventName_;','+L" "+std::to_wstring(v130WarpEnabled_?1:0)+L" 4 "+engineStopEventName_;')
+    s=s.replace("EnableWindow(GetDlgItem(control_, IDC_MULTIPLIER), FALSE);",
+        "EnableWindow(GetDlgItem(control_, IDC_MULTIPLIER), FALSE);EnableWindow(GetDlgItem(control_, IDC_JF_LATEWARP),FALSE);")
+    s=s.replace("EnableWindow(GetDlgItem(control_, IDC_MULTIPLIER), TRUE);",
+        "EnableWindow(GetDlgItem(control_, IDC_MULTIPLIER), TRUE);EnableWindow(GetDlgItem(control_, IDC_JF_LATEWARP),TRUE);")
+    s=sub(s,"if(v130WarpEnabled_)d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),v132Native_);",
+        '''if(v130WarpEnabled_){
+                d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),true,d.queue.Get());
+                gLog.Write(L"JustFlow native NGX LateWarp ON: real and generated images; estimated residual camera pose.");
+            }''')
+    # Do not create additional repeated images merely because the warp is on.
+    s=sub(s,"if(v130WarpEnabled_)nextWarp=v133::NextWarp(submitTime,minStep);","nextWarp=0; // no repeated-output latewarp cadence")
+    # Preserve timing admission for predictions even with post-extrapolation warp.
+    s=s.replace("if(!v130WarpEnabled_ && realGuardEnd(finalNow.QuadPart))continue;","if(realGuardEnd(finalNow.QuadPart))continue;")
+    s=sub(s,"    DestroyDx12(d);\n    if(v132Native_)","    d.v130Warp.ShutdownNative();\n    DestroyDx12(d);\n    if(v132Native_)")
+    return s
+edit("main.cpp",late_main)
+
+def late_compositor(s):
+    s=sub(s,'#include "dlss_bridge.h"','#include "dlss_bridge.h"\n#include "justflow-native-latewarp.h"')
+    s=sub(s,"static constexpr UINT Ring=4, TexCount=5;","static constexpr UINT Ring=4, TexCount=6;")
+    s=sub(s,"ComPtr<ID3D12PipelineState> warp_, maskPso_;","ComPtr<ID3D12PipelineState> warp_, maskPso_, nativeComposite_;\n    JfNativeLatewarp native_;")
+    s=sub(s,"Texture2D<float4> protectOld:register(t4);","Texture2D<float4> protectOld:register(t4);\nTexture2D<float4> nativeWarp:register(t5);")
+    s=sub(s,')V130";','''float4 PSNative(V i):SV_Target {
+    float2 u=i.uv;
+    float4 base=picture.SampleLevel(bilinear,u,0);
+    float2 centerPixels=abs((u-.5)/pixel);
+    float protect=max(protectNow.SampleLevel(bilinear,u,0).r,
+        max(centerPixels.x,centerPixels.y)<46?centerGuard(u):0);
+    float4 warped=nativeWarp.SampleLevel(bilinear,u,0);
+    return lerp(warped,base,smoothstep(.25,.73,protect));
+}
+)V130";''')
+    s=sub(s,"void Init(ID3D12Device* dev,ID3D12Resource* back,bool nativeMask=false) {",
+        "void Init(ID3D12Device* dev,ID3D12Resource* back,bool nativeMask,ID3D12CommandQueue* queue) {")
+    s=sub(s,"auto desc=back->GetDesc();w_=UINT(desc.Width);h_=desc.Height;",
+        "auto desc=back->GetDesc();w_=UINT(desc.Width);h_=desc.Height;\n        native_.Init(dev,queue,w_,h_,std::max(1u,w_/8),std::max(1u,h_/8));")
+    s=sub(s,"mask_[1-i].Get()};","mask_[1-i].Get(),native_.Output()};")
+    s=sub(s,'pso("PSWarp",desc.Format,warp_);pso("PSMask",md.Format,maskPso_);',
+        'pso("PSWarp",desc.Format,warp_);pso("PSMask",md.Format,maskPso_);pso("PSNative",desc.Format,nativeComposite_);')
+    s=sub(s,"bool HasCache() const {return haveCache_;}","bool HasCache() const {return false;} // no repeated presentation; warp only admitted images")
+    s=sub(s,"ID3D12Resource* NativeMask() const","void ShutdownNative() noexcept {native_.Shutdown();}\n    ID3D12Resource* NativeMask() const")
+    s=sub(s,"Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);draw(warp_.Get(),(cacheIsReal_?4:0)+index_,target);Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);",
+        '''auto* input=cacheIsReal_?real_[index_].Get():cache_.Get();
+        auto* mask=mask_[index_].Get();
+        const auto npsr=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        Barrier(l,input,Read,npsr);Barrier(l,mask,Read,npsr);
+        native_.Evaluate(l,input,mask,p.dx,p.dy,p.tanX,p.tanY);
+        Barrier(l,input,npsr,Read);Barrier(l,mask,npsr,Read);
+        Barrier(l,native_.Output(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,Read);
+        Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        draw(nativeComposite_.Get(),(cacheIsReal_?4:0)+index_,target);
+        Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
+        Barrier(l,native_.Output(),Read,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);''')
+    return s
+edit("v130_protected_warp.h",late_compositor)
+print("Optional post-extrapolation NVIDIA LateWarp applied")
