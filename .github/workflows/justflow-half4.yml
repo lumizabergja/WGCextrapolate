@@ -1,0 +1,54 @@
+name: FG JustFlow Warp half resolution
+on:
+  push:
+    branches: [fg-blackwell-justflow-warp-half4]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Expand existing FG source and patch
+        shell: pwsh
+        run: |
+          Expand-Archive FG-RTX5060Ti-V133-Source.zip fg -Force
+          python apply-ultralite.py
+          if ($LASTEXITCODE) { throw "Base patch failed" }
+          python apply-justflow-half.py
+          if ($LASTEXITCODE) { throw "JustFlow patch failed" }
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Compile existing FG application
+        shell: powershell
+        working-directory: fg
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\Build-V117.ps1
+          if (!(Test-Path bin/FG.exe)) { throw "No executable" }
+      - name: Compile all shader variants and pacing checks
+        shell: cmd
+        working-directory: fg
+        run: |
+          python tests/extract_shaders.py || exit /b 1
+          cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib || exit /b 1
+          shader-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1
+          pacing-check.exe || exit /b 1
+      - name: Package FG update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
+          Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
+          Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
+          "JustFlow Warp adapted to existing FG graphics bindings; half-resolution 4x4 FAST CUDA OFA. Requires original signed Streamline Reflex runtime if enabled. No live RTX or CUDA JIT validation." | Set-Content package/BUILD-VERIFICATION.txt
+          Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-JustFlow-Warp-Half4-Windows-x64
+          path: package/
+          if-no-files-found: error
