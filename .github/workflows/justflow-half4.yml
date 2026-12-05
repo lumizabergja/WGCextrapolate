@@ -47,21 +47,7 @@ jobs:
           $m = [regex]::Match($source, '(?s)R"V130\((.*?)\)V130"')
           if (!$m.Success) { throw 'Missing compositor shader' }
           [IO.File]::WriteAllText((Join-Path $PWD 'latewarp-composite.hlsl'), $m.Groups[1].Value)
-          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter fxc.exe -Recurse | Where-Object { $_.FullName -match '\\x64\\fxc\.exe
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
-          Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "JustFlow Warp half-resolution 4x4 FAST with optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
-          Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
-      - uses: actions/upload-artifact@v4
-        with:
-          name: FG-JustFlow-Warp-LateWarp-Windows-x64
-          path: package/
-          if-no-files-found: error
- } | Sort-Object FullName -Descending | Select-Object -First 1
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter fxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
           if (!$fxc) { throw 'fxc missing' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
