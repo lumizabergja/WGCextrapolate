@@ -1,0 +1,59 @@
+name: Extrap 2 Windows x64
+on:
+  push:
+    branches: [fg-extrap2-cuda-vulkan]
+    paths: ['extrap2/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify source and provision licensed NvFBC headers
+        env:
+          NVFBC_HEADERS_B64: ${{ secrets.NVFBC_HEADERS_B64 }}
+        run: |
+          if (!(Test-Path extrap2/CMakeLists.txt)) { throw 'Source not uploaded to extrap2 yet.' }
+          if (!$env:NVFBC_HEADERS_B64) { throw 'Missing NVFBC_HEADERS_B64 repository secret. Supply your licensed Windows Capture SDK headers.' }
+          $dir = Join-Path $env:RUNNER_TEMP 'nvfbc-headers'
+          $zip = Join-Path $env:RUNNER_TEMP 'nvfbc-headers.zip'
+          [IO.File]::WriteAllBytes($zip, [Convert]::FromBase64String($env:NVFBC_HEADERS_B64))
+          Expand-Archive $zip $dir -Force
+          foreach ($header in @('NvFBCLibrary.h','NvFBCCuda.h','NvFBC.h')) {
+            if (!(Test-Path (Join-Path $dir $header))) { throw "Missing $header at root of SDK archive" }
+          }
+          "NVFBC_INC=$dir" >> $env:GITHUB_ENV
+      - uses: Jimver/cuda-toolkit@v0.2.35
+        with:
+          cuda: '12.8.1'
+          method: network
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+      - uses: humbletim/install-vulkan-sdk@v1.2
+        with:
+          version: '1.4.309.0'
+      - name: Fetch public NVIDIA Optical Flow interface
+        run: |
+          git clone --depth 1 https://github.com/NVIDIA/NVIDIAOpticalFlowSDK.git "$env:RUNNER_TEMP/optical-flow-sdk"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Configure
+        run: |
+          cmake -S extrap2 -B build-extrap2 -G 'Visual Studio 17 2022' -A x64 -T "cuda=$env:CUDA_PATH" "-DOFA_INC=$env:RUNNER_TEMP/optical-flow-sdk" "-DNVFBC_INC=$env:NVFBC_INC"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Compile Release
+        run: cmake --build build-extrap2 --config Release --parallel
+      - name: Package
+        run: |
+          New-Item -ItemType Directory package -Force | Out-Null
+          Copy-Item build-extrap2/Release/extrap.exe package/
+          Copy-Item extrap2/README.md package/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Extrap2-Windows-x64
+          path: package/
+          if-no-files-found: error
