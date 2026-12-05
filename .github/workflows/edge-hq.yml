@@ -1,0 +1,30 @@
+name: NvOFA 4x4 quality build
+on:
+  push:
+    branches: [fg-nvofa4-edge-hq]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile the production shader and presenter
+        shell: powershell
+        run: |
+          Expand-Archive FG-RTX5060Ti-V133-Source.zip fg
+          python apply-ultralite.py
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python apply-reflex2.py
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python integrate.py
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          fxc /nologo /T vs_5_0 /E VS /Fo vs.cso Prediction.hlsl
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          fxc /nologo /T ps_5_0 /E PS /Fo ps.cso Prediction.hlsl
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          ./fg/Build-V117.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-NvOFA4-HQ
+          path: fg/bin/FG.exe
+          if-no-files-found: error
