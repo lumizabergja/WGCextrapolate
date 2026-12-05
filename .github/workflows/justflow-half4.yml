@@ -1,7 +1,7 @@
-name: FG JustFlow original protection native center
+name: FG JustFlow adaptive LateWarp
 on:
   push:
-    branches: [fg-justflow-original-native-center]
+    branches: [fg-justflow-adaptive-latewarp]
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,6 +25,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Original protection patch failed" }
           python apply-jf-original-center.py
           if ($LASTEXITCODE) { throw "Native center patch failed" }
+          python apply-jf-adaptive-latewarp.py
+          if ($LASTEXITCODE) { throw "Adaptive LateWarp patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -50,6 +52,8 @@ jobs:
           shader-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1
           pacing-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_prediction.cpp /Fe:prediction-check.exe || exit /b 1
+          prediction-check.exe || exit /b 1
       - name: Compile actual JustFlow protection compute shaders and LateWarp compositor
         shell: pwsh
         working-directory: fg
@@ -76,10 +80,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Preferred original-protection raster extrapolation, with optional native circle (radius and outer feather, output pixels, defaults 0/0), kept separately from NGX LateWarp input using a dedicated world-only texture and composed after NGX; original JustFlow gray/warp/nowarp and mouse model adapted to FG capture and scheduling; half-resolution CUDA OFA. Latest completed flow used for LateWarp; manual rects supported; no WoW addon strip. Optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
+          "Preferred original-protection raster extrapolation, with optional native circle (radius and outer feather, output pixels, defaults 0/0), kept separately from NGX LateWarp input using a dedicated world-only texture and composed after NGX; original JustFlow gray/warp/nowarp and mouse model adapted to FG capture and scheduling; half-resolution CUDA OFA. Adaptive 0–3 ms prediction with stop and reversal guards, background mouse calibration, reused NGX registration, and spare-slot independent LateWarp refresh. Latest completed flow used for LateWarp; manual rects supported; no WoW addon strip. Optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-JustFlow-Original-Protection-Native-Center-Windows-x64
+          name: FG-JustFlow-Adaptive-LateWarp-Windows-x64
           path: package/
           if-no-files-found: error
