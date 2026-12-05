@@ -24,6 +24,33 @@ jobs:
           git rev-parse HEAD
           git clone --depth 1 https://github.com/NVIDIA/DLSS third_party/DLSS
           if ($LASTEXITCODE) { throw 'NGX SDK clone failed' }
+      - name: Preserve embedded HLSL beyond MSVC literal limits
+        shell: pwsh
+        working-directory: xpar
+        run: |
+          @'
+          import pathlib, re, hashlib
+          p = pathlib.Path("src/presenter/renderer.cpp")
+          source = p.read_bytes().decode("utf-8").replace("\r\n", "\n")
+          pattern = re.compile(r'(const\s+char\s+\w+\s*\[\s*\]\s*=\s*)R"([^()\\\s]{0,16})\((.*?)\)\2"', re.S)
+          count = 0
+          def convert(m):
+              global count
+              data = m[3].encode("utf-8")
+              if len(data) < 15000:
+                  return m[0]
+              count += 1
+              values = [str(b) if b < 128 else "'\\x%02x'" % b for b in data] + ["0"]
+              rows = [", ".join(values[i:i+32]) for i in range(0, len(values), 32)]
+              print("Preserved", m[1], len(data), "bytes; SHA256", hashlib.sha256(data).hexdigest())
+              return m[1] + "{\n    " + ",\n    ".join(rows) + "\n}"
+          result = pattern.sub(convert, source)
+          if not count:
+              raise RuntimeError("Expected oversized embedded shader not found")
+          p.write_bytes(result.encode("utf-8"))
+          '@ | Set-Content patch_msvc.py -Encoding utf8
+          python patch_msvc.py
+          if ($LASTEXITCODE) { throw 'Shader storage conversion failed' }
       - name: Configure
         shell: pwsh
         working-directory: xpar
