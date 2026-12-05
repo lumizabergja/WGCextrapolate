@@ -1,0 +1,9 @@
+# DraFG device extension integration — development component, not a Frame Warp release
+
+Explicit Vulkan layer built against Khronos loader headers. It follows the instance and device dispatch chain, targets only drafg.exe with FG_LATEWARP_DRAFG_ENABLE=1, and adds the four extension names observed in the user's successful native LateWarp creation run if the NVIDIA physical device advertises all of them. It does not modify feature chains, command buffers, swapchains, frame pacing, or the original presenter. It contains no NGX evaluation. This is not a complete integration and is not recommended for installation or gameplay. No launcher or system-wide layer registration is included.
+
+DraFG's 1280x720 built-in test trace has none of those four names in its enabled device-extension list (lines 1591–1599). The swapchain is color-attachment/transfer-source only (4251–4265). Core promotion does not remove the need to establish actual API-version and feature-chain compatibility. The layer currently changes only extension names and does not negotiate all dependencies or enable bufferDeviceAddress or other features; those must be verified with the host before any NGX execution. It may fail to create a device on some configurations. Runtime behavior is unverified. The only build result is compilation, not validation.
+
+Actual integration still requires an authorized rendering callback or source-level integration providing the intermediate image, depth, motion, HUD, source and latest camera matrices, resource usage, layouts and synchronization. The existing standalone NGX feature creation success does not establish evaluation. Do not substitute synthetic camera/depth as if it were native game data. Preserve original capture and presenter; no XPAR or ReShade. Do not use in protected gameplay pending compatibility and authorization.
+
+Reference: https://github.com/KhronosGroup/Vulkan-Loader/blob/main/docs/LoaderLayerInterface.md
