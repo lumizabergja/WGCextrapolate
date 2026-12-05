@@ -27,24 +27,53 @@ jobs:
           "NVFBC_INC=$dir" >> $env:GITHUB_ENV
           git clone --depth 1 https://github.com/NVIDIA/NVIDIAOpticalFlowSDK.git "$env:RUNNER_TEMP/optical-flow-sdk"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - uses: Jimver/cuda-toolkit@v0.2.35
-        with:
-          cuda: '12.8.1'
-          method: network
-          sub-packages: '["nvcc", "cudart", "visual_studio_integration", "crt", "cccl"]'
+      - name: Provision CUDA 12.8.1 from official component archives
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'cuda-12.8'
+          New-Item -ItemType Directory -Force $root | Out-Null
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $manifest = Invoke-RestMethod "$base/redistrib_12.8.1.json"
+          foreach ($key in @('cuda_nvcc','cuda_cudart','cuda_cccl','cuda_crt','cuda_nvvm')) {
+            $component = $manifest.$key
+            if (!$component) { continue }
+            $entry = $component.'windows-x86_64'
+            if (!$entry) { continue }
+            $archive = Join-Path $env:RUNNER_TEMP "$key.zip"
+            $stage = Join-Path $env:RUNNER_TEMP "$key-stage"
+            & curl.exe --fail --location --retry 3 --output $archive "$base/$($entry.relative_path)"
+            if ($LASTEXITCODE) { throw "Download failed: $key" }
+            if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $entry.sha256) { throw "Checksum mismatch: $key" }
+            Expand-Archive $archive $stage -Force
+            $inner = Get-ChildItem $stage -Directory | Select-Object -First 1
+            Copy-Item "$($inner.FullName)/*" $root -Recurse -Force
+          }
+          if (!(Test-Path "$root/bin/nvcc.exe")) { throw 'nvcc missing' }
+          if (!(Test-Path "$root/include/cuda_runtime.h")) { throw 'CUDA runtime headers missing' }
+          if (!(Test-Path "$root/lib/x64/cudart_static.lib") -and (Test-Path "$root/lib/cudart_static.lib")) {
+            New-Item -ItemType Directory -Force "$root/lib/x64" | Out-Null
+            Copy-Item "$root/lib/*.lib" "$root/lib/x64/" -Force
+          }
+          & "$root/bin/nvcc.exe" --version
+          if ($LASTEXITCODE) { throw 'nvcc failed' }
+          "CUDA_PATH=$root" >> $env:GITHUB_ENV
+          "$root/bin" >> $env:GITHUB_PATH
       - uses: humbletim/install-vulkan-sdk@v1.2
         with:
           version: '1.4.309.0'
-      - name: Configure
+      - name: Configure and compile using Ninja and MSVC
         run: |
-          cmake -S extrap2 -B build-extrap2 -G 'Visual Studio 17 2022' -A x64 -T "cuda=$env:CUDA_PATH" "-DOFA_INC=$env:RUNNER_TEMP/optical-flow-sdk" "-DNVFBC_INC=$env:NVFBC_INC"
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          $cmd = 'call "' + $vcvars + '" && cmake -S extrap2 -B build-extrap2 -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CUDA_COMPILER=' + $env:CUDA_PATH + '/bin/nvcc.exe" "-DCUDAToolkit_ROOT=' + $env:CUDA_PATH + '" "-DOFA_INC=' + $env:RUNNER_TEMP + '/optical-flow-sdk" "-DNVFBC_INC=' + $env:NVFBC_INC + '" && cmake --build build-extrap2 --parallel'
+          & cmd.exe /d /s /c $cmd
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Compile Release
-        run: cmake --build build-extrap2 --config Release --parallel
       - name: Package
         run: |
           New-Item -ItemType Directory package -Force | Out-Null
-          Copy-Item build-extrap2/Release/extrap.exe package/
+          Copy-Item build-extrap2/extrap.exe package/
           Copy-Item extrap2/README.md package/
       - uses: actions/upload-artifact@v4
         with:
