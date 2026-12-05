@@ -41,9 +41,8 @@ def predictor(s):
     void DrawNative(ID3D12GraphicsCommandList* l,ID3D12CommandAllocator* a,ID3D12RootSignature* root,ID3D12Resource* back,
                     D3D12_CPU_DESCRIPTOR_HANDLE rtv,UINT outW,UINT outH,UINT color,UINT set,
                     ID3D12Resource* motion,float alpha,UINT mw,UINT mh,float priorScale,bool fastMode){
-        const float endpointHorizon=2.0f*alpha;
-        Draw(l,root,back,rtv,outW,outH,color,set,motion,endpointHorizon,mw,mh,priorScale,fastMode);
-        nativeFG_.Generate(l,a,color_[color].Get(),back,flowHistory_[color].Get(),rtv,endpointHorizon,mw,mh);
+        // Read the two captured ping-pong history slots; no extrapolation Draw call.
+        nativeFG_.Generate(l,a,color_[1-color].Get(),color_[color].Get(),back,flowHistory_[color].Get(),rtv,alpha,mw,mh);
     }
     void Init(''')
     return s
@@ -54,7 +53,7 @@ def main(s):
     '''HR(d.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&d.v129SpecFence)),"V129 speculative fence");
              if(d.width!=d.sourceWidth || d.height!=d.sourceHeight)throw std::runtime_error("Predictive DLSS-G requires native_resolution_present=1 and a native-sized swapchain.");
              d.extrapolator.InitNativeFG(d.device.Get(),d.v129SpecQueue.Get());
-             gLog.Write(L"Predictive DLSS-G: native signed NGX output only; synthetic endpoint never presented.");''')
+             gLog.Write(L"Preset C: experimental native future index; real history only; no fallback.");''')
     s=replace(s,'d.extrapolator.Draw(d.v129SpecList.Get(),d.rootSignature.Get(),d.v129Surface.Get(),specRtv,',
               'd.extrapolator.DrawNative(d.v129SpecList.Get(),d.v129SpecAllocator.Get(),d.rootSignature.Get(),d.v129Surface.Get(),specRtv,')
     s=replace(s,'''                    if(!newRealReady() && !nearReal(finalNow.QuadPart)) {
@@ -111,4 +110,4 @@ def build(s):
     s=replace(s,'windowsapp.lib ','windowsapp.lib shlwapi.lib version.lib advapi32.lib ')
     return s
 edit(fg/'build-v64.cmd',build)
-print('Applied strict predictive endpoint DLSS-G integration; verified all source anchors.')
+print('Applied experimental native Preset C future-index app integration; verified source anchors.')
