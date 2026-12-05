@@ -9,6 +9,30 @@ static_assert(NVFBC_DLL_VERSION == 0x70, "Expected Windows NvFBC 7.x API");
 static_assert(NVFBC_SHARED_CUDA == 0x1007, "Expected CUDA v3 interface ID");
 static_assert(std::is_same_v<NvFBCCuda, INvFBCCuda_v3>, "Expected CUDA v3 ABI");
 
+// Scope CUDA context binding to the thread performing the GPU work.
+class CaptureContextScope {
+ public:
+  CaptureContextScope() = default;
+  CaptureContextScope(const CaptureContextScope&) = delete;
+  CaptureContextScope& operator=(const CaptureContextScope&) = delete;
+  ~CaptureContextScope() { reset(); }
+  void push(CUcontext ctx) {
+    if (active_) throw std::runtime_error("Capture context already bound");
+    if (!ctx) throw std::runtime_error("Missing NvFBC CUDA context");
+    CU_CHECK(cuCtxPushCurrent(ctx));
+    active_ = true;
+  }
+  void reset() noexcept {
+    if (active_) {
+      CUcontext popped = nullptr;
+      cuCtxPopCurrent(&popped);
+      active_ = false;
+    }
+  }
+ private:
+  bool active_ = false;
+};
+
 // Load only the documented entry points from the installed system driver.
 // No authorization payload, driver modifications or automatic enable operation.
 class NvfbcSystemLibrary {
@@ -48,12 +72,21 @@ class NvfbcCapture {
     if (!pid || cropW <= 0 || cropH <= 0) { err = "Invalid capture target"; return false; }
     pid_ = pid; w_ = cropW; h_ = cropH;
     if (!lib_.load()) { err = "NvFBC64.dll or SDK exports could not be loaded"; return false; }
+    // Match the PID-aware status request in the older V133 backend.
+    // This layout is not documented in the public SDK headers.
+    struct PidStatus { DWORD version, reserved0[2], flags, reserved[44]; };
+    static_assert(sizeof(PidStatus) == 0xC0);
+    static_assert(sizeof(NvFBCStatusEx) == 512);
+    PidStatus pidStatus{};
+    pidStatus.version = NVFBC_STRUCT_VERSION(PidStatus, 1);
     NvFBCStatusEx status{};
     status.dwVersion = NVFBC_STATUS_VER;
     status.dwAdapterIdx = static_cast<NvU32>(outputId);
+    status.pPrivateData = &pidStatus;
+    status.dwPrivateDataSize = sizeof(pidStatus);
     auto result = lib_.getStatus(&status);
     if (result != NVFBC_SUCCESS) {
-      err = "NvFBC GetStatusEx failed: " + std::to_string((int)result); return false;
+      err = "NvFBC PID GetStatusEx failed: " + std::to_string((int)result); return false;
     }
     if (!status.bIsCapturePossible) {
       err = "NvFBC capture unavailable on adapter " + std::to_string(outputId) +
@@ -94,6 +127,14 @@ class NvfbcCapture {
     if (cuCtxGetCurrent(&ctx_) != CUDA_SUCCESS || !ctx_) {
       err = "NvFBC session did not supply a current CUDA context"; return false;
     }
+    // Detach the context created by the driver, then explicitly bind it
+    // for setup, as in the older backend's Push/Pop lifecycle.
+    CUcontext detached = nullptr;
+    if (cuCtxPopCurrent(&detached) != CUDA_SUCCESS || detached != ctx_) {
+      err = "Could not detach NvFBC CUDA context"; return false;
+    }
+    CaptureContextScope setupContext;
+    setupContext.push(ctx_);
     NvU32 maxBytes = 0;
     result = fbc_->NvFBCCudaGetMaxBufferSize(&maxBytes);
     if (result != NVFBC_SUCCESS || !maxBytes) {
@@ -140,6 +181,8 @@ class NvfbcCapture {
     }
     if (cropX < 0 || cropY < 0 || size_t(cropX) + w_ > info.dwWidth ||
         size_t(cropY) + h_ > info.dwHeight) return false;
+    if (info.dwBufferWidth && info.dwBufferWidth < info.dwWidth)
+      throw std::runtime_error("NvFBC invalid buffer pitch");
     pitch = size_t(info.dwBufferWidth ? info.dwBufferWidth : info.dwWidth) * 4;
     size_t offset = size_t(cropY) * pitch + size_t(cropX) * 4;
     if (offset + size_t(h_ - 1) * pitch + size_t(w_) * 4 > bytes_) return false;
@@ -147,8 +190,16 @@ class NvfbcCapture {
     return true;
   }
 
-  void close() {
-    if (buf_) { cudaFree(buf_); buf_ = nullptr; }
+  void close() noexcept {
+    // Free allocations under the session context before releasing its owner.
+    if (buf_ && ctx_) {
+      if (cuCtxPushCurrent(ctx_) == CUDA_SUCCESS) {
+        cudaFree(buf_);
+        CUcontext popped = nullptr;
+        cuCtxPopCurrent(&popped);
+      }
+      buf_ = nullptr;
+    }
     if (fbc_) { fbc_->NvFBCCudaRelease(); fbc_ = nullptr; }
     ctx_ = nullptr;
   }

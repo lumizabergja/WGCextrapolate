@@ -95,14 +95,15 @@ class Engine {
 
   void captureLoop() {
     NvfbcCapture fbc;
+    CaptureContextScope captureBinding;
     cudaStream_t st = nullptr;
     uint32_t* dHash = nullptr; uint32_t* hHash = nullptr;
     try {
       CU_CHECK(cuInit(0));
       std::string e;
       if (!fbc.open(cfg_.pid, cfg_.outputId, w_, h_, e)) throw std::runtime_error(e);
+      captureBinding.push(fbc.context());
       captureContext_ = fbc.context();
-      CU_CHECK(cuCtxSetCurrent(captureContext_));
       CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
       CUDA_CHECK(cudaMalloc(&dHash, 4));
       CUDA_CHECK(cudaMallocHost(&hHash, 4));
@@ -129,24 +130,29 @@ class Engine {
     // its CUDA and Vulkan resources. No GPU allocation is freed on the UI thread.
     while (!renDone_) Sleep(1);
     if (captureContext_) {
-      cuCtxSetCurrent(captureContext_);
       if (st) cudaStreamSynchronize(st);
       if (hHash) cudaFreeHost(hHash);
       if (dHash) cudaFree(dHash);
       for (auto& p : slot_) { if (p) { cudaFree(p); p = nullptr; } }
       if (st) cudaStreamDestroy(st);
     }
+    captureBinding.reset();
     fbc.close();
   }
   void renderLoop() {
     try {
       while (running_ && !capReady_) Sleep(1);
       if (!running_) return;
-      CU_CHECK(cuCtxSetCurrent(captureContext_));
+      CaptureContextScope renderBinding;
+      renderBinding.push(captureContext_);
       CUdevice device = 0;
       CU_CHECK(cuCtxGetDevice(&device));
-      cudaStream_t rs;
-      CUDA_CHECK(cudaStreamCreateWithFlags(&rs, cudaStreamNonBlocking));
+      struct RenderStream {
+        cudaStream_t handle = nullptr;
+        ~RenderStream() { if (handle) { cudaStreamSynchronize(handle); cudaStreamDestroy(handle); } }
+      } stream;
+      CUDA_CHECK(cudaStreamCreateWithFlags(&stream.handle, cudaStreamNonBlocking));
+      cudaStream_t rs = stream.handle;
       cudaDeviceProp prop;
       CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
       const size_t pitch = size_t(w_) * 4;
@@ -235,7 +241,7 @@ class Engine {
       }
       running_ = false;
       SetEvent(evt_);
-      cudaStreamDestroy(rs);
+      CUDA_CHECK(cudaStreamSynchronize(rs));
     } catch (const std::exception& ex) { fail(std::string("render: ") + ex.what()); }
   }
 

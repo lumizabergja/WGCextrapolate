@@ -7,3 +7,5 @@ The Windows NvFBC interface headers used by CI are obtained at the pinned Tai7sy
 This build requests a CUDA PID session using the PID selection layout from the older project, without an opaque compatibility/authorization payload. The extension is undocumented in the public headers and driver acceptance is unverified. PID-sized buffers are used directly; larger buffers are cropped by GPU address offset. There is no alternate capture backend. All pixel transfers stay in GPU memory; the original duplicate-frame checksum uses a small CPU readback. Overlay exclusion is requested through Windows but whether NvFBC honors it must be tested. If the capture contains the overlay, stop the app.
 
 Compilation and live GPU validation are separate milestones. CI is not a GPU test.
+
+This revision adds the older backend's PID-aware status request (192-byte status extension) and scoped CUDA context push/pop on setup, capture and render threads. The session-owned context is not destroyed by the application. No undocumented authorization payload is supplied; CreateEx error -5 can still occur. No Direct3D initialization or ReShade dependency was introduced.
