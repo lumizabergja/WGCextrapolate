@@ -100,7 +100,7 @@ class Engine {
     try {
       CU_CHECK(cuInit(0));
       std::string e;
-      if (!fbc.open(cfg_.outputId, w_, h_, e)) throw std::runtime_error(e);
+      if (!fbc.open(cfg_.pid, cfg_.outputId, w_, h_, e)) throw std::runtime_error(e);
       captureContext_ = fbc.context();
       CU_CHECK(cuCtxSetCurrent(captureContext_));
       CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
