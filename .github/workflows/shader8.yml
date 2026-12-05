@@ -24,6 +24,10 @@ jobs:
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
           fxc /nologo /T ps_5_0 /E PS /Fo ps.cso Prediction.hlsl
           if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          cl /nologo /EHsc /std:c++17 /DNOMINMAX test-motion.cpp /link d3d11.lib d3dcompiler.lib
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          ./test-motion.exe
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
           ./fg/Build-V117.ps1
       - uses: actions/upload-artifact@v4
         with:
