@@ -120,7 +120,7 @@ def bridge(s):
     s='#include "jf_gray_extent.h"\n'+s
     s=sub(s,'if (nvofGrid!=4) throw std::runtime_error("FG requires NvOFA 4x4 FAST.");',
       'if (nvofGrid!=2) throw std::runtime_error("JustFlow FG requires NvOFA 2x2 FAST.");')
-    s=sub(s,"rw=(UINT(capture.Width)/2+nvofGrid-1)/nvofGrid;rh=(capture.Height/2+nvofGrid-1)/nvofGrid;",
+    s=sub(s,"rw=(UINT(capture.Width)/2+nvofGrid-1)/nvofGrid;rh=(UINT(capture.Height)/2+nvofGrid-1)/nvofGrid;",
       "rw=(jf::GrayW(UINT(capture.Width))+nvofGrid-1)/nvofGrid;rh=(jf::GrayH(capture.Height)+nvofGrid-1)/nvofGrid;")
     return s
 edit("dlss_bridge.cpp",bridge)
