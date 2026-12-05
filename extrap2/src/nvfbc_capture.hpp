@@ -1,7 +1,37 @@
 #pragma once
 #include "common.hpp"
-#include "NvFBCLibrary.h"
+#include "NvFBC/nvFBC.h"
 #include "NvFBC/nvFBCCuda.h"
+#include <type_traits>
+
+static_assert(NVFBC_DLL_VERSION == 0x70, "Expected Windows NvFBC 7.x API");
+static_assert(NVFBC_SHARED_CUDA == 0x1007, "Expected CUDA v3 interface ID");
+static_assert(std::is_same_v<NvFBCCuda, INvFBCCuda_v3>, "Expected CUDA v3 ABI");
+
+// Load only the documented entry points from the installed system driver.
+// No private data, driver modifications or automatic enable operation.
+class NvfbcSystemLibrary {
+ public:
+  ~NvfbcSystemLibrary() { close(); }
+  bool load() {
+    close();
+    module_ = LoadLibraryExW(L"NvFBC64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!module_) return false;
+    create_ = reinterpret_cast<NvFBC_CreateFunctionExType>(GetProcAddress(module_, "NvFBC_CreateEx"));
+    if (!create_) { close(); return false; }
+    return true;
+  }
+  NVFBCRESULT createEx(NvFBCCreateParams* params) {
+    return create_ ? create_(params) : NVFBC_ERROR_INVALID_CALL;
+  }
+  void close() {
+    create_ = nullptr;
+    if (module_) { FreeLibrary(module_); module_ = nullptr; }
+  }
+ private:
+  HMODULE module_ = nullptr;
+  NvFBC_CreateFunctionExType create_ = nullptr;
+};
 
 class NvfbcCapture {
  public:
@@ -31,6 +61,8 @@ class NvfbcCapture {
     fbc_ = static_cast<NvFBCCuda*>(cp.pNvFBC);
     NVFBC_CUDA_SETUP_PARAMS sp{};
     sp.dwVersion = NVFBC_CUDA_SETUP_PARAMS_VER;
+    sp.eFormat = NVFBC_TOCUDA_ARGB;
+    sp.bHDRRequest = 0;
     result = fbc_->NvFBCCudaSetup(&sp);
     if (result != NVFBC_SUCCESS) {
       err = "NvFBCCudaSetup failed: " + std::to_string((int)result); return false;
@@ -55,7 +87,12 @@ class NvfbcCapture {
     gp.dwWaitTime = 100;
     gp.pCUDADeviceBuffer = buf_;
     gp.pNvFBCFrameGrabInfo = &info;
-    if (fbc_->NvFBCCudaGrabFrame(&gp) != NVFBC_SUCCESS) return false;
+    auto result = fbc_->NvFBCCudaGrabFrame(&gp);
+    if (result == NVFBC_ERROR_PROTECTED_CONTENT || info.bProtectedContent)
+      throw std::runtime_error("NvFBC reported protected content; capture stopped");
+    if (result != NVFBC_SUCCESS || info.bMustRecreate) {
+      throw std::runtime_error("NvFBC CUDA GrabFrame failed or session invalidated: " + std::to_string((int)result));
+    }
     // This header exposes full-display ARGB CUDA capture. Crop in GPU address space.
     if (cropX < 0 || cropY < 0 || size_t(cropX) + w_ > info.dwWidth ||
         size_t(cropY) + h_ > info.dwHeight) return false;
@@ -72,7 +109,7 @@ class NvfbcCapture {
   }
 
  private:
-  NvFBCLibrary lib_;
+  NvfbcSystemLibrary lib_;
   NvFBCCuda* fbc_ = nullptr;
   void* buf_ = nullptr;
   size_t bytes_ = 0;

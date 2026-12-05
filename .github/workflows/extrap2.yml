@@ -20,10 +20,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $dir = Join-Path $env:RUNNER_TEMP 'nvfbc-headers'
           New-Item -ItemType Directory -Force "$dir/NvFBC" | Out-Null
-          $base = 'https://raw.githubusercontent.com/joelngwt/CloudyNvCapture/aa5a108d7905021c6570aac13e7798e4ede7a4c7'
-          Invoke-WebRequest "$base/inc/NvFBC/nvFBC.h" -OutFile "$dir/NvFBC/nvFBC.h"
-          Invoke-WebRequest "$base/inc/NvFBC/nvFBCCuda.h" -OutFile "$dir/NvFBC/nvFBCCuda.h"
-          Invoke-WebRequest "$base/samples/Util/NvFBCLibrary.h" -OutFile "$dir/NvFBCLibrary.h"
+          $base = 'https://raw.githubusercontent.com/Tai7sy/NvFBC_Capture/eb868ba3b00b5b4732a9cf42549ae3382891b986'
+          Invoke-WebRequest "$base/NvFBC/inc/NvFBC/nvFBC.h" -OutFile "$dir/NvFBC/nvFBC.h"
+          Invoke-WebRequest "$base/NvFBC/inc/NvFBC/nvFBCCuda.h" -OutFile "$dir/NvFBC/nvFBCCuda.h"
+          if (!(Select-String -Path "$dir/NvFBC/nvFBC.h" -Pattern '#define\s+NVFBC_DLL_VERSION\s+0x70\b' -Quiet)) { throw "Expected NvFBC API 0x70" }
+          if (!(Select-String -Path "$dir/NvFBC/nvFBCCuda.h" -Pattern 'class\s+INvFBCCuda_v3\b' -Quiet)) { throw "Expected CUDA interface v3" }
+          Get-FileHash "$dir/NvFBC/*.h" -Algorithm SHA256 | Format-Table -AutoSize
           "NVFBC_INC=$dir" >> $env:GITHUB_ENV
           git clone --depth 1 https://github.com/NVIDIA/NVIDIAOpticalFlowSDK.git "$env:RUNNER_TEMP/optical-flow-sdk"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
