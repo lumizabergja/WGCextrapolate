@@ -1,0 +1,44 @@
+name: FG Native Vulkan LateWarp Creation Windows x64
+on:
+  push:
+    branches: [fg-fresh-vulkan-core]
+    paths: ['latewarp-create/**', '.github/workflows/latewarp-create.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch official SDK sources
+        shell: pwsh
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/NVIDIA/DLSS.git ngx-sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ngx-sdk sparse-checkout set include lib/Windows_x86_64/x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git vk-headers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C ngx-sdk rev-parse HEAD
+          git -C vk-headers rev-parse HEAD
+      - name: Configure and compile
+        shell: pwsh
+        run: |
+          cmake -S latewarp-create -B ngx-build -A x64 "-DNGX_ROOT=$PWD/ngx-sdk" "-DVK_HEADERS=$PWD/vk-headers"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build ngx-build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ngx-package | Out-Null
+          Copy-Item ngx-build/Release/fg_latewarp_create.exe,latewarp-create/README.md ngx-package/
+          git -C ngx-sdk rev-parse HEAD | Set-Content ngx-package/NGX-SDK-COMMIT.txt
+          git -C vk-headers rev-parse HEAD | Set-Content ngx-package/VULKAN-HEADERS-COMMIT.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Vulkan-Native-LateWarp-Create-Windows-x64
+          path: ngx-package/
+          if-no-files-found: error
