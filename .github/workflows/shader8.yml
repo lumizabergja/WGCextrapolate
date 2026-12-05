@@ -1,0 +1,32 @@
+name: FG Shader 8x8
+on:
+  push:
+    branches: [fg-hq-shader-motion-8x8]
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Build presenter and validate embedded shader profiles
+        shell: powershell
+        run: |
+          Expand-Archive FG-RTX5060Ti-V133-Source.zip fg
+          python apply-ultralite.py
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python apply-reflex2.py
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          python integrate-motion.py
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          fxc /nologo /T cs_5_0 /E Estimate /Fo motion.cso Motion8.hlsl
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          fxc /nologo /T vs_5_0 /E VS /Fo vs.cso Prediction.hlsl
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          fxc /nologo /T ps_5_0 /E PS /Fo ps.cso Prediction.hlsl
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          ./fg/Build-V117.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Shader8-executable
+          path: fg/bin/FG.exe
+          if-no-files-found: error
