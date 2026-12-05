@@ -1,0 +1,33 @@
+name: FG DraFG Vulkan Device Bridge Windows x64
+on:
+  push:
+    branches: [fg-fresh-vulkan-core]
+    paths: ['drafg-layer/**', '.github/workflows/drafg-device-bridge.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get Vulkan headers
+        run: |
+          git clone --depth 1 --branch v1.3.296 https://github.com/KhronosGroup/Vulkan-Headers.git vk-headers
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Compile explicit Vulkan layer
+        run: |
+          cmake -S drafg-layer -B layer-build -A x64 "-DVK_HEADERS=$PWD/vk-headers"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build layer-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Package development DLL
+        run: |
+          New-Item -ItemType Directory -Force layer-package | Out-Null
+          Copy-Item layer-build/Release/FG-LateWarp-Vulkan.dll,drafg-layer/VkLayer_FG_drafg_device_bridge.json,drafg-layer/README.md layer-package/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-DraFG-Vulkan-Device-Bridge-DEVELOPMENT
+          path: layer-package/
+          if-no-files-found: error
