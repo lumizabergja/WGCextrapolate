@@ -59,11 +59,25 @@ public:
         wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);const auto dir=std::filesystem::path(path).parent_path();
         log_.open(dir/"FG-Predictive-DLSSG.log",std::ios::trunc);
         log_<<"Direct NGX predictive endpoint experiment. Native "<<w_<<"x"<<h_<<"; Preset C requested; previous and latest REAL inputs only; out-of-range future index; no fallback."<<std::endl;
+        const auto featureDll=dir/L"nvngx_dlssg.dll";
+        if(!std::filesystem::is_regular_file(featureDll))throw std::runtime_error("Missing nvngx_dlssg.dll beside FG.exe; extract the complete Preset C package.");
+        const wchar_t* paths[]={dir.c_str()};
         NVSDK_NGX_FeatureCommonInfo info{};
+        info.PathListInfo.Path=paths;info.PathListInfo.Length=1;
+        info.LoggingInfo.MinimumLoggingLevel=NVSDK_NGX_LOGGING_LEVEL_VERBOSE;
         check(NVSDK_NGX_D3D12_Init_with_ProjectID("a0541640-251a-4b50-9d83-f78725f3c647",NVSDK_NGX_ENGINE_TYPE_CUSTOM,"TemporalIndexProbe",dir.c_str(),dev_.Get(),&info),"NGX init",true);initialized_=true;
         check(NVSDK_NGX_D3D12_GetCapabilityParameters(&params_),"capability parameters",true);
         int available=0;check(params_->Get(NVSDK_NGX_Parameter_FrameGeneration_Available,&available),"FG availability",true);
-        if(!available)throw std::runtime_error("Native DLSS-G is not available; no fallback.");
+        if(!available){
+            unsigned int initResult=0,needsDriver=0,major=0,minor=0;
+            const auto resultQuery=params_->Get("FrameGeneration.FeatureInitResult",&initResult);
+            params_->Get("FrameGeneration.NeedsUpdatedDriver",&needsDriver);
+            params_->Get("FrameGeneration.MinDriverVersionMajor",&major);
+            params_->Get("FrameGeneration.MinDriverVersionMinor",&minor);
+            std::ostringstream detail;
+            detail<<"Native DLSS-G unavailable: FeatureInitResult=0x"<<std::hex<<initResult<<" (query=0x"<<unsigned(resultQuery)<<")"<<std::dec<<", needsDriver="<<needsDriver<<", minDriver="<<major<<"."<<minor<<"; no fallback.";
+            log_<<detail.str()<<std::endl;throw std::runtime_error(detail.str());
+        }
         HR(dev_->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&fence_)),"Predictive NGX fence");
         event_=CreateEventW(nullptr,FALSE,FALSE,nullptr);if(!event_)throw std::runtime_error("Predictive NGX event failed");
         ComPtr<ID3D12CommandAllocator> a;ComPtr<ID3D12GraphicsCommandList> l;
