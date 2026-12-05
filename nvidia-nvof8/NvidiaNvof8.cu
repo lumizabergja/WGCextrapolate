@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <vector>
@@ -54,7 +55,7 @@ class NvidiaNvof8 {
 public:
  std::string error;
  ~NvidiaNvof8(){context_.reset();if(input_)cudaFree(input_);if(output_)cudaFree(output_);}
- bool init(const char* path,int mw,int mh){
+ bool init(const wchar_t* path,int mw,int mh){
   auto fail=[&](const char* msg){error=std::string(msg)+" | "+log_.last;return false;};
   if(runtime_)return fail("Use a fresh adapter");
   if(!path||mw<256||mh<256||mw>1920||mh>1088||mw%64||mh%64)return fail("Invalid model profile");
@@ -62,7 +63,7 @@ public:
   if(!initLibNvInferPlugins(&log_,""))return fail("TensorRT plugins unavailable");
   runtime_.reset(nvinfer1::createInferRuntime(log_));if(!runtime_)return fail("TensorRT runtime failed");
   runtime_->setEngineHostCodeAllowed(false);
-  std::ifstream f(path,std::ios::binary|std::ios::ate);if(!f||f.tellg()<=0)return fail("Official NVIDIA engine missing");
+  std::ifstream f(std::filesystem::path(path),std::ios::binary|std::ios::ate);if(!f||f.tellg()<=0)return fail("Official NVIDIA engine missing");
   auto n=static_cast<size_t>(f.tellg());std::vector<char> bytes(n);f.seekg(0);
   if(!f.read(bytes.data(),static_cast<std::streamsize>(n)))return fail("Engine read failed");
   engine_.reset(runtime_->deserializeCudaEngine(bytes.data(),bytes.size()));
@@ -102,7 +103,7 @@ public:
 // Caller must provide the same current CUDA context and ordered stream; drain before destruction.
 // Engine must be official NVIDIA NVOF 1.0. Model-specific trusted plugins must be registered beforehand.
 EXPORT fg::NvidiaNvof8* fg_nvof8_create(){try{return new fg::NvidiaNvof8();}catch(...){return nullptr;}}
-EXPORT int fg_nvof8_init(fg::NvidiaNvof8* p,const char* path,int w,int h){try{return p&&p->init(path,w,h);}catch(...){return 0;}}
+EXPORT int fg_nvof8_init(fg::NvidiaNvof8* p,const wchar_t* path,int w,int h){try{return p&&p->init(path,w,h);}catch(...){return 0;}}
 EXPORT int fg_nvof8_enqueue(fg::NvidiaNvof8* p,const void* a,size_t ap,const void* b,size_t bp,int w,int h,void* grid,size_t pitch,cudaStream_t stream){try{return p&&p->enqueue(a,ap,b,bp,w,h,grid,pitch,stream);}catch(...){return 0;}}
 EXPORT const char* fg_nvof8_error(fg::NvidiaNvof8* p){return p?p->error.c_str():"Null adapter";}
 EXPORT void fg_nvof8_destroy(fg::NvidiaNvof8* p){delete p;}
