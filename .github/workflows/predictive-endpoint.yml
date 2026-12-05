@@ -11,7 +11,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 25
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: Restore verified source and integrate
@@ -37,13 +37,27 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force artifacts,artifacts/D3D12 | Out-Null
           Copy-Item fg/bin/* artifacts/ -Recurse -Force
-          # Preserve app-local signed runtime components, when the original build provides them.
-          $names = @('sl.interposer.dll','sl.common.dll','sl.pcl.dll','sl.reflex.dll','nvngx.dll')
-          $missing = @($names | Where-Object { !(Test-Path (Join-Path 'artifacts' $_)) })
-          if ($missing.Count) {
-            Write-Warning "Missing runtime files: $($missing -join ', '); package is an update for the original FG runtime folder."
-          }
-          "Experimental native future indices; no runtime GPU validation. Requires compatible signed NVIDIA DLSS-G runtime with Preset C support. Missing app-local components: $($missing -join ', ')." | Set-Content artifacts/BUILD-STATUS.txt
+          # Use NVIDIA's official release package, never patched model binaries.
+          $runtimeZip = Join-Path $PWD 'streamline-runtime.zip'
+          & curl.exe --fail --location --silent --show-error --retry 2 --connect-timeout 20 --max-time 240 --output $runtimeZip 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
+          if ($LASTEXITCODE) { throw 'Official NVIDIA runtime download failed' }
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [IO.Compression.ZipFile]::OpenRead($runtimeZip)
+          try {
+            foreach ($name in @('nvngx_dlssg.dll','sl.interposer.dll','sl.common.dll','sl.pcl.dll','sl.reflex.dll')) {
+              $entries = @($archive.Entries | Where-Object { $_.Name -ieq $name -and $_.FullName -match '(^|/)bin/x64/[^/]+$' })
+              if ($entries.Count -ne 1) { throw "Production x64 runtime entry not unique: $name ($($entries.Count))" }
+              $dest = Join-Path (Join-Path $PWD 'artifacts') $name
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0],$dest,$true)
+              $sig = Get-AuthenticodeSignature $dest
+              if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw "Invalid NVIDIA signature: $name ($($sig.Status))" }
+              $v = (Get-Item $dest).VersionInfo.FileVersion
+              Write-Host "$name version=$v signature=Valid"
+              if ($name -eq 'nvngx_dlssg.dll' -and $v -notmatch '^310\.9\.16(\.|$)') { throw "Unexpected DLSS-G version: $v" }
+            }
+          } finally { $archive.Dispose() }
+          "Experimental native future indices; no GPU validation. Includes official NVIDIA-signed Streamline 2.14.16 and DLSS-G 310.9.16. NGX driver core supplied by installed NVIDIA driver." | Set-Content artifacts/BUILD-STATUS.txt
+          Copy-Item fg/FrameWarp.ini artifacts/FrameWarp.ini -Force
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll artifacts/D3D12
           Copy-Item fg/FrameWarp.ini artifacts/Source-FrameWarp.ini
           Compress-Archive -Path fg/source,fg/build-v64.cmd,fg/Build-V117.ps1,fg/FrameWarp.ini -DestinationPath artifacts/FG-PresetC-Native-Future-Source.zip -Force
