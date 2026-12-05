@@ -1,0 +1,60 @@
+name: FG NVIDIA NVOF 8x8 full integration
+on:
+  push:
+    branches: [fg-nvidia-nvof8-full]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '12.9.1'
+          method: network
+          sub-packages: '["nvcc","cudart","thrust","visual_studio_integration"]'
+      - name: Restore NVIDIA TensorRT 10.13 SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          curl.exe --fail --location --retry 2 --connect-timeout 30 --max-time 1200 --output trt.zip 'https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/10.13.0/zip/TensorRT-10.13.0.35.Windows.win10.cuda-12.9.zip'
+          if ($LASTEXITCODE -ne 0) { throw 'TensorRT download failed' }
+          7z.exe x -y -otrtsdk trt.zip
+          if ($LASTEXITCODE -ne 0) { throw 'TensorRT extraction failed' }
+          $trt = (Get-ChildItem trtsdk -Directory | Where-Object { Test-Path "$($_.FullName)\include\NvInfer.h" } | Select-Object -First 1).FullName
+          if (!$trt) { throw 'TensorRT SDK missing' }
+          "TRT_ROOT=$trt" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+      - name: Compile and link RTX 5060 Ti adapter
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
+          if (!$vs) { throw 'MSVC missing' }
+          $vcvars = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $nvcc = Join-Path $env:CUDA_PATH 'bin\nvcc.exe'
+          $infer = Get-ChildItem $env:TRT_ROOT -Recurse -File -Filter nvinfer_10.lib | Select-Object -First 1
+          $plugin = Get-ChildItem $env:TRT_ROOT -Recurse -File -Filter nvinfer_plugin_10.lib | Select-Object -First 1
+          if (!$infer -or !$plugin -or !(Test-Path $nvcc)) { throw 'CUDA or TensorRT import libraries missing' }
+          New-Item -ItemType Directory -Force artifacts | Out-Null
+          @(
+            '@echo off',
+            ('call "'+$vcvars+'" || exit /b 1'),
+            ('"'+$nvcc+'" -std=c++17 -O3 -arch=sm_120 --shared -Xcompiler /EHsc -I"'+$env:TRT_ROOT+'\include" nvidia-nvof8\NvidiaNvof8.cu "'+$infer.FullName+'" "'+$plugin.FullName+'" -o artifacts\FG-NVIDIA-NVOF8.dll || exit /b 1'),
+            'dumpbin /exports artifacts\FG-NVIDIA-NVOF8.dll || exit /b 1'
+          ) | Set-Content -Encoding ascii build-nvof8.cmd
+          cmd.exe /d /c build-nvof8.cmd
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path artifacts\FG-NVIDIA-NVOF8.dll)) { throw 'Adapter compile/link failed' }
+          'Standalone adapter only; FG.exe not integrated; NVIDIA model and compatible Windows plugins required; no GPU inference validation.' | Set-Content artifacts\BUILD-STATUS.txt
+          Copy-Item nvidia-nvof8\NvidiaNvof8.cu artifacts
+      - name: Compile full integrated FG.exe and package
+        shell: powershell
+        run: .\build-nvidia-nvof8-full.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-NVIDIA-NVOF8-Integrated-Windows-x64
+          path: artifacts/
+          if-no-files-found: error
