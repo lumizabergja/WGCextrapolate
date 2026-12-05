@@ -50,7 +50,7 @@ class NativePredictiveEndpoint {
         o.cameraUp[1]=1;o.cameraRight[0]=1;o.cameraFwd[2]=1;o.cameraNear=.1f;o.cameraFar=100.f;o.cameraFOV=1.f;o.cameraAspectRatio=float(w_)/h_;o.orthoProjection=true;o.cameraMotionIncluded=true;o.motionVectorsDilated=true;
         o.mvecScale[0]=1.f/w_;o.mvecScale[1]=1.f/h_;o.mvecsSubrectSize={w_,h_};o.depthSubrectSize={w_,h_};o.backbufferSubrectSize={w_,h_};o.outputInterpSubrectSize={w_,h_};o.multiFrameCount=5;o.multiFrameIndex=temporalIndex;o.reset=reset;
         params_->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID,(unsigned long long)++frameId_);
-        check(NGX_D3D12_EVALUATE_DLSSG(l,feature_,params_,&e,&o),reset?"prime previous real":"evaluate native future index",generated_<2);
+        check(NGX_D3D12_EVALUATE_DLSSG(l,feature_,params_,&e,&o),reset?"prime previous real":"evaluate native zero-motion interpolation",generated_<2);
     }
 public:
     ~NativePredictiveEndpoint(){Shutdown();}
@@ -58,7 +58,7 @@ public:
         dev_=dev;queue_=queue;w_=w;h_=h;
         wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);const auto dir=std::filesystem::path(path).parent_path();
         log_.open(dir/"FG-Predictive-DLSSG.log",std::ios::trunc);
-        log_<<"Direct NGX predictive endpoint experiment. Native "<<w_<<"x"<<h_<<"; Preset C requested; previous and latest REAL inputs only; out-of-range future index; no fallback."<<std::endl;
+        log_<<"Direct NGX zero-motion interpolation diagnostic. Native "<<w_<<"x"<<h_<<"; Preset C requested; previous and latest REAL inputs only; valid index; zero motion vectors; NOT extrapolation; no fallback."<<std::endl;
         const auto featureDll=dir/L"nvngx_dlssg.dll";
         if(!std::filesystem::is_regular_file(featureDll))throw std::runtime_error("Missing nvngx_dlssg.dll beside FG.exe; extract the complete Preset C package.");
         const wchar_t* paths[]={dir.c_str()};
@@ -105,7 +105,7 @@ cbuffer C:register(b0){uint w;uint h;uint fw;uint fh;float horizon;};
  if(tid.x>=w||tid.y>=h)return;uint2 p=tid.xy;float2 uv=(float2(p)+.5)/float2(w,h);
  uint2 c=min(uint2(uv*float2(fw,fh)),uint2(fw-1,fh-1));
  realOut[p]=previous.Load(int3(p,0));futureOut[p]=latest.Load(int3(p,0));
- mv[p]=flow.Load(int3(c,0));zeroMv[p]=0;depth[p]=.5;
+ mv[p]=0;zeroMv[p]=0;depth[p]=.5;
 }
 )HLSL";
         auto cb=compile(cs,"CS","cs_5_0");D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};cd.pRootSignature=computeRoot_.Get();cd.CS={cb->GetBufferPointer(),cb->GetBufferSize()};HR(dev_->CreateComputePipelineState(&cd,IID_PPV_ARGS(&compute_)),"Predictive NGX compute PSO");
@@ -125,7 +125,7 @@ float4 PS(float4 p:SV_Position):SV_Target{return result.Load(int3(int2(p.xy),0))
         if(endpoint->GetDesc().Width!=w_||endpoint->GetDesc().Height!=h_||endpoint->GetDesc().Format!=DXGI_FORMAT_B8G8R8A8_UNORM)throw std::runtime_error("Predictive NGX requires native resolution BGRA swapchain; no fallback.");
         srv(previous,0);srv(latest,1);srv(flow,2);
         if(!std::isfinite(horizon) || horizon<=0.f)throw std::runtime_error("Invalid native future horizon");
-        const UINT temporalIndex=6u+static_cast<UINT>(std::clamp(std::lround(horizon*6.f),1l,5l));
+        const UINT temporalIndex=static_cast<UINT>(std::clamp(std::lround(horizon*6.f),1l,5l));
         for(auto* t:{real_.Get(),future_.Get(),mv_.Get(),zeroMv_.Get(),depth_.Get()})Transition(l,t,Read,UAV);
         ID3D12DescriptorHeap* heaps[]={heap_.Get()};l->SetDescriptorHeaps(1,heaps);l->SetComputeRootSignature(computeRoot_.Get());l->SetPipelineState(compute_.Get());l->SetComputeRootDescriptorTable(0,gpu(0));
         struct {UINT w,h,fw,fh;float horizon;} constants{w_,h_,fw,fh,horizon};l->SetComputeRoot32BitConstants(1,5,&constants,0);l->Dispatch((w_+7)/8,(h_+7)/8,1);
@@ -135,14 +135,14 @@ float4 PS(float4 p:SV_Position):SV_Target{return result.Load(int3(int2(p.xy),0))
         submitAndReset(l,a);
         l->SetDescriptorHeaps(1,heaps);const float sentinel[]={1,0,1,1};l->ClearUnorderedAccessViewFloat(gpu(9),cpu(9),out_.Get(),sentinel,0,nullptr);
         D3D12_RESOURCE_BARRIER ub{};ub.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;ub.UAV.pResource=out_.Get();l->ResourceBarrier(1,&ub);
-        log_<<"Requesting future index="<<temporalIndex<<" count=5 (unsupported; no fallback)"<<std::endl;
-        evaluate(l,future_.Get(),mv_.Get(),out_.Get(),false,temporalIndex);
+        log_<<"Requesting interpolation index="<<temporalIndex<<" count=5 (zero motion input; interpolation diagnostic)"<<std::endl;
+        evaluate(l,future_.Get(),zeroMv_.Get(),out_.Get(),false,temporalIndex);
         Transition(l,out_.Get(),UAV,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
         Transition(l,endpoint,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_RENDER_TARGET);
         l->SetDescriptorHeaps(1,heaps);l->SetGraphicsRootSignature(drawRoot_.Get());l->SetPipelineState(draw_.Get());l->SetGraphicsRootDescriptorTable(0,gpu(8));
         D3D12_VIEWPORT vp{0,0,float(w_),float(h_),0,1};D3D12_RECT sc{0,0,LONG(w_),LONG(h_)};l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&sc);l->OMSetRenderTargets(1,&rtv,FALSE,nullptr);l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);l->DrawInstanced(3,1,0,0);
         Transition(l,endpoint,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COMMON);Transition(l,out_.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,UAV);
-        ++generated_;if(generated_<=4||generated_%64==0)log_<<"recorded_native_generated="<<generated_<<" requested_future_index="<<temporalIndex<<" requested_t="<<float(temporalIndex)/6.f<<" (API success is not proof of prediction)"<<std::endl;
+        ++generated_;if(generated_<=4||generated_%64==0)log_<<"recorded_native_generated="<<generated_<<" requested_interpolation_index="<<temporalIndex<<" requested_t="<<float(temporalIndex)/6.f<<" (interpolation, not prediction)"<<std::endl;
     }
     void Shutdown() noexcept {
         if(feature_){NVSDK_NGX_D3D12_ReleaseFeature(feature_);feature_=nullptr;}

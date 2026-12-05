@@ -1,7 +1,7 @@
-name: FG Preset C native future (experimental)
+name: FG Native Motion baseline (interpolation diagnostic)
 on:
   push:
-    branches: [fg-dlssg-preset-c-native-future]
+    branches: [fg-dlssg-native-motion-baseline]
   pull_request:
     branches: [main]
     paths: ['predictive-endpoint/**']
@@ -57,13 +57,13 @@ jobs:
               if ($name -eq 'nvngx_dlssg.dll' -and $v -notmatch '^310\.9\.16(\.|$)') { throw "Unexpected DLSS-G version: $v" }
             }
           } finally { $archive.Dispose() }
-          "Experimental native future indices; no GPU validation. Includes official NVIDIA-signed Streamline 2.14.16 and DLSS-G 310.9.16. NGX driver core supplied by installed NVIDIA driver." | Set-Content artifacts/BUILD-STATUS.txt
+          "Native zero-motion interpolation diagnostic; NOT extrapolation. Upstream optical flow pipeline remains unchanged. No GPU validation. Includes official NVIDIA-signed Streamline 2.14.16 and DLSS-G 310.9.16. NGX driver core supplied by installed NVIDIA driver." | Set-Content artifacts/BUILD-STATUS.txt
           Copy-Item fg/FrameWarp.ini artifacts/FrameWarp.ini -Force
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll artifacts/D3D12
           Copy-Item fg/FrameWarp.ini artifacts/Source-FrameWarp.ini
-          Compress-Archive -Path fg/source,fg/build-v64.cmd,fg/Build-V117.ps1,fg/FrameWarp.ini -DestinationPath artifacts/FG-PresetC-Native-Future-Source.zip -Force
+          Compress-Archive -Path fg/source,fg/build-v64.cmd,fg/Build-V117.ps1,fg/FrameWarp.ini -DestinationPath artifacts/FG-Native-Motion-Baseline-Source.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-PresetC-Native-Future-Windows-x64
+          name: FG-Native-Motion-Baseline-Windows-x64
           path: artifacts/
           if-no-files-found: error

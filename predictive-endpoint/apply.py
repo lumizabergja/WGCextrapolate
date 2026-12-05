@@ -53,7 +53,7 @@ def main(s):
     '''HR(d.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&d.v129SpecFence)),"V129 speculative fence");
              if(d.width!=d.sourceWidth || d.height!=d.sourceHeight)throw std::runtime_error("Predictive DLSS-G requires native_resolution_present=1 and a native-sized swapchain.");
              d.extrapolator.InitNativeFG(d.device.Get(),d.v129SpecQueue.Get());
-             gLog.Write(L"Preset C: experimental native future index; real history only; no fallback.");''')
+             gLog.Write(L"Native DLSS zero-motion interpolation diagnostic; NOT extrapolation; no fallback.");''')
     s=replace(s,'d.extrapolator.Draw(d.v129SpecList.Get(),d.rootSignature.Get(),d.v129Surface.Get(),specRtv,',
               'd.extrapolator.DrawNative(d.v129SpecList.Get(),d.v129SpecAllocator.Get(),d.rootSignature.Get(),d.v129Surface.Get(),specRtv,')
     s=replace(s,'''                    if(!newRealReady() && !nearReal(finalNow.QuadPart)) {
@@ -110,4 +110,4 @@ def build(s):
     s=replace(s,'windowsapp.lib ','windowsapp.lib shlwapi.lib version.lib advapi32.lib ')
     return s
 edit(fg/'build-v64.cmd',build)
-print('Applied experimental native Preset C future-index app integration; verified source anchors.')
+print('Applied native DLSS zero-motion interpolation diagnostic; verified source anchors.')
