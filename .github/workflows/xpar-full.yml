@@ -1,0 +1,67 @@
+name: XPAR full Windows x64
+on:
+  push:
+    branches: [xpar-full-windows-x64]
+    paths: ['.github/workflows/xpar-full.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['v2.4.0', 'v2.5.0']
+    steps:
+      - name: Clone upstream XPAR and NGX SDK
+        shell: pwsh
+        run: |
+          git clone --depth 1 --branch ${{ matrix.version }} --recurse-submodules https://github.com/xPoiler/Reshade-Asynchronous-Reprojection.git xpar
+          if ($LASTEXITCODE) { throw 'XPAR clone failed' }
+          Set-Location xpar
+          git rev-parse HEAD
+          git clone --depth 1 https://github.com/NVIDIA/DLSS third_party/DLSS
+          if ($LASTEXITCODE) { throw 'NGX SDK clone failed' }
+      - name: Configure
+        shell: pwsh
+        working-directory: xpar
+        run: |
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE) { throw 'Configure failed' }
+      - name: Build and package with upstream tests
+        shell: pwsh
+        working-directory: xpar
+        run: |
+          & ./tools/package.ps1
+          if ($LASTEXITCODE) { throw 'Upstream packaging failed' }
+          if (!(Get-ChildItem dist -Filter '*.zip')) { throw 'ZIP missing' }
+      - name: Prepare runtime instructions
+        shell: pwsh
+        working-directory: xpar
+        run: |
+          @'
+          Install ReShade 6.x with full add-on support from https://reshade.me/ for a supported offline game.
+          Install Microsoft Visual C++ x64 runtime: https://aka.ms/vs/17/release/vc_redist.x64.exe
+          Extract the FrameWarp ZIP, then run install.bat and select the game.
+          Optional NVIDIA Latewarp: supply your own licensed nvngx_latewarp.dll beside install.bat.
+          No ReShade binaries or NVIDIA Latewarp DLL are redistributed.
+          Enable HAGS and run the game borderless. Open ReShade Home > Add-ons > XPAR.
+          This is the original in-game add-on, not a standalone capture app. Avoid anti-cheat-protected multiplayer.
+          '@ | Set-Content dist/RUNTIME-SETUP.txt -Encoding UTF8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: XPAR-${{ matrix.version }}-Windows-x64
+          path: |
+            xpar/dist/*.zip
+            xpar/dist/*.sha256
+            xpar/dist/RUNTIME-SETUP.txt
+          if-no-files-found: error
+      - name: Upload test diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: XPAR-${{ matrix.version }}-test-logs
+          path: xpar/build/Testing/Temporary/*.log
+          if-no-files-found: ignore
