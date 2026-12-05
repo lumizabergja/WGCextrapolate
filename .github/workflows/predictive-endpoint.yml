@@ -51,7 +51,8 @@ jobs:
               [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0],$dest,$true)
               $sig = Get-AuthenticodeSignature $dest
               if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw "Invalid NVIDIA signature: $name ($($sig.Status))" }
-              $v = (Get-Item $dest).VersionInfo.FileVersion
+              $vi = (Get-Item $dest).VersionInfo
+              $v = '{0}.{1}.{2}.{3}' -f $vi.FileMajorPart,$vi.FileMinorPart,$vi.FileBuildPart,$vi.FilePrivatePart
               Write-Host "$name version=$v signature=Valid"
               if ($name -eq 'nvngx_dlssg.dll' -and $v -notmatch '^310\.9\.16(\.|$)') { throw "Unexpected DLSS-G version: $v" }
             }
