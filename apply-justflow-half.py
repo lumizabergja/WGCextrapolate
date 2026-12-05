@@ -160,7 +160,7 @@ def cuda(s):
 '''+s[b:]
     s=sub(s,"inParams.disableTemporalHints=contiguous?NV_OF_FALSE:NV_OF_TRUE;","inParams.disableTemporalHints=NV_OF_TRUE;")
     s=sub(s,"            if(cudaMotionModule_&&c.moduleUnload)c.moduleUnload(cudaMotionModule_);","            if(c.halfModule&&c.moduleUnload)c.moduleUnload(c.halfModule);\n            c.halfModule=c.halfFunction=nullptr;\n            if(cudaMotionModule_&&c.moduleUnload)c.moduleUnload(cudaMotionModule_);")
-    s=s.replace("native 100%, 4x4 FAST cost OFF","50% width and height, 4x4 FAST cost OFF")
+    s=s.replace("native 100%, 4x4 FAST cost OFF","50% width and height, 4x4 FAST cost OFF").replace("invalid native-100 input or context","invalid half-resolution input or context")
     return s
 edit("nvof_cuda_bridge.cpp",cuda)
 
@@ -174,6 +174,12 @@ edit("dlss_bridge.cpp",bridge)
 # half-size OFA cannot select the native alias route.
 def main(s):
     s=sub(s,"d.independentCudaHistory=gV107IndependentCudaHistory;","d.independentCudaHistory=true;")
+    s=sub(s,"if(gDLSS.MotionAnalysisWidth()!=width || gDLSS.MotionAnalysisHeight()!=height)",
+      "if(gDLSS.MotionAnalysisWidth()!=width/2 || gDLSS.MotionAnalysisHeight()!=height/2)")
+    s=sub(s,'throw std::runtime_error("V52 CUDA NvOFA input was not native 100%; no fallback.");',
+      'throw std::runtime_error("JustFlow Half4: CUDA NvOFA input was not 50% width and height; no fallback.");')
+    s=s.replace("native 100% only.","50% OFA input only; native output.")
+    s=s.replace("native 100% NvOFA.","half-resolution NvOFA.")
     return s
 edit("main.cpp",main)
 print("JustFlow half-resolution 4x4 patch applied")
