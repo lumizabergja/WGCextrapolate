@@ -44,7 +44,7 @@ class Engine {
     x_ = g.rect.left - g.monOrigin.x;
     y_ = g.rect.top - g.monOrigin.y;
     restartRequested = false; capReady_ = renReady_ = false; running_ = true;
-    latest_ = reading_ = -1; seq_ = 0;
+    latest_ = reading_ = -1; seq_ = 0; captureContext_ = nullptr;
     // Resize on the owning UI thread before Vulkan creates the surface.
     SetWindowPos(overlay_, HWND_TOPMOST, geo_.rect.left, geo_.rect.top, w_, h_, SWP_NOACTIVATE);
     capDone_ = renDone_ = false;
@@ -66,7 +66,6 @@ class Engine {
     requestStop();
     if (cap_.joinable()) cap_.join();
     if (ren_.joinable()) ren_.join();
-    for (auto& p : slot_) { if (p) { cudaFree(p); p = nullptr; } }
     if (overlay_) ShowWindow(overlay_, SW_HIDE);
   }
 
@@ -95,18 +94,19 @@ class Engine {
   void release() { std::lock_guard<std::mutex> g(mx_); reading_ = -1; }
 
   void captureLoop() {
+    NvfbcCapture fbc;
+    cudaStream_t st = nullptr;
+    uint32_t* dHash = nullptr; uint32_t* hHash = nullptr;
     try {
-      CUDA_CHECK(cudaSetDevice(0));
-      CUDA_CHECK(cudaFree(nullptr));
-      cudaStream_t st;
+      CU_CHECK(cuInit(0));
+      std::string e;
+      if (!fbc.open(cfg_.outputId, w_, h_, e)) throw std::runtime_error(e);
+      captureContext_ = fbc.context();
+      CU_CHECK(cuCtxSetCurrent(captureContext_));
       CUDA_CHECK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-      uint32_t* dHash = nullptr; uint32_t* hHash = nullptr;
       CUDA_CHECK(cudaMalloc(&dHash, 4));
       CUDA_CHECK(cudaMallocHost(&hHash, 4));
       for (auto& p : slot_) CUDA_CHECK(cudaMalloc(&p, size_t(w_) * 4 * h_));
-      NvfbcCapture fbc;
-      std::string e;
-      if (!fbc.open(cfg_.outputId, w_, h_, e)) throw std::runtime_error(e);
       capReady_ = true;
       uint32_t last = 0; bool have = false;
       while (running_) {
@@ -124,18 +124,31 @@ class Engine {
         CUDA_CHECK(cudaStreamSynchronize(st));
         publish(s, nowMs());
       }
-      fbc.close();
-      cudaFreeHost(hHash); cudaFree(dHash); cudaStreamDestroy(st);
     } catch (const std::exception& ex) { fail(std::string("capture: ") + ex.what()); }
+    // Keep the session and its context alive until the consumer has destroyed
+    // its CUDA and Vulkan resources. No GPU allocation is freed on the UI thread.
+    while (!renDone_) Sleep(1);
+    if (captureContext_) {
+      cuCtxSetCurrent(captureContext_);
+      if (st) cudaStreamSynchronize(st);
+      if (hHash) cudaFreeHost(hHash);
+      if (dHash) cudaFree(dHash);
+      for (auto& p : slot_) { if (p) { cudaFree(p); p = nullptr; } }
+      if (st) cudaStreamDestroy(st);
+    }
+    fbc.close();
   }
   void renderLoop() {
     try {
-      CUDA_CHECK(cudaSetDevice(0));
-      CUDA_CHECK(cudaFree(nullptr));
+      while (running_ && !capReady_) Sleep(1);
+      if (!running_) return;
+      CU_CHECK(cuCtxSetCurrent(captureContext_));
+      CUdevice device = 0;
+      CU_CHECK(cuCtxGetDevice(&device));
       cudaStream_t rs;
       CUDA_CHECK(cudaStreamCreateWithFlags(&rs, cudaStreamNonBlocking));
       cudaDeviceProp prop;
-      CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+      CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
       const size_t pitch = size_t(w_) * 4;
       DevBuf dCur, dGray;
       size_t grayPitch = 0;
@@ -232,6 +245,7 @@ class Engine {
   int w_ = 0, h_ = 0;
   std::atomic<int> x_{0}, y_{0};
   std::atomic<bool> running_{false}, capReady_{false}, renReady_{false};
+  CUcontext captureContext_ = nullptr;
   std::atomic<bool> capDone_{true}, renDone_{true};
   std::thread cap_, ren_;
   HANDLE evt_ = nullptr;

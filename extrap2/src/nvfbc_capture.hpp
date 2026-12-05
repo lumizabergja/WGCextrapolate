@@ -18,19 +18,25 @@ class NvfbcSystemLibrary {
     module_ = LoadLibraryExW(L"NvFBC64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!module_) return false;
     create_ = reinterpret_cast<NvFBC_CreateFunctionExType>(GetProcAddress(module_, "NvFBC_CreateEx"));
-    if (!create_) { close(); return false; }
+    status_ = reinterpret_cast<NvFBC_GetStatusExFunctionType>(GetProcAddress(module_, "NvFBC_GetStatusEx"));
+    if (!create_ || !status_) { close(); return false; }
     return true;
   }
   NVFBCRESULT createEx(NvFBCCreateParams* params) {
     return create_ ? create_(params) : NVFBC_ERROR_INVALID_CALL;
   }
+  NVFBCRESULT getStatus(NvFBCStatusEx* status) {
+    return status_ ? status_(status) : NVFBC_ERROR_INVALID_CALL;
+  }
   void close() {
+    status_ = nullptr;
     create_ = nullptr;
     if (module_) { FreeLibrary(module_); module_ = nullptr; }
   }
  private:
   HMODULE module_ = nullptr;
   NvFBC_CreateFunctionExType create_ = nullptr;
+  NvFBC_GetStatusExFunctionType status_ = nullptr;
 };
 
 class NvfbcCapture {
@@ -39,26 +45,35 @@ class NvfbcCapture {
 
   bool open(int outputId, int cropW, int cropH, std::string& err) {
     w_ = cropW; h_ = cropH;
-    CUcontext ctx = nullptr;
-    if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || !ctx) {
-      err = "No current CUDA context"; return false;
+    if (!lib_.load()) { err = "NvFBC64.dll or SDK exports could not be loaded"; return false; }
+    NvFBCStatusEx status{};
+    status.dwVersion = NVFBC_STATUS_VER;
+    status.dwAdapterIdx = static_cast<NvU32>(outputId);
+    auto result = lib_.getStatus(&status);
+    if (result != NVFBC_SUCCESS) {
+      err = "NvFBC GetStatusEx failed: " + std::to_string((int)result); return false;
     }
-    if (!lib_.load()) { err = "NvFBC64.dll could not be loaded"; return false; }
+    if (!status.bIsCapturePossible) {
+      err = "NvFBC capture unavailable on adapter " + std::to_string(outputId) +
+            " (reported API " + std::to_string(status.dwNvFBCVersion) + ")"; return false;
+    }
+    // Match the SDK sample's zero-initialized create request. Do not create a
+    // competing primary CUDA context or set output-only fields before CreateEx.
     NvFBCCreateParams cp{};
     cp.dwVersion = NVFBC_CREATE_PARAMS_VER;
     cp.dwInterfaceType = NVFBC_SHARED_CUDA;
-    cp.dwInterfaceVersion = NVFBC_DLL_VERSION;
     cp.dwAdapterIdx = static_cast<NvU32>(outputId);
-    cp.dwMaxDisplayWidth = static_cast<NvU32>(-1);
-    cp.dwMaxDisplayHeight = static_cast<NvU32>(-1);
-    // The Windows SDK requires a D3D9 device if cudaCtx is passed explicitly.
-    // Use the current CUDA context, as in its CUDA desktop capture sample.
-    auto result = lib_.createEx(&cp);
-    cuCtxSetCurrent(ctx);
+    result = lib_.createEx(&cp);
     if (result != NVFBC_SUCCESS || !cp.pNvFBC) {
-      err = "NvFBC CUDA CreateEx failed: " + std::to_string((int)result); return false;
+      err = "NvFBC CUDA CreateEx failed: " + std::to_string((int)result) +
+            " (adapter " + std::to_string(outputId) + ", capture possible=" +
+            std::to_string(status.bIsCapturePossible) + ", driver API=" +
+            std::to_string(status.dwNvFBCVersion) + ")"; return false;
     }
     fbc_ = static_cast<NvFBCCuda*>(cp.pNvFBC);
+    if (cuCtxGetCurrent(&ctx_) != CUDA_SUCCESS || !ctx_) {
+      err = "NvFBC session did not supply a current CUDA context"; return false;
+    }
     NVFBC_CUDA_SETUP_PARAMS sp{};
     sp.dwVersion = NVFBC_CUDA_SETUP_PARAMS_VER;
     sp.eFormat = NVFBC_TOCUDA_ARGB;
@@ -78,6 +93,8 @@ class NvfbcCapture {
     }
     return true;
   }
+
+  CUcontext context() const { return ctx_; }
 
   bool grab(int cropX, int cropY, const uint8_t*& src, size_t& pitch) {
     NvFBCFrameGrabInfo info{};
@@ -104,13 +121,15 @@ class NvfbcCapture {
   }
 
   void close() {
-    if (fbc_) { fbc_->NvFBCCudaRelease(); fbc_ = nullptr; }
     if (buf_) { cudaFree(buf_); buf_ = nullptr; }
+    if (fbc_) { fbc_->NvFBCCudaRelease(); fbc_ = nullptr; }
+    ctx_ = nullptr;
   }
 
  private:
   NvfbcSystemLibrary lib_;
   NvFBCCuda* fbc_ = nullptr;
+  CUcontext ctx_ = nullptr;
   void* buf_ = nullptr;
   size_t bytes_ = 0;
   int w_ = 0, h_ = 0;
