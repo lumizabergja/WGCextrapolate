@@ -1,0 +1,54 @@
+name: JustFlow full Windows x64
+on:
+  push:
+    branches: [justflow-full-windows-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Fetch upstream JustFlow
+        shell: pwsh
+        run: |
+          git clone --depth 1 --recurse-submodules https://github.com/wealdly/JustFlow.git upstream
+          if ($LASTEXITCODE) { throw "Source checkout failed" }
+          git -C upstream rev-parse HEAD | Set-Content upstream-commit.txt
+      - name: Make unbundled runtime staging optional
+        shell: pwsh
+        run: |
+          $p = "upstream/CMakeLists.txt"
+          $s = Get-Content $p -Raw
+          $s = $s.Replace('COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/runtime/nvngx_dlssnr.dll $<TARGET_FILE_DIR:justflow_spike>', 'COMMAND ${CMAKE_COMMAND} -E echo "NR runtime staged separately"')
+          $s = $s.Replace('COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/runtime/nvngx_dlssnr.dll ${CMAKE_SOURCE_DIR}/runtime/nvngx_dlssg.dll $<TARGET_FILE_DIR:justflow>', 'COMMAND ${CMAKE_COMMAND} -E echo "NVIDIA runtimes staged separately"')
+          [IO.File]::WriteAllText((Resolve-Path $p), $s)
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Where-Object { Test-Path (Join-Path $_.FullName "x64\fxc.exe") } | Where-Object { Test-Path ("${env:ProgramFiles(x86)}\Windows Kits\10\Include\" + $_.Name + "\cppwinrt") } | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$sdk) { throw "Windows SDK with fxc and C++/WinRT missing" }
+          $s = $s.Replace('set(WINSDK_VER "10.0.26100.0"', ('set(WINSDK_VER "' + $sdk.Name + '"'))
+          [IO.File]::WriteAllText((Resolve-Path $p), $s)
+      - name: Build all upstream targets
+        shell: cmd
+        working-directory: upstream
+        run: build.cmd
+      - name: Stage portable package
+        shell: pwsh
+        run: |
+          $dest = New-Item -ItemType Directory -Force JustFlow-Windows-x64
+          $required = @('justflow.exe','justflow_spike.exe','justflow_xe.exe','justflow_xe_cli.exe','nvngx.dll_justflow.dll')
+          foreach ($name in $required) {
+            $src = Get-ChildItem upstream/build -Recurse -File -Filter $name | Select-Object -First 1
+            if (!$src) { throw "Missing compiled output: $name" }
+            Copy-Item $src.FullName $dest
+          }
+          Copy-Item upstream/build/profiles $dest -Recurse
+          Copy-Item upstream/build/justflow*.ini $dest
+          Copy-Item upstream/README.md,upstream/LICENSE,upstream/NOTICE,upstream-commit.txt $dest
+          $report = @("All five upstream binary targets are present.","NVIDIA driver supplies nvofapi64.dll.","Place separately acquired NVIDIA runtime DLLs beside justflow.exe: nvngx_dlssnr.dll, nvngx_dlssg.dll, nvngx_latewarp.dll. These are not supplied by upstream. Do not use unsigned substitutes.","GPU-dependent features have not been tested on this hosted runner.","Visual C++ x64 redistributable may be needed: https://aka.ms/vs/17/release/vc_redist.x64.exe")
+          $report | Set-Content (Join-Path $dest "BUILD-README.txt")
+          Get-ChildItem $dest -File | Get-FileHash -Algorithm SHA256 | Format-Table -AutoSize | Out-String -Width 250 | Set-Content (Join-Path $dest "SHA256.txt")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JustFlow-Windows-x64
+          path: JustFlow-Windows-x64/
+          if-no-files-found: error
