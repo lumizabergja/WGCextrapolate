@@ -92,6 +92,10 @@ try {
   Invoke-FGNative cmd.exe /d /c fg-check.cmd
   if ($LASTEXITCODE -ne 0) { throw 'Shader or pacing tests failed' }
 } finally { Pop-Location }
+Write-Host 'Compilation and shader/pacing checks PASSED; staging binaries'
+New-Item -ItemType Directory -Force artifacts | Out-Null
+Copy-Item fg\bin\FG.exe artifacts\FG.exe -Force
+'FG.exe and CUDA adapter compiled; shader and pacing checks passed. Model inference not validated.' | Set-Content artifacts\BUILD-STATUS.txt
 Write-Host 'Packaging compiled executable and runtime'
 New-Item -ItemType Directory -Force artifacts, package, package\D3D12 | Out-Null
 Copy-Item fg\bin\FG.exe,fg\FrameWarp.ini,fg\Measure-PresentMode.ps1,fg\START-HERE.txt,fg\REFLEX2-EXPERIMENTAL.txt package -Force
@@ -122,14 +126,7 @@ try {
       }
     }
   } finally { $archive.Dispose() }
-  if (!(Test-Path package\nvngx.dll)) {
-    $dest = Join-Path $PWD 'package\nvngx.dll'
-    Write-Host 'Downloading original NGX runtime (bounded)'
-    & curl.exe --fail --location --silent --show-error --connect-timeout 20 --max-time 90 --retry 1 --retry-max-time 180 --output $dest 'https://driver-symbols.nvidia.com/nvngx.dll/6824E2EC175000/nvngx.dll'
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path $dest) -or (Get-FileHash $dest -Algorithm SHA256).Hash.ToLowerInvariant() -ne $hashes['nvngx.dll']) {
-      if (Test-Path $dest) { Remove-Item $dest -Force }
-    }
-  }
+  if (!(Test-Path package\nvngx.dll)) { Write-Warning 'Original nvngx.dll not in official SDK; use your existing original FG runtime.' }
 } catch { Write-Warning "Optional runtime recovery: $_" }
 $missing = @($hashes.Keys | Where-Object { !(Test-Path (Join-Path $PWD "package\$_")) })
 Copy-Item artifacts\FG-NVIDIA-NVOF8.dll package -Force
@@ -139,7 +136,8 @@ foreach ($name in @('nvinfer_10.dll','nvinfer_plugin_10.dll','nvinfer_lean_10.dl
   if ($runtime) { Copy-Item $runtime.FullName package -Force }
 }
 foreach ($name in @('cudart64_12.dll','cublas64_12.dll','cublasLt64_12.dll')) {
-  $runtime = Get-ChildItem "$env:CUDA_PATH\bin" -File -Filter $name | Select-Object -First 1
+  $roots = @("$env:CUDA_PATH\bin", "$env:RUNNER_TEMP\fg-cuda129\Library\bin", "$env:RUNNER_TEMP\fg-cuda129\bin") | Where-Object { Test-Path $_ } | Select-Object -Unique
+  $runtime = $roots | ForEach-Object { Get-ChildItem $_ -File -Filter $name } | Select-Object -First 1
   if ($runtime) { Copy-Item $runtime.FullName package -Force }
 }
 foreach ($name in @('nvinfer_10.dll','nvinfer_plugin_10.dll')) {
@@ -157,4 +155,11 @@ foreach ($name in @('nvinfer_10.dll','nvinfer_plugin_10.dll')) {
  'Stop if initialization fails. No alternate model or NVOFA will be used.'
 ) | Set-Content package\START-HERE.txt
 'Integrated FG.exe compiled; shader and pacing tests passed if this file exists. Model and live RTX 5060 Ti inference not verified. Requires official Windows-compatible NVOF engine.' | Set-Content package\BUILD-VERIFICATION.txt
-Compress-Archive -Path package\* -DestinationPath artifacts\FG-NVIDIA-NVOF8-Integrated-Windows-x64.zip -Force
+Write-Host 'Package contents:'
+Get-ChildItem package -Recurse -File | ForEach-Object { Write-Host ("{0}: {1:N1} MiB" -f $_.Name,($_.Length/1MB)) }
+$archivePath = Join-Path $PWD 'artifacts\FG-NVIDIA-NVOF8-Integrated-Windows-x64.zip'
+& 7z.exe a -tzip -mx=1 -mmt=2 -y $archivePath '.\package\*'
+if ($LASTEXITCODE -ne 0 -or !(Test-Path $archivePath)) { throw '7-Zip package creation failed' }
+& 7z.exe t $archivePath
+if ($LASTEXITCODE -ne 0) { throw 'ZIP verification failed' }
+Write-Host 'Integrated FG ZIP verified.'
