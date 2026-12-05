@@ -11,12 +11,29 @@ jobs:
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-      - uses: Jimver/cuda-toolkit@v0.2.36
-        with:
-          cuda: '12.9.1'
-          method: network
-          sub-packages: '["nvcc","cudart","thrust","visual_studio_integration"]'
+      - name: Restore official NVIDIA CUDA 12.9.1 compiler packages (no Windows installer)
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $conda = Join-Path $env:CONDA 'Scripts\conda.exe'
+          if (!(Test-Path $conda)) { $conda = (Get-Command conda.exe -ErrorAction Stop).Source }
+          $prefix = Join-Path $env:RUNNER_TEMP 'fg-cuda129'
+          & $conda create --yes --prefix $prefix --override-channels -c nvidia/label/cuda-12.9.1 -c conda-forge cuda-nvcc cuda-cudart-dev cuda-cccl libcublas
+          if ($LASTEXITCODE -ne 0) { throw 'NVIDIA CUDA package restore failed' }
+          $nvcc = Get-ChildItem $prefix -Recurse -File -Filter nvcc.exe | Select-Object -First 1
+          if (!$nvcc) { throw 'nvcc.exe missing' }
+          $root = $nvcc.Directory.Parent.FullName
+          if (!(Test-Path "$root\include\cuda_runtime.h")) { throw "CUDA runtime headers missing under $root" }
+          if (!(Test-Path "$root\lib")) { throw "CUDA import libraries missing under $root" }
+          $env:PATH = "$root\bin;$prefix\Library\bin;$prefix\Scripts;$env:PATH"
+          & $nvcc.FullName --version
+          if ($LASTEXITCODE -ne 0) { throw 'NVCC preflight failed' }
+          "CUDA_PATH=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_HOME=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          @("$root\bin","$prefix\Library\bin","$prefix\Scripts") | Out-File $env:GITHUB_PATH -Append -Encoding utf8
       - name: Restore NVIDIA TensorRT 10.13 SDK
+        timeout-minutes: 25
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
