@@ -3,6 +3,9 @@ image: Visual Studio 2022
 platform: x64
 configuration: Release
 clone_depth: 1
+branches:
+  only:
+    - fg-blackwell-justflow-original-protection
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
