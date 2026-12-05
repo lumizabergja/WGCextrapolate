@@ -70,8 +70,22 @@ jobs:
       - name: Compile full integrated FG.exe and package
         shell: powershell
         run: .\build-nvidia-nvof8-full.ps1
-      - uses: actions/upload-artifact@v4
+      - name: Upload compiled binaries even if packaging fails
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: FG-NVIDIA-NVOF8-Compiled-Binaries
+          path: |
+            artifacts/FG.exe
+            artifacts/FG-NVIDIA-NVOF8.dll
+            artifacts/BUILD-STATUS.txt
+          if-no-files-found: warn
+          compression-level: 0
+      - name: Upload verified integrated ZIP
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
         with:
           name: FG-NVIDIA-NVOF8-Integrated-Windows-x64
-          path: artifacts/
+          path: artifacts/FG-NVIDIA-NVOF8-Integrated-Windows-x64.zip
           if-no-files-found: error
+          compression-level: 0
