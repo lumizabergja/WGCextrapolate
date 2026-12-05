@@ -162,7 +162,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL fgGetPhysicalDeviceProcAddr(VkInstance 
     auto p=instance_data(inst);
     return p.gpdpa?p.gpdpa(inst,name):nullptr;
 }
-__declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v){
+__declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL fgNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInterface* v){
     if(!v || v->sType!=LAYER_NEGOTIATE_INTERFACE_STRUCT || v->loaderLayerInterfaceVersion<2)return VK_ERROR_INITIALIZATION_FAILED;
     v->loaderLayerInterfaceVersion=2;v->pfnGetInstanceProcAddr=fgGetInstanceProcAddr;
     v->pfnGetDeviceProcAddr=fgGetDeviceProcAddr;v->pfnGetPhysicalDeviceProcAddr=fgGetPhysicalDeviceProcAddr;
