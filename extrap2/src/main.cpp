@@ -16,6 +16,8 @@ static std::vector<WinEntry> g_wins;
 static Settings g_last;
 static bool g_want = false;
 static bool g_affinityOk = false;
+static bool g_stopping = false, g_closing = false, g_shown = false;
+static double g_startTime = 0;
 static std::wstring widen(const std::string& s) {
   if (s.empty()) return L"";
   int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
@@ -40,40 +42,56 @@ static Settings readSettings() {
   return s;
 }
 static void startEngine() {
+  if (g_stopping || g_closing) return;
   g_last = readSettings();
   std::string err;
   if (!g_engine.start(g_overlay, g_last, err)) {
     g_want = false;
+    g_stopping = !g_engine.finished();
     SetWindowTextW(hStart, L"Start");
     setStatus(L"Could not start: " + widen(err));
     return;
   }
   g_want = true;
+  g_shown = false;
+  g_startTime = nowMs();
   SetWindowTextW(hStart, L"Stop");
+  setStatus(L"Initializing NvFBC, CUDA, NVOFA and Vulkan...");
 }
 static void stopEngine() {
-  g_engine.stop();
+  g_engine.requestStop();
   g_want = false;
-  SetWindowTextW(hStart, L"Start");
-  setStatus(L"Stopped.");
+  g_stopping = true;
+  g_shown = false;
+  SetWindowTextW(hStart, L"Stopping...");
+  setStatus(L"Stopping GPU workers...");
 }
-static void toggle() { if (g_want) stopEngine(); else startEngine(); }
+static void toggle() { if (g_want) stopEngine(); else if (!g_stopping) startEngine(); }
 static void onTimer() {
-  if (!g_want) return;
-  if (g_engine.restartRequested || !g_engine.running()) {
+  if (g_stopping || g_closing) {
+    if (!g_engine.reap()) return;
+    g_stopping = false;
+    if (g_closing) { DestroyWindow(g_main); return; }
+    SetWindowTextW(hStart, L"Start");
     std::string why = g_engine.error();
-    bool resize = g_engine.restartRequested;
-    g_engine.stop();
-    if (!why.empty() && !resize) {
-      g_want = false;
-      SetWindowTextW(hStart, L"Start");
-      setStatus(L"Stopped: " + widen(why));
-      return;
-    }
-    std::string err;
-    if (!g_engine.start(g_overlay, g_last, err)) setStatus(L"Waiting for the game window: " + widen(err));
+    setStatus(why.empty() ? L"Stopped." : L"Stopped: " + widen(why));
     return;
   }
+  if (!g_want) return;
+  if (!g_engine.running() || g_engine.restartRequested) {
+    std::string why = g_engine.error();
+    stopEngine();
+    if (!why.empty()) setStatus(L"Stopping: " + widen(why));
+    return;
+  }
+  if (!g_engine.ready()) {
+    if (nowMs() - g_startTime > 15000.0) {
+      stopEngine();
+      setStatus(L"GPU initialization timed out; stopping workers.");
+    }
+    return;
+  }
+  if (!g_shown) { ShowWindow(g_overlay, SW_SHOWNOACTIVATE); g_shown = true; }
   wchar_t b[512];
   swprintf(b, 512, L"Running   real %.0f fps  ->  out %.0f fps\r\nNVOFA %.2f ms   warp %.2f ms\r\n%ls",
            g_engine.stats.realFps.load(), g_engine.stats.outFps.load(),
@@ -132,6 +150,10 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     case WM_HOTKEY: if (w == HK_TOGGLE) toggle(); return 0;
     case WM_TIMER: if (w == TIMER_UI) onTimer(); return 0;
+    case WM_CLOSE:
+      g_closing = true;
+      stopEngine();
+      return 0;
     case WM_DESTROY:
       KillTimer(h, TIMER_UI);
       UnregisterHotKey(h, HK_TOGGLE);

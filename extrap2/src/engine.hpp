@@ -16,10 +16,22 @@ class Engine {
   Engine() { evt_ = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
   ~Engine() { stop(); if (evt_) CloseHandle(evt_); }
   bool running() const { return running_; }
+  bool ready() const { return capReady_ && renReady_; }
+  bool finished() const { return capDone_ && renDone_; }
+  void requestStop() {
+    running_ = false;
+    if (evt_) SetEvent(evt_);
+    if (overlay_) ShowWindowAsync(overlay_, SW_HIDE);
+  }
+  bool reap() {
+    if (!finished()) return false;
+    stop();
+    return true;
+  }
   std::string error() { std::lock_guard<std::mutex> g(errMx_); return err_; }
 
   bool start(HWND overlay, const Settings& s, std::string& err) {
-    stop();
+    if (!reap()) { err = "Previous session is still stopping"; return false; }
     cfg_ = s; overlay_ = overlay;
     { std::lock_guard<std::mutex> g(errMx_); err_.clear(); }
     target_ = findWindowForPid(s.pid);
@@ -33,20 +45,25 @@ class Engine {
     y_ = g.rect.top - g.monOrigin.y;
     restartRequested = false; capReady_ = renReady_ = false; running_ = true;
     latest_ = reading_ = -1; seq_ = 0;
-    cap_ = std::thread([this] { captureLoop(); });
-    ren_ = std::thread([this] { renderLoop(); });
-    for (int i = 0; i < 400 && running_ && !(capReady_ && renReady_); ++i) Sleep(25);
-    if (!running_ || !(capReady_ && renReady_)) {
-      err = error();
-      if (err.empty()) err = "startup timed out";
-      stop();
-      return false;
+    // Resize on the owning UI thread before Vulkan creates the surface.
+    SetWindowPos(overlay_, HWND_TOPMOST, geo_.rect.left, geo_.rect.top, w_, h_, SWP_NOACTIVATE);
+    capDone_ = renDone_ = false;
+    try {
+      cap_ = std::thread([this] { captureLoop(); capDone_ = true; });
+    } catch (...) {
+      capDone_ = renDone_ = true; running_ = false;
+      err = "Could not create capture thread"; return false;
+    }
+    try {
+      ren_ = std::thread([this] { renderLoop(); renDone_ = true; });
+    } catch (...) {
+      renDone_ = true; requestStop();
+      err = "Could not create presenter thread"; return false;
     }
     return true;
   }
   void stop() {
-    running_ = false;
-    if (evt_) SetEvent(evt_);
+    requestStop();
     if (cap_.joinable()) cap_.join();
     if (ren_.joinable()) ren_.join();
     for (auto& p : slot_) { if (p) { cudaFree(p); p = nullptr; } }
@@ -126,9 +143,10 @@ class Engine {
       CUDA_CHECK(cudaMallocPitch(&dGray.p, &grayPitch, (size_t)w_, (size_t)h_));
       OfaFlow ofa;
       ofa.init(rs, w_, h_);
-      SetWindowPos(overlay_, HWND_TOPMOST, geo_.rect.left, geo_.rect.top, w_, h_, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      if (!running_) return;
       VkPresenter vk;
       vk.init(overlay_, w_, h_, reinterpret_cast<const uint8_t*>(prop.uuid.bytes));
+      if (!running_) return;
       renReady_ = true;
       const int k = std::max(2, std::min(6, cfg_.multiplier));
       uint64_t lastSeq = 0;
@@ -197,7 +215,7 @@ class Engine {
           x_ = g.rect.left - g.monOrigin.x;
           y_ = g.rect.top - g.monOrigin.y;
           if (g.rect.left != shown.left || g.rect.top != shown.top) {
-            SetWindowPos(overlay_, HWND_TOPMOST, g.rect.left, g.rect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(overlay_, HWND_TOPMOST, g.rect.left, g.rect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
             shown = g.rect;
           }
         }
@@ -214,6 +232,7 @@ class Engine {
   int w_ = 0, h_ = 0;
   std::atomic<int> x_{0}, y_{0};
   std::atomic<bool> running_{false}, capReady_{false}, renReady_{false};
+  std::atomic<bool> capDone_{true}, renDone_{true};
   std::thread cap_, ren_;
   HANDLE evt_ = nullptr;
   std::mutex mx_, errMx_;
