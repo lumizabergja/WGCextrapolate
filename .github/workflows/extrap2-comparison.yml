@@ -1,7 +1,7 @@
-name: UltraLite Extrap2 algorithm comparison
+name: UltraLite Extrap3 algorithm comparison
 on:
   push:
-    branches: [fg-blackwell-ultralite-extrap2]
+    branches: [fg-blackwell-ultralite-extrap3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -14,7 +14,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Verify source and apply existing patches then Extrap2
+      - name: Verify source and apply existing patches then Extrap3
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -25,7 +25,9 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python apply-reflex2.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python apply-extrap2.py
+          python apply-extrap3.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python test-extrap3.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python fix-streamline-load.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -50,7 +52,7 @@ jobs:
       - name: Preserve compiled executable
         uses: actions/upload-artifact@v4
         with:
-          name: FG-Extrap2-Compiled-EXE
+          name: FG-Extrap3-Compiled-EXE
           path: fg/bin/FG.exe
           if-no-files-found: error
       - name: Package replacement executable
@@ -58,7 +60,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item fg/bin/FG.exe package/
-          Copy-Item EXTRAP2-COMPARISON.txt package/
+          Copy-Item EXTRAP3-COMPARISON.txt package/
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -property installationPath | Select-Object -First 1
           $root = Join-Path $vs 'VC/Redist/MSVC'
@@ -75,6 +77,6 @@ jobs:
           Get-FileHash package/FG.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-UltraLite-Extrap2-EXE
+          name: FG-UltraLite-Extrap3-EXE
           path: package/
           if-no-files-found: error
