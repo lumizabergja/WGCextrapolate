@@ -80,6 +80,53 @@ cbuffer P:register(b0){float2 delta;float2 history;float2 tanHalf;float historyV
     return s
 edit("v130_protected_warp.h",late)
 
+
+# Native disk is never supplied to the NGX color input. Keep the original
+# real-frame texture separately and give NGX a dedicated world-only surface.
+# Use a nearby exterior sample rather than a black hole when possible.
+def separate(s):
+    s=sub(s,"JfNativeLatewarp native_;","JfNativeLatewarp native_;ComPtr<ID3D12Resource> worldOnly_;ComPtr<ID3D12PipelineState> sanitizePso_;")
+    s=sub(s,"Texture2D<float4> realNow:register(t1);","Texture2D<float4> picture:register(t0);\nTexture2D<float4> realNow:register(t1);")
+    s=sub(s,")V130\";",'''float4 PSSanitize(V i):SV_Target{
+    const float2 extent=1.0/pixel;
+    const float2 d=i.p.xy-extent*0.5;
+    const float dist=length(d);
+    [branch] if(dist<=radius){
+        const float2 dir=dist>0.001?d/dist:float2(1,0);
+        const float2 q=extent*0.5+dir*(radius+max(2.0,feather+2.0));
+        // Never clamp to a location that could be inside the protected disk.
+        [branch] if(all(q>=1.0)&&all(q<=extent-1.0))
+            return picture.Load(int3(int2(q),0));
+        return float4(0,0,0,1);
+    }
+    return picture.Load(int3(int2(i.p.xy),0));
+}
+)V130";''')
+    s=sub(s,"D3D12_DESCRIPTOR_HEAP_DESC rh{};rh.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;rh.NumDescriptors=2;",
+      "D3D12_DESCRIPTOR_HEAP_DESC rh{};rh.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;rh.NumDescriptors=jf::centerRadius?3:2;")
+    s=sub(s,"rstride_=dev->GetDescriptorHandleIncrementSize(rh.Type);",
+'''rstride_=dev->GetDescriptorHandleIncrementSize(rh.Type);
+        if(jf::centerRadius){
+            auto worldDesc=colorDesc;worldDesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+            HR(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&worldDesc,Read,nullptr,IID_PPV_ARGS(&worldOnly_)),"Native disk separated world surface");
+            dev->CreateRenderTargetView(worldOnly_.Get(),nullptr,MaskRtv(2));
+        }''')
+    s=sub(s,'pso("PSNative",desc.Format,nativeComposite_);','pso("PSNative",desc.Format,nativeComposite_);if(worldOnly_)pso("PSSanitize",desc.Format,sanitizePso_);')
+    s=sub(s,"            Barrier(l,input,Read,npsr);\n            native_.Evaluate(l,input,mask,p.dx,p.dy,p.tanX,p.tanY);\n            if(mask)Barrier(l,mask,npsr,Read);\n            Barrier(l,input,npsr,Read);",
+'''            ID3D12Resource* ngxColor=input;
+            if(worldOnly_ && p.keyG>0.f){
+                Barrier(l,worldOnly_.Get(),Read,D3D12_RESOURCE_STATE_RENDER_TARGET);
+                draw(sanitizePso_.Get(),(cacheIsReal_?4:0)+index_,MaskRtv(2));
+                Barrier(l,worldOnly_.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,Read);
+                ngxColor=worldOnly_.Get();
+            }
+            Barrier(l,ngxColor,Read,npsr);
+            native_.Evaluate(l,ngxColor,mask,p.dx,p.dy,p.tanX,p.tanY);
+            if(mask)Barrier(l,mask,npsr,Read);
+            Barrier(l,ngxColor,npsr,Read);''')
+    return s
+edit("v130_protected_warp.h",separate)
+
 # Persist numeric inputs in the same INI read by both parent and GPU process.
 def ui(s):
     s=sub(s,"IDC_JF_LATEWARP=109","IDC_JF_LATEWARP=109, IDC_JF_RADIUS=110, IDC_JF_FEATHER=111")
