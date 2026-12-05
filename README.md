@@ -1,5 +1,16 @@
-# FG V15 CUDA Vulkan — native Latewarp compile experiment
+# FG fresh Vulkan core — source prototype
 
-This branch compiles the existing Reflex On + Boost Vulkan app and separately syntax-checks the experimental native NGX adapter against public NVIDIA DLSS SDK headers. The real-frame routing guard is preserved. The mathematical camera/depth reference is tested offline. **Native Reflex 2 is NOT connected to the live presenter**, and no native Frame Warp executable is produced. This is a Windows build/compile test, not a GPU validation. The NVIDIA DLLs supplied by the user are excluded from this public branch. The Windows artifact will contain FG.exe, shaders, and this notice only. Test in an offline environment; actual NVIDIA driver support, capture compatibility, and latency are unverified.
+This is a clean host-side contract and CPU test, not a working DraFG plugin or NVIDIA Frame Warp implementation. No game injection, layer registration, capture, swapchain, additional presenter, or NVIDIA binary is included. No prior project code is used.
 
-Source reconstruction checks the SHA-256 of the original CUDA/Vulkan archive before adding the real-frame routing modifications and adapter from the local kit.
+Target: authorized host provides a Vulkan device, recording command buffer, source images (color, HUD-less, UI, depth, motion), source and latest camera matrices, timestamps, and distinct output image. The host must ensure actual Vulkan usage flags, image layouts, synchronization, queue ownership, format compatibility and resource lifetimes. A real backend must record commands through the supported NVIDIA Frame Warp SDK. This contract does not validate GPU resources or camera accuracy, and generated-frame support is not established by the mock tests. `recorded` means only that the callback reported success, not that GPU execution or presentation succeeded.
+
+Build CPU tests (Windows or Linux):
+
+    cmake -S . -B build
+    cmake --build build --config Debug
+    ctest --test-dir build -C Debug --output-on-failure
+
+Remaining dependencies: official NGX FrameWarp SDK (`include`, `lib`), compatible runtime, and a DraFG-supported rendering extension or authorized source access. NVIDIA's sample: https://github.com/NVIDIA-RTX/Streamline_Sample . DraFG's existing Vulkan layer loading is not evidence of a supported Frame Warp extension. No need to install this prototype into DraFG or run tests during gameplay.
+
+## CI
+The Windows x64 Release artifact contains only the CPU contract test executable, sources and README. It is not a Frame Warp application.

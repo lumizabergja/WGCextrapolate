@@ -1,0 +1,30 @@
+name: FG Fresh Core Windows x64
+on:
+  push:
+    branches: [fg-fresh-vulkan-core]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure x64
+        run: cmake -S . -B build -A x64
+      - name: Compile Release
+        run: cmake --build build --config Release --parallel
+      - name: Run CPU contract tests
+        run: ctest --test-dir build -C Release --output-on-failure
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item build/Release/fg_contract_tests.exe,README.md,CMakeLists.txt,frame_warp.hpp,tests.cpp package/
+          & build/Release/fg_contract_tests.exe | Tee-Object package/TEST-RESULT.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Fresh-Vulkan-Core-Windows-x64-CPU-Tests
+          path: package/
+          if-no-files-found: error
