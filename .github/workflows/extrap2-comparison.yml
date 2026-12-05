@@ -27,6 +27,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python apply-extrap2.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python fix-streamline-load.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile Windows executable and shader checks
         shell: pwsh
         run: |
@@ -51,6 +53,14 @@ jobs:
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item fg/bin/FG.exe package/
           Copy-Item EXTRAP2-COMPARISON.txt package/
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -property installationPath | Select-Object -First 1
+          $redist = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          if (!$redist) { throw 'MSVC redistributable directory missing' }
+          $crt = Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
+          if (!$crt) { throw 'MSVC x64 CRT directory missing' }
+          Copy-Item (Join-Path $crt.FullName '*.dll') package/ -Force
+          foreach ($dll in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) { if (!(Test-Path (Join-Path 'package' $dll))) { throw "Missing app-local runtime $dll" } }
           Get-FileHash package/FG.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v4
         with:
