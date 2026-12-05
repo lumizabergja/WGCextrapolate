@@ -1,7 +1,7 @@
-name: FG JustFlow original protection
+name: FG JustFlow compute native center
 on:
   push:
-    branches: [fg-blackwell-justflow-original-protection]
+    branches: [fg-justflow-compute-native-center]
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +23,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Original assets failed" }
           python apply-jf-original-protection.py
           if ($LASTEXITCODE) { throw "Original protection patch failed" }
+          python apply-jf-compute-center.py
+          if ($LASTEXITCODE) { throw "Original compute / native center patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -61,7 +63,7 @@ jobs:
           if (!$fxc) { throw 'fxc missing' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
-          foreach ($name in @('gray','expand','mvgrid','nowarp','warp')) {
+          foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
             if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
           }
@@ -72,10 +74,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Original JustFlow gray/warp/nowarp and mouse model adapted to FG capture and scheduling; half-resolution CUDA OFA. Latest completed flow used for LateWarp; manual rects supported; no WoW addon strip. Optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
+          "Original JustFlow Warp compute shader with early native disk and outer feather; defaults 0/0, output pixel units. Original static protection and motion model retained; entire composite can receive optional LateWarp. Half-resolution CUDA OFA. Latest completed flow used for LateWarp; manual rects supported; no WoW addon strip. Optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-JustFlow-Original-Protection-Windows-x64
+          name: FG-JustFlow-Compute-Native-Center-Windows-x64
           path: package/
           if-no-files-found: error
