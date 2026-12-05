@@ -77,3 +77,25 @@ p=root/'dlss_bridge.cpp'
 s=p.read_text()
 s=between(s,'    if (multiplier!=1) return; // D3D12', 'void DlssExperiment::', '    // The custom presenter owns all motion and color history.\n}\n\n')
 p.write_text(s)
+# Return the shared capture slot as soon as both color readers finish. Motion
+# reads only the color-history textures and has its own completion fence.
+p=root/'main.cpp'
+s=p.read_text()
+a=s.index('                    flowResolved=multiplier_!=1')
+b=s.index('                    historyReady[color]',a)
+s=s[:a]+s[b:]
+needle='                    c.lastReleaseDone[slot].store(release,std::memory_order_release);\n                    c.mailboxes'
+assert s.count(needle)==1
+s=s.replace(needle,'''                    c.lastReleaseDone[slot].store(release,std::memory_order_release);
+                    const auto pairAge=latestTime-previousTime;
+                    const auto lastMotion=std::max(motionReady[0],motionReady[1]);
+                    flowResolved=multiplier_!=1 && haveReal && pairAge>=freq/1000 && pairAge<=freq/10 &&
+                        d.v120HistoryFence->GetCompletedValue()>=lastMotion;
+                    if(flowResolved) {
+                        ID3D12CommandList* estimate[]={d.shaderMotionLists[color].Get()};
+                        d.v120HistoryQueue->ExecuteCommandLists(1,estimate);
+                        motionReady[color]=++d.v120HistorySerial;
+                        HR(d.v120HistoryQueue->Signal(d.v120HistoryFence.Get(),motionReady[color]),"8x8 shader motion ready");
+                    }
+                    c.mailboxes''')
+p.write_text(s)
