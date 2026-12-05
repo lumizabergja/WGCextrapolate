@@ -47,6 +47,12 @@ jobs:
             & cmd.exe /d /s /c ('call "' + $vcvars + '" && cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib && shader-check.exe && cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe && pacing-check.exe')
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally { Pop-Location }
+      - name: Preserve compiled executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: FG-Extrap2-Compiled-EXE
+          path: fg/bin/FG.exe
+          if-no-files-found: error
       - name: Package replacement executable
         shell: pwsh
         run: |
@@ -55,10 +61,15 @@ jobs:
           Copy-Item EXTRAP2-COMPARISON.txt package/
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
           $vs = & $vswhere -latest -products '*' -property installationPath | Select-Object -First 1
-          $redist = Get-ChildItem (Join-Path $vs 'VC/Redist/MSVC') -Directory | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-          if (!$redist) { throw 'MSVC redistributable directory missing' }
-          $crt = Get-ChildItem (Join-Path $redist.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' | Select-Object -First 1
-          if (!$crt) { throw 'MSVC x64 CRT directory missing' }
+          $root = Join-Path $vs 'VC/Redist/MSVC'
+          $crt = Get-ChildItem $root -Directory -Recurse -Filter 'Microsoft.VC*.CRT' | Where-Object {
+            $_.Parent.Name -eq 'x64' -and
+            (Test-Path (Join-Path $_.FullName 'msvcp140.dll')) -and
+            (Test-Path (Join-Path $_.FullName 'vcruntime140.dll')) -and
+            (Test-Path (Join-Path $_.FullName 'vcruntime140_1.dll'))
+          } | Sort-Object @{Expression={ (Get-Item (Join-Path $_.FullName 'vcruntime140.dll')).VersionInfo.FileVersionRaw };Descending=$true} | Select-Object -First 1
+          if (!$crt) { throw 'MSVC x64 CRT directory with required DLLs missing' }
+          Write-Host "Selected x64 runtime: $($crt.FullName)"
           Copy-Item (Join-Path $crt.FullName '*.dll') package/ -Force
           foreach ($dll in @('msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll')) { if (!(Test-Path (Join-Path 'package' $dll))) { throw "Missing app-local runtime $dll" } }
           Get-FileHash package/FG.exe -Algorithm SHA256 | Format-List
