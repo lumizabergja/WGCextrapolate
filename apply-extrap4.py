@@ -17,7 +17,7 @@ replace("list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list-
             list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             list->DrawInstanced(3,1,0,0);
         } else {
-            constexpr UINT spacing=8;
+            constexpr UINT spacing=4;
             const UINT columns=(w_+spacing-1)/spacing,rows=(h_+spacing-1)/spacing;
             list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             list->DrawInstanced(2*(columns+1),rows,0,0);
@@ -26,4 +26,4 @@ replace("list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);list-
 for token in ["params[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL","sampler.ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL","D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE","sampler.Filter=D3D12_FILTER_MIN_MAG_MIP_LINEAR","sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP"]:
     if token not in s:raise RuntimeError("Missing mesh requirement: "+token)
 p.write_text(s,encoding="utf-8")
-print("Extrap4 installed: 8-pixel fixed mesh, vertex flow samples, single color sample in pixel shader")
+print("Extrap4 installed: 4-pixel fixed mesh, vertex flow samples, single color sample in pixel shader")

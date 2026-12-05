@@ -1,7 +1,7 @@
-name: UltraLite Extrap4 algorithm comparison
+name: UltraLite Extrap4 Grid4 comparison
 on:
   push:
-    branches: [fg-blackwell-ultralite-extrap4]
+    branches: [fg-blackwell-ultralite-extrap4-grid4]
   workflow_dispatch:
 permissions:
   contents: read
@@ -52,7 +52,7 @@ jobs:
       - name: Preserve compiled executable
         uses: actions/upload-artifact@v4
         with:
-          name: FG-Extrap4-Compiled-EXE
+          name: FG-Extrap4-Grid4-Compiled-EXE
           path: fg/bin/FG.exe
           if-no-files-found: error
       - name: Package replacement executable
@@ -77,6 +77,6 @@ jobs:
           Get-FileHash package/FG.exe -Algorithm SHA256 | Format-List
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-UltraLite-Extrap4-EXE
+          name: FG-UltraLite-Extrap4-Grid4-EXE
           path: package/
           if-no-files-found: error

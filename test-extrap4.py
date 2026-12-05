@@ -1,8 +1,8 @@
 import math
 for w,h in [(1920,1080),(1280,960),(17,13),(1,1),(9,8)]:
-    cols,rows=(w+7)//8,(h+7)//8
-    x=[min(8*i,w) for i in range(cols+1)]
-    y=[min(8*i,h) for i in range(rows+1)]
+    cols,rows=(w+3)//4,(h+3)//4
+    x=[min(4*i,w) for i in range(cols+1)]
+    y=[min(4*i,h) for i in range(rows+1)]
     assert x[0]==0 and x[-1]==w and y[0]==0 and y[-1]==h
     assert all(a<b for a,b in zip(x,x[1:]))
     assert all(a<b for a,b in zip(y,y[1:]))

@@ -1,4 +1,4 @@
-// Extrap4: regular screen-space mesh with vertex-stage backward warp.
+// Extrap4 Grid4: regular screen-space mesh with vertex-stage backward warp.
 // Geometry remains fixed: only the source UV changes, so triangles never fold.
 Texture2D<float4> currentFrame:register(t0);
 Texture2D<float2> backwardFlow:register(t1);
@@ -14,7 +14,7 @@ V VS(uint id:SV_VertexID,uint row:SV_InstanceID){
     }
     // Each instance is an independent two-vertex-wide triangle strip.
     float2 extent=round(1.0/motionInv);
-    float2 pixel=min(float2(id/2,row+(id&1))*8.0,extent);
+    float2 pixel=min(float2(id/2,row+(id&1))*4.0,extent);
     float2 uv=pixel*motionInv;
     float2 v=backwardFlow.SampleLevel(samp,pixel/(4.0*gridExtent),0)*clamp(horizon,0.0,1.5);
     float limit=0.08*max(extent.x,extent.y);
