@@ -71,7 +71,6 @@ bool validate_extensions(const std::vector<VkExtensionProperties>& supported,
 }
 int main(){
     std::cout<<"FG native Vulkan LateWarp creation test (not frame evaluation)\n";
-    Scope s;
     wchar_t exe[32768]{};
     DWORD len=GetModuleFileNameW(nullptr,exe,32768);
     if(!len || len>=32768)return 1;
@@ -94,6 +93,7 @@ int main(){
     info.Identifier.v.ProjectDesc.EngineType=NVSDK_NGX_ENGINE_TYPE_CUSTOM;
     info.Identifier.v.ProjectDesc.EngineVersion="FGProbe-1";
     info.ApplicationDataPath=data.c_str();info.FeatureInfo=&common;
+    Scope s; // common info and path strings outlive NGX shutdown
     s.loader=LoadLibraryExW(L"vulkan-1.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     if(!s.loader)return 2;
     s.gipa=reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(s.loader,"vkGetInstanceProcAddr"));
