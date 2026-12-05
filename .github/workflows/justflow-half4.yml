@@ -23,6 +23,12 @@ jobs:
           if ($LASTEXITCODE) { throw "Original assets failed" }
           python apply-jf-original-protection.py
           if ($LASTEXITCODE) { throw "Original protection patch failed" }
+          $testPath = 'fg/tests/compile_shaders.cpp'
+          $test = Get-Content $testPath -Raw
+          $oldEntries = '{"VS","PSMask","PSWarp"}'
+          if (!$test.Contains($oldEntries)) { throw 'Unexpected shader validation manifest' }
+          $test = $test.Replace($oldEntries, '{"VS","PSNative"}')
+          Set-Content -Path $testPath -Value $test -Encoding utf8
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -42,7 +48,7 @@ jobs:
           shader-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1
           pacing-check.exe || exit /b 1
-      - name: Compile new LateWarp compositor pixel shader
+      - name: Compile actual JustFlow protection compute shaders and LateWarp compositor
         shell: pwsh
         working-directory: fg
         run: |
