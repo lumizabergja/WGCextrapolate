@@ -30,6 +30,19 @@ def cuda(s):
     assert s.count("stride.strideInfo[0].strideXInBytes<width_*4")==2
     s=s.replace("stride.strideInfo[0].strideXInBytes<width_*4","stride.strideInfo[0].strideXInBytes<width_")
     s=sub(s,"const size_t rowBytes=size_t(width_)*4;","const size_t rowBytes=size_t(width_);")
+    # DirectCaptureInputs is also called for the independent-history route.
+    # That route must validate the GRAY8 footprint, not a four-byte color
+    # image. NvFBC retains its own maximum-sized native RAW allocations.
+    s=sub(s,"!v102::NativeAllocationFits(width_,height_,cudaSourcePitches_[i],base,ptr,bytes)||",
+      """ptr<base || uint64_t(ptr-base)>uint64_t(bytes) ||
+           cudaSourcePitches_[i]<width_ ||
+           (uint64_t(height_-1)*cudaSourcePitches_[i]+width_)>uint64_t(bytes)-uint64_t(ptr-base) ||
+           ptr==cudaRawPointers_[0]||ptr==cudaRawPointers_[1]||ptr==cudaRawPointers_[2]||""")
+    s=sub(s,'reason=L"All three native CUDA OFA images validated; capture maximum may differ from native OFA pitch/capacity";',
+      'reason=L"All three separate R8 CUDA OFA images validated; NvFBC retains its own native RAW allocations";')
+    s=sub(s,'reason=L"NvOFA slot "+std::to_wstring(i)+L" capacity/pitch incompatible: NvFBC requires "+',
+      'reason=L"Separate GRAY8 OFA slot "+std::to_wstring(i)+L" capacity/pitch incompatible; native NvFBC maximum "+')
+
     # Driver JIT kernel writes one true R8 luma byte. Integer box sizes
     # follow the upstream rule, including 4:3 sources.
     ptx=r'''
