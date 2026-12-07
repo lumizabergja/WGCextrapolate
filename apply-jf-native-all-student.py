@@ -244,3 +244,22 @@ int main(){
 '''
 Path("fg/tests/jf_student.cpp").write_text(test,encoding="utf-8")
 print("Trained student embedded in native motion and GPU protection execution; hard native RGB copy. GPU speed and gameplay unverified.")
+
+# The existing shader extractor expects one raw string per shader.
+# Give it the exact concatenated HLSL for validation, then restore the
+# compilable C++ header even if the extractor fails.
+extractor=Path("fg/tests/extract_shaders.py")
+original=extractor.with_name("extract_shaders_original.py")
+extractor.rename(original)
+extractor.write_text(r'''from pathlib import Path
+import runpy
+source=Path(__file__).resolve().parent.parent/"source/v117_extrapolation.h"
+saved=source.read_bytes()
+join=b')CONVERT" R"CONVERT('
+assert join in saved, "split shader not found"
+try:
+    source.write_bytes(saved.replace(join,b""))
+    runpy.run_path(str(Path(__file__).with_name("extract_shaders_original.py")),run_name="__main__")
+finally:
+    source.write_bytes(saved)
+''',encoding="utf-8")
