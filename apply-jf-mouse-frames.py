@@ -56,6 +56,8 @@ edit("jf_mouse.cpp",mouse)
 # With zero correction the original shader is unchanged.
 def shader(s):
     s=sub(s,"uint priorHudValid; };","uint priorHudValid; float2 mouseDelta; };")
+    if "Texture2D<float> previousHud : register(t6);" not in s:
+        s=sub(s,"Texture2D<float> cachedWeight : register(t5);","Texture2D<float> cachedWeight : register(t5);\nTexture2D<float> previousHud : register(t6);")
     s=sub(s,"    const float2 suv = uv + duv * t;",
       """    float2 suv = uv + duv * t;
     [branch] if(any(mouseDelta!=0)){
@@ -63,13 +65,26 @@ def shader(s):
         // Missing border content is not invented. Keep the old FG sample
         // when the new camera position would leave the available image.
         const float2 low=.5/float2(w,h);
-        if(all(candidate>=low)&&all(candidate<=1-low))suv=candidate;
+        if(all(candidate>=low)&&all(candidate<=1-low)){
+            bool safe=true;
+            if(reuseWeights!=0){
+                const int2 limit=int2(w-1,h-1);
+                const int2 a=int2(floor(candidate*float2(w,h)-.5));
+                float hold=0;
+                [unroll] for(int y=0;y<2;++y)
+                    [unroll] for(int x=0;x<2;++x)
+                        hold=max(hold,previousHud.Load(int3(clamp(a+int2(x,y),int2(0,0),limit),0)));
+                safe=hold<.65;
+            }
+            if(safe)suv=candidate;
+        }
     }""")
     return s
 for name in ["warp-native-center.hlsl","warp-direct-cached.hlsl"]:
     p=assets/name;p.write_text(shader(p.read_text(encoding="utf-8")),encoding="utf-8")
 def extrap(s):
     s=sub(s,"params[1].Constants.Num32BitValues=14;","params[1].Constants.Num32BitValues=16;")
+    s=sub(s,"dev->CreateShaderResourceView(mode?nullptr:hud_[1-c].Get(),&sd,hnd);","dev->CreateShaderResourceView(mode?hud_[c].Get():hud_[1-c].Get(),&sd,hnd);")
     for delim in ["JFCOMPUTE","JFDIRECT"]:
         a=s.index('R"'+delim+'(')+len('R"'+delim+'(');b=s.index(')'+delim+'";',a)
         s=s[:a]+shader(s[a:b])+s[b:]
@@ -94,7 +109,7 @@ def main(s):
       "                if(!v130WarpEnabled_&&!jf::mouseFrames)return;\n                for(UINT i=0;i<2;++i){")
     s=sub(s,"float jfCacheResidualX=0.f,jfCacheResidualY=0.f;",
       """float jfCacheResidualX=0.f,jfCacheResidualY=0.f;
-            jf::MouseCorrection specEmbedded{},specRemaining{};
+            jf::MouseCorrection specRemaining{};
             bool specMouseApplied=false;""")
     # Discontinuities reset the mouse-only calibration even when native
     # LateWarp is off. Do not touch uninitialized NGX objects.
@@ -123,7 +138,7 @@ def main(s):
     # Metadata belongs to the actually submitted spec, not a cancelled
     # recording. Real frame admission invalidates specSequence as before.
     s=sub(s,"                        specDone=++d.v129SpecSerial;",
-      """                        specEmbedded=embedded;specRemaining=remaining;specMouseApplied=mouseApplied;
+      """                        specRemaining=remaining;specMouseApplied=mouseApplied;
                         specDone=++d.v129SpecSerial;""")
     s=sub(s,"if(jfFlow>=0&&jfT1[jfFlow]==latestTime){\n                            jfCacheResidualX=",
       """if(specMouseApplied){
