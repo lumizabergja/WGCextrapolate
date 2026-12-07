@@ -16,4 +16,6 @@ start = s.index('    auto late=CreateWindowW(L"BUTTON",L"NVIDIA LateWarp"')
 end = s.index("BST_UNCHECKED,0);", start) + len("BST_UNCHECKED,0);")
 s = s[:start] + s[end:]
 s = re.sub(r'EnableWindow\(GetDlgItem\(control_,\s*IDC_JF_LATEWARP\),\s*(?:TRUE|FALSE)\);', '', s)
+if 'L"NVIDIA LateWarp"' in s or 'v130WarpEnabled_=warp' in s:
+    raise RuntimeError("Native LateWarp still selectable")
 p.write_text(s, encoding="utf-8")
