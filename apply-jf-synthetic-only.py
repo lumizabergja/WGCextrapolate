@@ -49,16 +49,6 @@ def extrap(s):
         a=s.index('R"'+delim+'(')+len('R"'+delim+'(');b=s.index(')'+delim+'";',a)
         s=s[:a]+guard(s[a:b])+s[b:]
     return s
-def guard(s):
-    return sub(s,"const float2 candidate=suv+(regional-mouseDelta)/outputSize;",
-r'''// Bound region-level corrections at local dense-motion edges.
-        const float2 px=1./float2(w,h);
-        const float2 m0=duv*float2(w,h);
-        const float2 m1=mv.SampleLevel(samp,uv+float2(px.x,0),0);
-        const float2 m2=mv.SampleLevel(samp,uv+float2(0,px.y),0);
-        const float edge=max(length(m1-m0),length(m2-m0));
-        const float trust=1.-smoothstep(1.5,6.,edge);
-        const float2 candidate=suv+(regional*trust-mouseDelta)/outputSize;'''.replace("samp,","samp,"))
 # Discover the actual sampler spelling from the shader rather than assume.
 def guard(s):
     m=re.search(r'mv\.SampleLevel\((\w+),\s*uv,\s*0\)',s)
@@ -138,6 +128,12 @@ def main(s):
     # result still needs to be delivered. This is bounded by a timeout.
     s=sub(s,"int slot=claimLatestMailbox(stagedSlot>=0?stagedSequence:lastSequence);",
       "int slot=protectHiddenAnchor()?-1:claimLatestMailbox(stagedSlot>=0?stagedSequence:lastSequence);")
+    # Do not consider a stale compositor cache a standalone wake source.
+    # Keep this scoped to the exact speculative dispatcher, not other modes.
+    a=s.index("            auto protectHiddenAnchor=")
+    b=s.index("\n            stagedSlot=-1;stagedSequence=0;newestAdmitted.store(0",a)
+    chunk=s[a:b].replace("v130WarpEnabled_&&d.v130Warp.HasCache()","(!jf::syntheticOnly&&v130WarpEnabled_&&d.v130Warp.HasCache())").replace("v130WarpEnabled_ && d.v130Warp.HasCache()","(!jf::syntheticOnly&&v130WarpEnabled_&&d.v130Warp.HasCache())")
+    s=s[:a]+chunk+s[b:]
     # Do not keep credit waiting behind stale present buffers when merely
     # ingesting a hidden anchor. The normal synthetic Present consumes it.
     s=sub(s,"                if(!credit) {\n                    HANDLE waits[]={d.presentWaitable,mailboxEvent,workerControlEvent_};",
