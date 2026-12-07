@@ -8,12 +8,36 @@ branches:
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
+      New-Item -ItemType Directory -Force artifacts,shader-artifacts | Out-Null
+      $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
+      if ($dxc) { $compiler = $dxc.Source } else {
+        $dxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter dxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+        if (!$dxc) { throw 'Windows SDK x64 DXC missing' }
+        $compiler = $dxc.FullName
+      }
+      foreach ($entry in @('Fusion','DepthPass','OwnerPass','Resolve')) {
+        & $compiler -T cs_6_0 -E $entry -O3 -Ges -Fo "shader-artifacts/$entry.dxil" scene3d/nvofa_depth_fusion.hlsl
+        if ($LASTEXITCODE -ne 0 -or !(Test-Path "shader-artifacts/$entry.dxil")) { throw "NVOFA depth fusion shader $entry compile failed" }
+      }
+      Copy-Item scene3d/nvofa_depth_fusion.hlsl shader-artifacts
+      'Four DXIL kernels compiled; not executed on GPU. NVOFA backward/forward S10.5 2x2 input, calibrated same-scale depth/camera and protection mask required. No live FG or NGX connection.' | Set-Content shader-artifacts/VERIFICATION.txt
+      Compress-Archive -Path shader-artifacts/* -DestinationPath Scene3D-DXIL.zip -Force
+      Push-AppveyorArtifact Scene3D-DXIL.zip
       $url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-gpu-1.22.0.zip'
       & curl.exe --fail --location --retry 2 --connect-timeout 20 --max-time 600 --output ort.zip $url
-      if ($LASTEXITCODE -ne 0) { throw 'ORT GPU download failed' }
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host 'Trying official Microsoft NuGet Windows GPU package'
+        & curl.exe --fail --location --retry 2 --connect-timeout 20 --max-time 600 --output ort.zip 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.22.0/microsoft.ml.onnxruntime.gpu.windows.1.22.0.nupkg'
+        if ($LASTEXITCODE -ne 0) { throw 'ORT GPU dependency download failed' }
+      }
       Expand-Archive -LiteralPath ort.zip -DestinationPath deps -Force
-      $ort = (Resolve-Path 'deps/onnxruntime-win-x64-gpu-1.22.0').Path
-      if (!(Test-Path "$ort/include/onnxruntime_cxx_api.h") -or !(Test-Path "$ort/lib/onnxruntime.lib")) { throw 'ORT SDK missing' }
+      $header = Get-ChildItem deps -Recurse -Filter onnxruntime_cxx_api.h | Select-Object -First 1
+      $lib = Get-ChildItem deps -Recurse -Filter onnxruntime.lib | Where-Object { $_.FullName -notmatch 'arm64|win-x86' } | Select-Object -First 1
+      $dll = Get-ChildItem deps -Recurse -Filter onnxruntime.dll | Where-Object { $_.FullName -notmatch 'arm64|win-x86' } | Select-Object -First 1
+      if (!$header -or !$lib -or !$dll) { throw 'ORT native x64 SDK missing headers/import library/runtime' }
+      $inc = $header.Directory.FullName
+      $libdir = $lib.Directory.FullName
+      $bindir = $dll.Directory.FullName
       $vswhere = Join-Path "${env:ProgramFiles(x86)}" 'Microsoft Visual Studio\Installer\vswhere.exe'
       $vs = (& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1)
       if (!$vs) { throw 'MSVC installation missing' }
@@ -22,7 +46,7 @@ build_script:
       $cmd = @(
         '@echo off',
         ('call "' + $vcvars + '" || exit /b 1'),
-        ('cl /nologo /std:c++17 /EHsc /O2 /W4 /MD /I"' + $ort + '\include" scene3d\da3_preflight.cpp /Fe:artifacts\DA3-Preflight.exe /link /LIBPATH:"' + $ort + '\lib" onnxruntime.lib || exit /b 1'),
+        ('cl /nologo /std:c++17 /EHsc /O2 /W4 /MD /I"' + $inc + '" scene3d\da3_preflight.cpp /Fe:artifacts\DA3-Preflight.exe /link /LIBPATH:"' + $libdir + '" onnxruntime.lib || exit /b 1'),
         'cl /nologo /std:c++17 /EHsc /O2 /W4 /MD scene3d\scene_flow.cpp /Fe:artifacts\SceneFlow.exe || exit /b 1',
         'exit /b 0'
       )
@@ -31,8 +55,11 @@ build_script:
       if ($LASTEXITCODE -ne 0 -or !(Test-Path artifacts/DA3-Preflight.exe)) { throw 'native DA3 compile failed' }
       & artifacts/SceneFlow.exe --selftest
       if ($LASTEXITCODE -ne 0) { throw '3D scene flow tests failed' }
-      Copy-Item "$ort/lib/*.dll" artifacts
-      Copy-Item "$ort/LICENSE" artifacts/ONNX-RUNTIME-LICENSE.txt
+      Copy-Item "$bindir/*.dll" artifacts
+      Copy-Item shader-artifacts/* artifacts
+      $license = Get-ChildItem deps -Recurse -File | Where-Object { $_.Name -in @('LICENSE','LICENSE.txt') } | Select-Object -First 1
+      if ($license) { Copy-Item $license.FullName artifacts/ONNX-RUNTIME-LICENSE.txt }
+      if (!(Test-Path artifacts/onnxruntime_providers_tensorrt.dll)) { throw 'TensorRT provider DLL missing from GPU package' }
       & artifacts/DA3-Preflight.exe --selftest
       if ($LASTEXITCODE -ne 0) { throw 'shape test failed' }
       & artifacts/DA3-Preflight.exe --providers
