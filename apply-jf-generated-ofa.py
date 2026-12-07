@@ -1,4 +1,4 @@
-"""Wire the separate hardware NVOFA session into all generated submissions.
+"""Wire the separate hardware NVOFA session into every admitted presentation.
 Keep native NGX output, all image protection disabled and real capture
 history unchanged. Never use the post-warp RGB as a future anchor.
 """
@@ -27,11 +27,12 @@ def compositor(s):
         }""")
     a="        ID3D12Resource* mv=p.historyValid>.5f?nativeFlow_[UINT(p.keyR)]:nullptr;"
     b=r'''        ID3D12Resource* mv=p.historyValid>.5f?nativeFlow_[UINT(p.keyR)]:nullptr;
-        const bool generatedFlow=!real;
+        const bool generatedFlow=true;
         if(generatedFlow){
             if(!haveReal_)throw std::runtime_error("Generated NVOFA missing real anchor");
             // Fresh extrapolated RGB always compares with latest unwarped real.
-            // A spare-slot warp of a real anchor compares the real pair.
+            // Real presentations and spare-slot real warps compare the real pair.
+            // The first real anchor is duplicated by the existing cache initialization.
             const UINT current=cacheIsReal_?index_:2u;
             const UINT reference=cacheIsReal_?1u-index_:index_;
             auto* referenceColor=real_[reference].Get();
@@ -61,6 +62,6 @@ edit(root/"v130_protected_warp.h",compositor)
 # Document exactly what is measured: complete final GPU work includes
 # input conversion, a hardware OFA queue wait, dense expansion and NGX.
 p=Path("fg/FrameWarp.ini");s=p.read_text(encoding="utf-8")
-s=sub(s,"[LateWarp]\n","[LateWarp]\n; Strict generated-frame OFA trial: second hardware session, half-resolution R8, 4x4 FAST.\n")
+s=sub(s,"[LateWarp]\n","[LateWarp]\n; Strict all-presentation OFA trial: second hardware session, half-resolution R8, 2x2 FAST.\n")
 p.write_text(s,encoding="utf-8")
-print("Generated-frame hardware OFA: each non-real presentation executes the D3D12 API on unwarped source and latest real reference; explicit GPU fences; no temporal hints or synthetic feedback.")
+print("Generated-frame hardware OFA: every admitted presentation executes the D3D12 API on unwarped source and latest real reference; explicit GPU fences; no temporal hints or synthetic feedback.")
