@@ -1,0 +1,31 @@
+name: Game hands and weapon viewmodel training
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/viewmodel_train.py
+      - .github/workflows/viewmodel-training.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install teacher and student dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install "transformers==4.57.1" "huggingface_hub>=0.34,<1" av opencv-python-headless numpy pillow
+      - name: Generate gameplay masks and train viewmodel student
+        run: python -u training/viewmodel_train.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: game-viewmodel-research
+          path: viewmodel-results/
+          if-no-files-found: warn
