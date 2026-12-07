@@ -1,4 +1,4 @@
-version: '3.1.{build}'
+version: '3.2.{build}'
 image: Visual Studio 2022
 platform: x64
 configuration: Release
@@ -58,7 +58,6 @@ build_script:
       Copy-Item scene3d/nvofa_depth_fusion.hlsl shader-artifacts
       'Four DXIL kernels compiled; not executed on GPU. NVOFA backward/forward S10.5 2x2 input, calibrated same-scale depth/camera and protection mask required. No live FG or NGX connection.' | Set-Content shader-artifacts/VERIFICATION.txt
       Compress-Archive -Path shader-artifacts/* -DestinationPath Scene3D-DXIL.zip -Force
-      Push-AppveyorArtifact Scene3D-DXIL.zip
       $url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-gpu-1.22.0.zip'
       if (!(Fetch-Archive $url 'ort.zip')) {
         Write-Host 'Trying official Microsoft NuGet Windows GPU package'
@@ -96,7 +95,7 @@ build_script:
       # VC runtime used by ORT's DLL (the executable itself uses /MT).
       $crtRoot = Join-Path $vs.Trim() 'VC\Redist\MSVC'
       if (Test-Path $crtRoot) {
-        $crt = Get-ChildItem $crtRoot -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $crt = Get-ChildItem $crtRoot -Directory | Where-Object { $_.Name -match '^[0-9]+[.][0-9]+([.][0-9]+){0,2}$' } | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path (Join-Path $_ 'vcruntime140.dll') } | Select-Object -First 1
         if ($crt) { Copy-Item "$crt/*.dll" artifacts -Force }
       }
       if (!(Test-Path artifacts/onnxruntime.dll)) { throw 'Packaged ORT core DLL missing' }
@@ -125,8 +124,19 @@ build_script:
       if ($code -ne 0) { throw 'provider availability check failed' }
       @('Target: Windows x64 RTX Blackwell','ORT 1.22.0; TensorRT 10.9; CUDA 12.8; cuDNN 9.x; current NVIDIA driver','Model: external fixed-shape DA3 multiview ONNX with named outputs; weights not supplied','Provider listing does not prove GPU loading/inference','Live NVOFA bridge and NGX depth registration not implemented') | Set-Content artifacts/RUNTIME-REQUIREMENTS.txt
       'MSVC x64 native DA3 preflight. Explicit ORT core load, shape/provider and synthetic 3D motion/projection tests only; CPU reference scene-flow outputs individual estimated RGB/depth/XYZ/displacement/validity files; actual GPU inference, model weights, CUDA/TensorRT libraries, live FG and NGX integration are NOT validated or included.' | Set-Content artifacts/BUILD-VERIFICATION.txt
+      # The GitHub Windows PowerShell wrapper propagates LASTEXITCODE.
+      # Start-Process does not update it; all subprocesses above are checked.
+      # Only explicitly return success after checking the final artifacts.
+      foreach ($file in @('DA3-Preflight.exe','SceneFlow.exe','onnxruntime.dll','onnxruntime_providers_shared.dll','onnxruntime_providers_tensorrt.dll','Fusion.dxil','DepthPass.dxil','OwnerPass.dxil','Resolve.dxil','RUNTIME-REQUIREMENTS.txt','BUILD-VERIFICATION.txt')) {
+        $p = Join-Path 'artifacts' $file
+        if (!(Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) { throw "Missing or empty artifact: $file" }
+      }
+      Write-Host "All compiled preflight checks passed. GPU inference not tested."
+      exit 0
 artifacts:
   - path: artifacts
-    name: DA3-Native-Preflight
+    name: DA3-NVOFA-Scene3D-Preflight-Windows-x64
     type: zip
+  - path: Scene3D-DXIL.zip
+    name: Scene3D-DXIL
 test: off
