@@ -34,7 +34,12 @@ def compositor(s):
             // A spare-slot warp of a real anchor compares the real pair.
             const UINT current=cacheIsReal_?index_:2u;
             const UINT reference=cacheIsReal_?1u-index_:index_;
+            auto* referenceColor=real_[reference].Get();
+            // Explicitly establish compute SRV states, even when the
+            // compositor's ordinary Read state is pixel-only.
+            if(Read!=npsr){Barrier(l,input,Read,npsr);Barrier(l,referenceColor,Read,npsr);}
             generatedOFA_.RecordInput(l,current,reference);
+            if(Read!=npsr){Barrier(l,input,npsr,Read);Barrier(l,referenceColor,npsr,Read);}
             HR(l->Close(),"Generated NVOFA input close");
             ID3D12CommandList* prep[]={l};
             queue->ExecuteCommandLists(1,prep);
