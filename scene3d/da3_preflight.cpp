@@ -52,7 +52,8 @@ int wmain(int argc,wchar_t** argv){
     auto info=session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
     auto shape=info.GetShape();
     require(info.GetElementType()==ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,"expected FP32 image input; TensorRT FP16 execution");
-    require(shape.size()==4&&shape[0]==2&&shape[1]==3,"expected two-view NCHW input");
+    require((shape.size()==5&&shape[0]==1&&shape[1]==2&&shape[2]==3)||(shape.size()==4&&shape[0]==2&&shape[1]==3),"expected fixed 1x2x3xHxW DA3 input or explicit squeezed adapter");
+    const auto height=shape[shape.size()-2],width=shape.back();
     auto n=count(shape);
     require(fs::file_size(input)==n*sizeof(float),"input byte count mismatch");
     std::vector<float> pixels(n);
@@ -67,11 +68,15 @@ int wmain(int argc,wchar_t** argv){
     for(size_t i=0;i<session.GetOutputCount();++i){auto p=session.GetOutputNameAllocated(i,alloc);available.emplace_back(p.get());}
     for(auto p:names)require(std::find(available.begin(),available.end(),p)!=available.end(),"model missing required scene output");
     auto outputs=session.Run(Ort::RunOptions{nullptr},&inputName,&tensor,1,names.data(),names.size());
-    const std::array<std::vector<int64_t>,4> expected={std::vector<int64_t>{2,1,shape[2],shape[3]},std::vector<int64_t>{2,1,shape[2],shape[3]},std::vector<int64_t>{2,3,4},std::vector<int64_t>{2,3,3}};
+    const std::array<std::vector<int64_t>,4> expected={std::vector<int64_t>{2,1,height,width},std::vector<int64_t>{2,1,height,width},std::vector<int64_t>{2,3,4},std::vector<int64_t>{2,3,3}};
     for(size_t i=0;i<outputs.size();++i){
        auto t=outputs[i].GetTensorTypeAndShapeInfo();
        require(t.GetElementType()==ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,"expected FP32 output");
-       require(t.GetShape()==expected[i],"scene output shape mismatch");
+       auto actual=t.GetShape();
+       if(actual.size()>expected[i].size()&&actual.front()==1)actual.erase(actual.begin());
+       bool compatible=actual==expected[i];
+       if(i<2){compatible=compatible||actual==std::vector<int64_t>{2,height,width}||actual==std::vector<int64_t>{1,2,height,width}||actual==std::vector<int64_t>{1,2,1,height,width};}
+       require(compatible,"scene output shape mismatch (requires named DA3 export adapter)");
        auto len=t.GetElementCount();
        auto* data=outputs[i].GetTensorData<float>();
        require(std::all_of(data,data+len,[](float x){return std::isfinite(x);}),"nonfinite scene output");
