@@ -1,0 +1,76 @@
+name: Unified FG model and online adaptation tests
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/unified_fg.py
+      - training/unified_online.py
+      - training/test_unified_online.py
+      - .github/workflows/unified-fg.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: compact-motion-v4-research
+          run-id: 47823564390
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: models/compact-motion-v4-research
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-protection-v2-research
+          run-id: 47823564390
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: models/native-protection-v2-research
+      - uses: actions/download-artifact@v4
+        with:
+          name: focused-cs2-motion
+          run-id: 47828201536
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: models/focused-cs2-motion
+      - uses: actions/download-artifact@v4
+        with:
+          name: focused-cs2-protection
+          run-id: 47828201536
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: models/focused-cs2-protection
+      - uses: actions/download-artifact@v4
+        with:
+          name: focused-lol-motion
+          run-id: 47828201536
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: models/focused-lol-motion
+      - uses: actions/download-artifact@v4
+        with:
+          name: focused-lol-protection
+          run-id: 47828201536
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: models/focused-lol-protection
+      - name: Install CPU export and test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy onnx onnxruntime
+      - name: Export single unified graph and verify against original models
+        run: python -u training/unified_fg.py
+      - name: Verify online learner staging
+        run: python -u training/test_unified_online.py
+      - name: Include worker and model contract
+        run: |
+          cp training/unified_fg.py training/unified_online.py training/test_unified_online.py unified-results/
+          printf '%s\n' 'Research model package, not an integrated FG application. Motion inputs: completed real-pair 22-feature vectors plus 6-value persistence. Protection input: 20 native-pixel temporal features. Game IDs 0 universal, 1 CS2, 2 LoL. The worker requires an external real-frame feature producer; no automatic game capture or raw screenshot recording. Only explicit known mask labels are trained; unknown pixels use -1. Staged updates must be independently benchmarked and promoted at a session boundary. No hands/gun model, no TensorRT engine, no measured 1ms latency.' > unified-results/README.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: unified-fg-research-model
+          path: unified-results/
+          if-no-files-found: warn
