@@ -137,6 +137,15 @@ jobs:
           if ($code -ne 0) { throw 'provider availability check failed' }
           @('Target: Windows x64 RTX Blackwell','ORT 1.22.0; TensorRT 10.9; CUDA 12.8; cuDNN 9.x; current NVIDIA driver','Model: external fixed-shape DA3 multiview ONNX with named outputs; weights not supplied','Provider listing does not prove GPU loading/inference','Live NVOFA bridge and NGX depth registration not implemented') | Set-Content artifacts/RUNTIME-REQUIREMENTS.txt
           'MSVC x64 native DA3 preflight. Explicit ORT core load, shape/provider and synthetic 3D motion/projection tests only; CPU reference scene-flow outputs individual estimated RGB/depth/XYZ/displacement/validity files; actual GPU inference, model weights, CUDA/TensorRT libraries, live FG and NGX integration are NOT validated or included.' | Set-Content artifacts/BUILD-VERIFICATION.txt
+          # The GitHub Windows PowerShell wrapper propagates LASTEXITCODE.
+          # Start-Process does not update it; all subprocesses above are checked.
+          # Only explicitly return success after checking the final artifacts.
+          foreach ($file in @('DA3-Preflight.exe','SceneFlow.exe','onnxruntime.dll','onnxruntime_providers_shared.dll','onnxruntime_providers_tensorrt.dll','Fusion.dxil','DepthPass.dxil','OwnerPass.dxil','Resolve.dxil','RUNTIME-REQUIREMENTS.txt','BUILD-VERIFICATION.txt')) {
+            $p = Join-Path 'artifacts' $file
+            if (!(Test-Path -LiteralPath $p -PathType Leaf) -or (Get-Item -LiteralPath $p).Length -le 0) { throw "Missing or empty artifact: $file" }
+          }
+          Write-Host "All compiled preflight checks passed. GPU inference not tested."
+          exit 0
       - name: Upload compiled shaders
         if: always()
         uses: actions/upload-artifact@v4
