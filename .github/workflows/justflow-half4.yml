@@ -1,7 +1,7 @@
-name: FG V3 Independent Camera Pacing Windows
+name: FG V3 Distinct Capture Anchors Windows
 on:
   push:
-    branches: [fg-v3-camera-independent-pacing]
+    branches: [fg-v3-distinct-capture-anchors]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +57,8 @@ jobs:
           if ($LASTEXITCODE) { throw "V3 camera-only integration failed" }
           python apply-v3-independent-pacing.py
           if ($LASTEXITCODE) { throw "V3 independent pacing patch failed" }
+          python apply-v3-distinct-capture.py
+          if ($LASTEXITCODE) { throw "V3 duplicate capture patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -155,10 +157,10 @@ jobs:
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
           Copy-Item v3-model/README-INTEGRATION.txt package/START-HERE.txt
           Copy-Item v3-model/MODEL-NOTICE.txt package
-          "Windows build and CPU/shader tests passed. V3 camera-only path: original trained weights, native 4:3 NvFBC CUDA capture, no OFA or NGX/Reflex 2 calls, bounded local online gain learning and saved profile. Conservative screen-region protection is not automatic semantic segmentation. Independent capture worker, nonblocking sync-0 presents, explicit Dynamic target and V3CameraStats.txt counters; actual game pose, zoom, scanout and latency unverified. Original FG mode remains available via INI and requires its original runtime DLLs." | Set-Content package/BUILD-VERIFICATION.txt
+          "Windows build and CPU/shader tests passed. V3 camera-only path: original trained weights, native 4:3 NvFBC CUDA capture, no OFA or NGX/Reflex 2 calls, bounded local online gain learning and saved profile. Conservative screen-region protection is not automatic semantic segmentation. Independent capture worker, full-RGB GPU signature duplicate rejection (32KiB signature readback only), nonblocking sync-0 presents, explicit Dynamic target and V3CameraStats.txt counters; actual game pose, zoom, scanout and latency unverified. Original FG mode remains available via INI and requires its original runtime DLLs." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V3-Independent-Pacing-Windows-x64
+          name: FG-V3-Distinct-Capture-Anchors-Windows-x64
           path: package/
           if-no-files-found: error
