@@ -83,8 +83,8 @@ build_script:
       $cmd = @(
         '@echo off',
         ('call "' + $vcvars + '" || exit /b 1'),
-        ('cl /nologo /std:c++17 /EHsc /O2 /W4 /MD /I"' + $inc + '" scene3d\da3_preflight.cpp /Fe:artifacts\DA3-Preflight.exe /link /LIBPATH:"' + $libdir + '" onnxruntime.lib || exit /b 1'),
-        'cl /nologo /std:c++17 /EHsc /O2 /W4 /MD scene3d\scene_flow.cpp /Fe:artifacts\SceneFlow.exe || exit /b 1',
+        ('cl /nologo /std:c++17 /EHsc /O2 /W4 /MT /I"' + $inc + '" scene3d\da3_preflight.cpp /Fe:artifacts\DA3-Preflight.exe || exit /b 1'),
+        'cl /nologo /std:c++17 /EHsc /O2 /W4 /MT scene3d\scene_flow.cpp /Fe:artifacts\SceneFlow.exe || exit /b 1',
         'exit /b 0'
       )
       Set-Content -LiteralPath compile-da3.cmd -Value $cmd -Encoding ASCII
@@ -92,17 +92,39 @@ build_script:
       if ($code -ne 0 -or !(Test-Path artifacts/DA3-Preflight.exe)) { throw 'native DA3 compile failed' }
       $code = Invoke-Native (Join-Path $PWD 'artifacts/SceneFlow.exe') @('--selftest')
       if ($code -ne 0) { throw '3D scene flow tests failed' }
-      Copy-Item "$bindir/*.dll" artifacts
+      Copy-Item "$bindir/*.dll" artifacts -Force
+      # VC runtime used by ORT's DLL (the executable itself uses /MT).
+      $crtRoot = Join-Path $vs.Trim() 'VC\Redist\MSVC'
+      if (Test-Path $crtRoot) {
+        $crt = Get-ChildItem $crtRoot -Directory | Sort-Object Name -Descending | ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($crt) { Copy-Item "$crt/*.dll" artifacts -Force }
+      }
+      if (!(Test-Path artifacts/onnxruntime.dll)) { throw 'Packaged ORT core DLL missing' }
+      Get-ChildItem artifacts -Filter *.dll | Select-Object Name,Length | Format-Table -AutoSize | Out-Host
+      # Record actual PE import tables; useful if a transitive DLL is missing.
+      $diag = @(
+        '@echo off',
+        ('call "' + $vcvars + '" || exit /b 1'),
+        'dumpbin /dependents artifacts\DA3-Preflight.exe || exit /b 1',
+        'dumpbin /dependents artifacts\onnxruntime.dll || exit /b 1',
+        'dumpbin /dependents artifacts\onnxruntime_providers_tensorrt.dll || exit /b 1',
+        'exit /b 0'
+      )
+      Set-Content -LiteralPath diagnose-da3.cmd -Value $diag -Encoding ASCII
+      $code = Invoke-Native 'cmd.exe' @('/d','/c','diagnose-da3.cmd')
+      if ($code -ne 0) { throw 'PE dependency inspection failed' }
       Copy-Item shader-artifacts/* artifacts
       $license = Get-ChildItem deps -Recurse -File | Where-Object { $_.Name -in @('LICENSE','LICENSE.txt') } | Select-Object -First 1
       if ($license) { Copy-Item $license.FullName artifacts/ONNX-RUNTIME-LICENSE.txt }
       if (!(Test-Path artifacts/onnxruntime_providers_tensorrt.dll)) { throw 'TensorRT provider DLL missing from GPU package' }
       $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--selftest')
       if ($code -ne 0) { throw 'shape test failed' }
+      $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--runtime')
+      if ($code -ne 0) { throw 'ORT core runtime loading failed; inspect dependency list and Win32 error above' }
       $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--providers')
       if ($code -ne 0) { throw 'provider availability check failed' }
       @('Target: Windows x64 RTX Blackwell','ORT 1.22.0; TensorRT 10.9; CUDA 12.8; cuDNN 9.x; current NVIDIA driver','Model: external fixed-shape DA3 multiview ONNX with named outputs; weights not supplied','Provider listing does not prove GPU loading/inference','Live NVOFA bridge and NGX depth registration not implemented') | Set-Content artifacts/RUNTIME-REQUIREMENTS.txt
-      'MSVC x64 native DA3 preflight. Shape/provider and synthetic 3D motion/projection tests only; CPU reference scene-flow outputs individual estimated RGB/depth/XYZ/displacement/validity files; actual GPU inference, model weights, CUDA/TensorRT libraries, live FG and NGX integration are NOT validated or included.' | Set-Content artifacts/BUILD-VERIFICATION.txt
+      'MSVC x64 native DA3 preflight. Explicit ORT core load, shape/provider and synthetic 3D motion/projection tests only; CPU reference scene-flow outputs individual estimated RGB/depth/XYZ/displacement/validity files; actual GPU inference, model weights, CUDA/TensorRT libraries, live FG and NGX integration are NOT validated or included.' | Set-Content artifacts/BUILD-VERIFICATION.txt
 artifacts:
   - path: artifacts
     name: DA3-Native-Preflight
