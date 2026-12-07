@@ -81,4 +81,7 @@ s=sub(s,"; 48 pixels at 1080p, scaled by output height. 0 disables cap.\nmax_war
     "; 24 pixels at 1080p, scaled by output height. 0 disables cap.\nmax_warp_pixels_at_1080=24")
 p.write_text(s,encoding="utf-8")
 edit("main.cpp",lambda s:sub(s,'L"max_warp_pixels_at_1080",48,','L"max_warp_pixels_at_1080",24,'))
+# The setting is loaded by App initialization and consumed in the GPU loop.
+edit("jf_warp_bound.h",lambda s:sub(s,"namespace jf {","namespace jf {\ninline unsigned maxWarpPixels=24;"))
+edit("main.cpp",lambda s:sub(sub(s,"const UINT maxWarpPixels=std::min<UINT>","jf::maxWarpPixels=std::min<UINT>"),"float(maxWarpPixels)","float(jf::maxWarpPixels)"))
 print("LateWarp quality guard: native unwarped HUD restore, analytic rotational reference, edge preservation, native NGX retained; no FG algorithm changes.")
