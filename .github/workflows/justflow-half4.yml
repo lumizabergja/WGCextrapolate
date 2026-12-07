@@ -1,7 +1,7 @@
-name: FG JustFlow native 4x4 hybrid Intel
+name: FG JustFlow native 2x2 Tensor refinement
 on:
   push:
-    branches: [fg-justflow-native4-hybrid-intel]
+    branches: [fg-justflow-native2-tensor-refine]
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,6 +37,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Native 4x4 cached protection patch failed" }
           python apply-jf-hybrid-intel.py
           if ($LASTEXITCODE) { throw "Hybrid Intel patch failed" }
+          python apply-jf-native2-tensor.py
+          if ($LASTEXITCODE) { throw "Native 2x2 Tensor patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -46,6 +48,17 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Assemble actual FP16 Tensor Core PTX for Blackwell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install nvidia-cuda-nvcc-cu12==12.9.86
+          if ($LASTEXITCODE) { throw 'CUDA assembler install failed' }
+          $site = python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+          $ptxas = Get-ChildItem $site -Filter ptxas.exe -Recurse | Select-Object -First 1
+          if (!$ptxas) { throw 'CUDA assembler not found' }
+          & $ptxas.FullName -arch=sm_120 fg/source/jf_tensor_refine.ptx -o fg/jf-tensor-refine.cubin
+          if ($LASTEXITCODE) { throw 'Tensor Core PTX validation failed' }
       - name: Compile existing FG application
         shell: powershell
         working-directory: fg
@@ -102,10 +115,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Original JustFlow compute warp (buffer binding adapter and optional native center), native capture-sized R8 grayscale via specialized CUDA pixel kernel, 4x4 FAST, no downscaling, original StaticWeight cached in R32_FLOAT per admitted real-pair flow generation during first generated dispatch, original even prediction fractions with retained dynamic target, no-backlog pacing and 50ms safety cap. Stable LateWarp unchanged. Native-size cached predictions render directly into BGRA without an intermediate blit; first predictions and scaled output retain original compute-to-BGRA. Optional Intel D3D11 worker analyzes existing 32x18 motion-grid readback for coherent temporal acceleration; uses matching-pair result only and never blocks render thread, bounded +/-10 percent horizon scale, opt out with FG_DISABLE_INTEL_PREDICT=1. No raw cross-adapter frame transfers, Intel FEI or actual second optical flow. Not a byte-identical standalone JustFlow pipeline: CUDA OFA backend and separate grayscale textures retained. Original-protection compute extrapolation, with optional native circle (radius and outer feather, output pixels, defaults 0/0), kept separately from NGX LateWarp input using a dedicated world-only texture and composed after NGX; original JustFlow gray/warp/nowarp and mouse model adapted to FG capture and scheduling; native-resolution CUDA OFA. Adaptive 0–3 ms prediction with stop and reversal guards, background mouse calibration, reused NGX registration, and spare-slot independent LateWarp refresh. Capture dispatcher priority, early mailbox wake, short recycle watchdog, uncapped dynamic generated-frame quota, rapid source cadence adaptation, 50 ms motion horizon and cached LateWarp at low FPS. Stable per-real-anchor camera calibration, cached flow-generation masks, continuous residual camera offset, tapered prediction freshness, and speculative compositor admission only when the final GPU fence is complete. Latest completed flow used for LateWarp; manual rects supported; no WoW addon strip. Optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
+          "Original JustFlow compute warp (buffer binding adapter and optional native center), native capture-sized R8 grayscale via specialized CUDA pixel kernel, 2x2 FAST, no downscaling. Experimental learned FP16 WMMA residual correction in place of packed-flow copy, bounded to 0.5 pixel per axis, synthetic training only; no TensorRT dependency or full-frame neural reconstruction. Disable with FG_DISABLE_TENSOR_REFINE=1., original StaticWeight cached in R32_FLOAT per admitted real-pair flow generation during first generated dispatch, original even prediction fractions with retained dynamic target, no-backlog pacing and 50ms safety cap. Stable LateWarp unchanged. Native-size cached predictions render directly into BGRA without an intermediate blit; first predictions and scaled output retain original compute-to-BGRA. Optional Intel D3D11 worker analyzes existing 32x18 motion-grid readback for coherent temporal acceleration; uses matching-pair result only and never blocks render thread, bounded +/-10 percent horizon scale, opt out with FG_DISABLE_INTEL_PREDICT=1. No raw cross-adapter frame transfers, Intel FEI or actual second optical flow. Not a byte-identical standalone JustFlow pipeline: CUDA OFA backend and separate grayscale textures retained. Original-protection compute extrapolation, with optional native circle (radius and outer feather, output pixels, defaults 0/0), kept separately from NGX LateWarp input using a dedicated world-only texture and composed after NGX; original JustFlow gray/warp/nowarp and mouse model adapted to FG capture and scheduling; native-resolution CUDA OFA. Adaptive 0–3 ms prediction with stop and reversal guards, background mouse calibration, reused NGX registration, and spare-slot independent LateWarp refresh. Capture dispatcher priority, early mailbox wake, short recycle watchdog, uncapped dynamic generated-frame quota, rapid source cadence adaptation, 50 ms motion horizon and cached LateWarp at low FPS. Stable per-real-anchor camera calibration, cached flow-generation masks, continuous residual camera offset, tapered prediction freshness, and speculative compositor admission only when the final GPU fence is complete. Latest completed flow used for LateWarp; manual rects supported; no WoW addon strip. Optional native NGX LateWarp on real and generated images. Requires user-supplied nvngx_latewarp.dll for LateWarp, and original signed Streamline runtime for presenter Reflex. No live RTX or NGX validation." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-JustFlow-Native4-Hybrid-Intel-Windows-x64
+          name: FG-JustFlow-Native2-Tensor-Refine-Windows-x64
           path: package/
           if-no-files-found: error
