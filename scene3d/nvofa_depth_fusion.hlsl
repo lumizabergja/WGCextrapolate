@@ -33,11 +33,12 @@ float3 unproject(float2 p,float z,float4 k,float4 r0,float4 r1,float4 r2){
  float3 q=float3((p-k.zw)*z/k.xy,z)-float3(r0.w,r1.w,r2.w);
  return q.x*r0.xyz+q.y*r1.xyz+q.z*r2.xyz;
 }
-float2 vectorAt(Texture2D<int2> f,float2 p){
+float2 readFlow(bool reverse,int2 p){return reverse?float2(backward.Load(int3(p,0))):float2(forward.Load(int3(p,0)));}
+float2 vectorAt(bool reverse,float2 p){
  float2 q=(p+.5)*.5-.5;int2 a=int2(floor(q));float2 t=frac(q);
- int2 hi=int2(gridW-1,gridH-1);
- float2 v0=lerp(float2(f.Load(int3(clamp(a,0,hi),0))),float2(f.Load(int3(clamp(a+int2(1,0),0,hi),0))),t.x);
- float2 v1=lerp(float2(f.Load(int3(clamp(a+int2(0,1),0,hi),0))),float2(f.Load(int3(clamp(a+1,0,hi),0))),t.x);
+ int2 hi=int2(gridW-1,gridH-1),lo=int2(0,0);
+ float2 v0=lerp(readFlow(reverse,clamp(a,lo,hi)),readFlow(reverse,clamp(a+int2(1,0),lo,hi)),t.x);
+ float2 v1=lerp(readFlow(reverse,clamp(a+int2(0,1),lo,hi)),readFlow(reverse,clamp(a+int2(1,1),lo,hi)),t.x);
  return lerp(v0,v1,t.y)/32.0;
 }
 [numthreads(8,8,1)] void Fusion(uint3 tid:SV_DispatchThreadID){
@@ -48,10 +49,10 @@ float2 vectorAt(Texture2D<int2> f,float2 p){
  float3 now=unproject(float2(p),z,curK,curR0,curR1,curR2);
  if(!all(isfinite(now)))return;
  worldPoint[p]=float4(now,1);
- float2 b=vectorAt(backward,float2(p)),old=float2(p)+b;
+ float2 b=vectorAt(true,float2(p)),old=float2(p)+b;
  if(!inside(old))return;
  // Reject mismatches with bidirectional flow; nearest depth avoids blending edges.
- if(length(b+vectorAt(forward,old))>1.5)return;
+ if(length(b+vectorAt(false,old))>1.5)return;
  int2 ip=int2(round(old));
  float d=prevDepth.Load(int3(ip,0)),c0=prevConf.Load(int3(ip,0));
  if(!depthOk(d,c0))return;
