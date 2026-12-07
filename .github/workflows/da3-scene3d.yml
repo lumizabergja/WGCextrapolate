@@ -109,7 +109,50 @@ jobs:
           # VC runtime used by ORT's DLL (the executable itself uses /MT).
           $crtRoot = Join-Path $vs.Trim() 'VC\Redist\MSVC'
           if (Test-Path $crtRoot) {
-            $crt = Get-ChildItem $crtRoot -Directory | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path $_ } | Select-Object -First 1
+            $crt = Get-ChildItem $crtRoot -Directory | Where-Object { $_.Name -match '^\d+\.\d+(\.\d+){0,2}
+            if ($crt) { Write-Host "VC CRT: $crt"; Copy-Item "$crt/*.dll" artifacts -Force } else { Write-Host "No versioned app-local CRT directory; testing installed runner runtime." }
+          }
+          if (!(Test-Path artifacts/onnxruntime.dll)) { throw 'Packaged ORT core DLL missing' }
+          Get-ChildItem artifacts -Filter *.dll | Select-Object Name,Length | Format-Table -AutoSize | Out-Host
+          # Record actual PE import tables; useful if a transitive DLL is missing.
+          $diag = @(
+            '@echo off',
+            ('call "' + $vcvars + '" || exit /b 1'),
+            'dumpbin /dependents artifacts\DA3-Preflight.exe || exit /b 1',
+            'dumpbin /dependents artifacts\onnxruntime.dll || exit /b 1',
+            'dumpbin /dependents artifacts\onnxruntime_providers_tensorrt.dll || exit /b 1',
+            'exit /b 0'
+          )
+          Set-Content -LiteralPath diagnose-da3.cmd -Value $diag -Encoding ASCII
+          $code = Invoke-Native 'cmd.exe' @('/d','/c','diagnose-da3.cmd')
+          if ($code -ne 0) { throw 'PE dependency inspection failed' }
+          Copy-Item shader-artifacts/* artifacts
+          $license = Get-ChildItem deps -Recurse -File | Where-Object { $_.Name -in @('LICENSE','LICENSE.txt') } | Select-Object -First 1
+          if ($license) { Copy-Item $license.FullName artifacts/ONNX-RUNTIME-LICENSE.txt }
+          if (!(Test-Path artifacts/onnxruntime_providers_tensorrt.dll)) { throw 'TensorRT provider DLL missing from GPU package' }
+          $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--selftest')
+          if ($code -ne 0) { throw 'shape test failed' }
+          $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--runtime')
+          if ($code -ne 0) { throw 'ORT core runtime loading failed; inspect dependency list and Win32 error above' }
+          $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--providers')
+          if ($code -ne 0) { throw 'provider availability check failed' }
+          @('Target: Windows x64 RTX Blackwell','ORT 1.22.0; TensorRT 10.9; CUDA 12.8; cuDNN 9.x; current NVIDIA driver','Model: external fixed-shape DA3 multiview ONNX with named outputs; weights not supplied','Provider listing does not prove GPU loading/inference','Live NVOFA bridge and NGX depth registration not implemented') | Set-Content artifacts/RUNTIME-REQUIREMENTS.txt
+          'MSVC x64 native DA3 preflight. Explicit ORT core load, shape/provider and synthetic 3D motion/projection tests only; CPU reference scene-flow outputs individual estimated RGB/depth/XYZ/displacement/validity files; actual GPU inference, model weights, CUDA/TensorRT libraries, live FG and NGX integration are NOT validated or included.' | Set-Content artifacts/BUILD-VERIFICATION.txt
+      - name: Upload compiled shaders even if runtime validation fails
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Scene3D-DXIL-Windows-x64
+          path: shader-artifacts/
+          if-no-files-found: warn
+      - name: Upload validated native preflight
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DA3-NVOFA-Scene3D-Preflight-Windows-x64
+          path: artifacts/
+          if-no-files-found: error
+ } | Sort-Object { [version]$_.Name } -Descending | ForEach-Object { Join-Path $_.FullName 'x64\Microsoft.VC143.CRT' } | Where-Object { Test-Path (Join-Path $_ 'vcruntime140.dll') } | Select-Object -First 1
             if ($crt) { Copy-Item "$crt/*.dll" artifacts -Force }
           }
           if (!(Test-Path artifacts/onnxruntime.dll)) { throw 'Packaged ORT core DLL missing' }
