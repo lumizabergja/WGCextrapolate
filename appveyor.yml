@@ -8,6 +8,42 @@ branches:
 build_script:
   - ps: |
       $ErrorActionPreference = 'Stop'
+      $ProgressPreference = 'SilentlyContinue'
+      function Invoke-Native([string]$exe, [string[]]$arguments) {
+        $out = [IO.Path]::GetTempFileName()
+        $err = [IO.Path]::GetTempFileName()
+        try {
+          Write-Host "START: $exe $($arguments -join ' ')"
+          $p = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          $null = $p.Handle
+          if (!$p.WaitForExit(720000)) {
+            $p.Kill()
+            $p.WaitForExit()
+            throw "Native command timed out: $exe"
+          }
+          $p.WaitForExit()
+          $p.Refresh()
+          if (Test-Path $out) { Get-Content $out | Write-Host }
+          if (Test-Path $err) { Get-Content $err | Write-Host }
+          $code = $p.ExitCode
+          if ($null -eq $code) { throw "No exit code: $exe" }
+          Write-Host "EXIT: $code"
+          return [int]$code
+        } finally {
+          Remove-Item $out,$err -Force -ErrorAction SilentlyContinue
+        }
+      }
+      function Fetch-Archive([string]$url, [string]$dest) {
+        if (Test-Path $dest) { Remove-Item $dest -Force }
+        $code = Invoke-Native 'curl.exe' @('--fail','--location','--silent','--show-error','--retry','2','--connect-timeout','20','--max-time','180','--retry-max-time','600','--output',$dest,$url)
+        if ($code -ne 0 -or !(Test-Path $dest)) { return $false }
+        if ((Get-Item $dest).Length -lt 1024) { return $false }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        try {
+          $z = [IO.Compression.ZipFile]::OpenRead((Resolve-Path $dest).Path)
+          try { return ($z.Entries.Count -gt 0) } finally { $z.Dispose() }
+        } catch { Write-Host "Invalid archive: $_"; return $false }
+      }
       New-Item -ItemType Directory -Force artifacts,shader-artifacts | Out-Null
       $dxc = Get-Command dxc.exe -ErrorAction SilentlyContinue
       if ($dxc) { $compiler = $dxc.Source } else {
@@ -16,25 +52,26 @@ build_script:
         $compiler = $dxc.FullName
       }
       foreach ($entry in @('Fusion','DepthPass','OwnerPass','Resolve')) {
-        & $compiler -T cs_6_0 -E $entry -O3 -Ges -Fo "shader-artifacts/$entry.dxil" scene3d/nvofa_depth_fusion.hlsl
-        if ($LASTEXITCODE -ne 0 -or !(Test-Path "shader-artifacts/$entry.dxil")) { throw "NVOFA depth fusion shader $entry compile failed" }
+        $code = Invoke-Native $compiler @('-T','cs_6_0','-E',$entry,'-O3','-Ges','-Fo',"shader-artifacts/$entry.dxil",'scene3d/nvofa_depth_fusion.hlsl')
+        if ($code -ne 0 -or !(Test-Path "shader-artifacts/$entry.dxil")) { throw "NVOFA depth fusion shader $entry compile failed" }
       }
       Copy-Item scene3d/nvofa_depth_fusion.hlsl shader-artifacts
       'Four DXIL kernels compiled; not executed on GPU. NVOFA backward/forward S10.5 2x2 input, calibrated same-scale depth/camera and protection mask required. No live FG or NGX connection.' | Set-Content shader-artifacts/VERIFICATION.txt
       Compress-Archive -Path shader-artifacts/* -DestinationPath Scene3D-DXIL.zip -Force
       Push-AppveyorArtifact Scene3D-DXIL.zip
       $url = 'https://github.com/microsoft/onnxruntime/releases/download/v1.22.0/onnxruntime-win-x64-gpu-1.22.0.zip'
-      & curl.exe --fail --location --retry 2 --connect-timeout 20 --max-time 600 --output ort.zip $url
-      if ($LASTEXITCODE -ne 0) {
+      if (!(Fetch-Archive $url 'ort.zip')) {
         Write-Host 'Trying official Microsoft NuGet Windows GPU package'
-        & curl.exe --fail --location --retry 2 --connect-timeout 20 --max-time 600 --output ort.zip 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.22.0/microsoft.ml.onnxruntime.gpu.windows.1.22.0.nupkg'
-        if ($LASTEXITCODE -ne 0) { throw 'ORT GPU dependency download failed' }
+        if (!(Fetch-Archive 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.gpu.windows/1.22.0/microsoft.ml.onnxruntime.gpu.windows.1.22.0.nupkg' 'ort.zip')) { throw 'ORT GPU dependency download failed or invalid ZIP' }
       }
       Expand-Archive -LiteralPath ort.zip -DestinationPath deps -Force
       $header = Get-ChildItem deps -Recurse -Filter onnxruntime_cxx_api.h | Select-Object -First 1
       $lib = Get-ChildItem deps -Recurse -Filter onnxruntime.lib | Where-Object { $_.FullName -notmatch 'arm64|win-x86' } | Select-Object -First 1
       $dll = Get-ChildItem deps -Recurse -Filter onnxruntime.dll | Where-Object { $_.FullName -notmatch 'arm64|win-x86' } | Select-Object -First 1
       if (!$header -or !$lib -or !$dll) { throw 'ORT native x64 SDK missing headers/import library/runtime' }
+      Write-Host "ORT header: $($header.FullName)"
+      Write-Host "ORT import library: $($lib.FullName)"
+      Write-Host "ORT runtime: $($dll.FullName)"
       $inc = $header.Directory.FullName
       $libdir = $lib.Directory.FullName
       $bindir = $dll.Directory.FullName
@@ -51,19 +88,20 @@ build_script:
         'exit /b 0'
       )
       Set-Content -LiteralPath compile-da3.cmd -Value $cmd -Encoding ASCII
-      & cmd.exe /d /c compile-da3.cmd
-      if ($LASTEXITCODE -ne 0 -or !(Test-Path artifacts/DA3-Preflight.exe)) { throw 'native DA3 compile failed' }
-      & artifacts/SceneFlow.exe --selftest
-      if ($LASTEXITCODE -ne 0) { throw '3D scene flow tests failed' }
+      $code = Invoke-Native 'cmd.exe' @('/d','/c','compile-da3.cmd')
+      if ($code -ne 0 -or !(Test-Path artifacts/DA3-Preflight.exe)) { throw 'native DA3 compile failed' }
+      $code = Invoke-Native (Join-Path $PWD 'artifacts/SceneFlow.exe') @('--selftest')
+      if ($code -ne 0) { throw '3D scene flow tests failed' }
       Copy-Item "$bindir/*.dll" artifacts
       Copy-Item shader-artifacts/* artifacts
       $license = Get-ChildItem deps -Recurse -File | Where-Object { $_.Name -in @('LICENSE','LICENSE.txt') } | Select-Object -First 1
       if ($license) { Copy-Item $license.FullName artifacts/ONNX-RUNTIME-LICENSE.txt }
       if (!(Test-Path artifacts/onnxruntime_providers_tensorrt.dll)) { throw 'TensorRT provider DLL missing from GPU package' }
-      & artifacts/DA3-Preflight.exe --selftest
-      if ($LASTEXITCODE -ne 0) { throw 'shape test failed' }
-      & artifacts/DA3-Preflight.exe --providers
-      if ($LASTEXITCODE -ne 0) { throw 'provider availability check failed' }
+      $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--selftest')
+      if ($code -ne 0) { throw 'shape test failed' }
+      $code = Invoke-Native (Join-Path $PWD 'artifacts/DA3-Preflight.exe') @('--providers')
+      if ($code -ne 0) { throw 'provider availability check failed' }
+      @('Target: Windows x64 RTX Blackwell','ORT 1.22.0; TensorRT 10.9; CUDA 12.8; cuDNN 9.x; current NVIDIA driver','Model: external fixed-shape DA3 multiview ONNX with named outputs; weights not supplied','Provider listing does not prove GPU loading/inference','Live NVOFA bridge and NGX depth registration not implemented') | Set-Content artifacts/RUNTIME-REQUIREMENTS.txt
       'MSVC x64 native DA3 preflight. Shape/provider and synthetic 3D motion/projection tests only; CPU reference scene-flow outputs individual estimated RGB/depth/XYZ/displacement/validity files; actual GPU inference, model weights, CUDA/TensorRT libraries, live FG and NGX integration are NOT validated or included.' | Set-Content artifacts/BUILD-VERIFICATION.txt
 artifacts:
   - path: artifacts
