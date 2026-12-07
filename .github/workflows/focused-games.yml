@@ -1,0 +1,74 @@
+name: CS2 and League focused motion and protection
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/focused_sources.py
+      - training/focused_motion.py
+      - training/focused_protection.py
+      - .github/workflows/focused-games.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  motion:
+    strategy:
+      fail-fast: false
+      matrix:
+        game: [cs2, lol]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: compact-motion-v4-research
+          run-id: 47823564390
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prior
+      - name: Install
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install "huggingface_hub>=0.26,<2" av opencv-python-headless numpy
+      - name: Train title-specific motion
+        run: python -u training/focused_motion.py ${{ matrix.game }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: focused-${{ matrix.game }}-motion
+          path: focused-${{ matrix.game }}-motion/
+          if-no-files-found: warn
+  protection:
+    strategy:
+      fail-fast: false
+      matrix:
+        game: [cs2, lol]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-protection-v2-research
+          run-id: 47823564390
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prior
+      - name: Install
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install "huggingface_hub>=0.26,<2" av opencv-python-headless numpy
+      - name: Train title-specific HUD and reticle or cursor
+        run: python -u training/focused_protection.py ${{ matrix.game }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: focused-${{ matrix.game }}-protection
+          path: focused-${{ matrix.game }}-protection/
+          if-no-files-found: warn
