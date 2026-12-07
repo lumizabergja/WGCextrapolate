@@ -88,7 +88,7 @@ def extrap(s):
     for delim in ["JFCOMPUTE","JFDIRECT"]:
         a=s.index('R"'+delim+'(')+len('R"'+delim+'(');b=s.index(')'+delim+'";',a)
         s=s[:a]+shader(s[a:b])+s[b:]
-    s=sub(s,"bool priorHudValid=false) {","bool priorHudValid=false,float mouseX=0.f,float mouseY=0.f) {")
+    s=sub(s,"bool reuseWeights=false,bool priorHudValid=false) {","bool reuseWeights=false,bool priorHudValid=false,float mouseX=0.f,float mouseY=0.f) {")
     s=sub(s,"UINT reuseWeights,priorHudValid;};","UINT reuseWeights,priorHudValid;float mouseX,mouseY;};")
     s=sub(s,"static_assert(sizeof(Constants)==56);","static_assert(sizeof(Constants)==64);")
     s=sub(s,"reuseWeights?1u:0u,priorHudValid?1u:0u};","reuseWeights?1u:0u,priorHudValid?1u:0u,mouseX,mouseY};")
