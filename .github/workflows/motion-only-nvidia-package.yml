@@ -1,0 +1,74 @@
+name: FG Motion Only Responsive Mouse NVIDIA package
+on:
+  push:
+    branches: [fg-motion-only-nvidia-package]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: FG-Motion-Only-Responsive-Mouse-Windows-x64
+          run-id: 47852103549
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: package
+      - name: Bundle official production NVIDIA Streamline runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $url = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.7.32/streamline-sdk-v2.7.32.zip'
+          Invoke-WebRequest -Uri $url -OutFile streamline.zip
+          $archiveHash = (Get-FileHash streamline.zip -Algorithm SHA256).Hash
+          Expand-Archive streamline.zip -DestinationPath streamline -Force
+          $core = @(Get-ChildItem streamline -Filter sl.interposer.dll -Recurse | Where-Object { $_.Directory.Name -eq 'x64' -and $_.Directory.Parent.Name -eq 'bin' })
+          if ($core.Count -ne 1) { throw 'Unable to locate unique official production x64 runtime' }
+          $bin = $core[0].Directory.FullName
+          $sdk = $core[0].Directory.Parent.Parent.FullName
+          $required = @('sl.interposer.dll','sl.common.dll','sl.reflex.dll','sl.pcl.dll')
+          $manifest = @()
+          foreach ($name in $required) {
+            $file = Join-Path $bin $name
+            if (!(Test-Path $file -PathType Leaf)) { throw "Missing NVIDIA runtime: $name" }
+            $sig = Get-AuthenticodeSignature $file
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw "NVIDIA signature validation failed: $name ($($sig.Status))" }
+            Copy-Item $file package
+            $manifest += [PSCustomObject]@{File=$name;SHA256=(Get-FileHash $file).Hash;Signature=$sig.Status.ToString();Signer=$sig.SignerCertificate.Subject}
+          }
+          New-Item -ItemType Directory -Force package/NVIDIA-Licenses | Out-Null
+          foreach ($name in @('license.txt','3rd-party-licenses.md')) {
+            $file = Join-Path $sdk $name
+            if (!(Test-Path $file)) { throw "Missing SDK license: $name" }
+            Copy-Item $file package/NVIDIA-Licenses
+          }
+          foreach ($name in @('reflex.license.txt','NvLowLatencyVk.dll')) {
+            $file = Join-Path $bin $name
+            if (Test-Path $file) {
+              if ($name.EndsWith('.dll')) {
+                $sig = Get-AuthenticodeSignature $file
+                if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'NVIDIA') { throw "NVIDIA signature validation failed: $name" }
+                Copy-Item $file package
+                $manifest += [PSCustomObject]@{File=$name;SHA256=(Get-FileHash $file).Hash;Signature=$sig.Status.ToString();Signer=$sig.SignerCertificate.Subject}
+              } else { Copy-Item $file package/NVIDIA-Licenses }
+            }
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content package/NVIDIA-RUNTIME-MANIFEST.json
+          @"
+          Official Streamline production x64 2.7.32: $url
+          SDK archive SHA256: $archiveHash
+          Compiled FG artifact: run 47852103549, artifact 16074458709.
+          Driver-provided nvcuda.dll, NvFBC64.dll, nvofapi64.dll, nvapi64.dll must come from the installed compatible NVIDIA display driver. Do not copy or replace system driver libraries.
+          LateWarp and DLSS frame generation are not used in this motion-only build.
+          Runtime DLL signatures checked during packaging. Live NVIDIA driver loading and latency require hardware testing.
+          "@ | Set-Content package/NVIDIA-RUNTIME.txt
+          if (!(Test-Path package/FG.exe)) { throw 'Compiled FG executable missing' }
+          Get-ChildItem package -File -Recurse | Where-Object Name -ne 'SHA256.txt' | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName).Hash, $_.FullName.Substring((Resolve-Path package).Path.Length+1) } | Set-Content package/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Motion-Only-Responsive-Mouse-NVIDIA-Windows-x64
+          path: package/
+          if-no-files-found: error
