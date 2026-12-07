@@ -90,6 +90,8 @@ build_script:
       [IO.File]::WriteAllText((Join-Path $PWD 'latewarp-composite.hlsl'), $m.Groups[1].Value)
       $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter fxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
       if (!$fxc) { throw 'fxc missing' }
+      # fxc writes warnings to stderr; use its exit code for compilation failures.
+      $ErrorActionPreference = 'Continue'
       & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
       if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
       & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
