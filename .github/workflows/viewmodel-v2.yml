@@ -1,0 +1,63 @@
+name: CS2 hands and gun V2 cached masks
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/viewmodel_v2_labels.py
+      - training/viewmodel_v2_student.py
+      - .github/workflows/viewmodel-v2.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  labels:
+    strategy:
+      fail-fast: false
+      matrix:
+        split: [train, val, test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install teacher dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install "transformers==4.57.1" "huggingface_hub>=0.34,<1" av opencv-python-headless numpy pillow
+      - name: Generate split masks with progress
+        timeout-minutes: 30
+        run: python -u training/viewmodel_v2_labels.py ${{ matrix.split }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viewmodel-v2-labels-${{ matrix.split }}
+          path: viewmodel-v2-labels-${{ matrix.split }}/
+          if-no-files-found: warn
+  student:
+    needs: labels
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: viewmodel-v2-labels-*
+          path: cache
+      - name: Install student dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy
+      - name: Train and checkpoint lightweight student
+        timeout-minutes: 15
+        run: python -u training/viewmodel_v2_student.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viewmodel-v2-results
+          path: viewmodel-v2-results/
+          if-no-files-found: warn
