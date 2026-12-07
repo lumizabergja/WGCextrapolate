@@ -1,0 +1,192 @@
+name: FG motion only responsive mouse Windows
+on:
+  push:
+    branches: [fg-motion-only-1ms-mouse]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: FG-All-Heads-Native-4x3
+          run-id: 47838337140
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: student
+      - name: Install checkpoint reader
+        shell: pwsh
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          if ($LASTEXITCODE) { throw 'Torch installation failed' }
+          python -m pip install numpy
+          if ($LASTEXITCODE) { throw 'NumPy installation failed' }
+      - name: Expand existing FG source and patch
+        shell: pwsh
+        run: |
+          Expand-Archive FG-RTX5060Ti-V133-Source.zip fg -Force
+          python apply-ultralite.py
+          if ($LASTEXITCODE) { throw "Base patch failed" }
+          python apply-justflow-half.py
+          if ($LASTEXITCODE) { throw "JustFlow patch failed" }
+          python apply-jf-original-assets.py
+          if ($LASTEXITCODE) { throw "Original assets failed" }
+          python apply-jf-original-protection.py
+          if ($LASTEXITCODE) { throw "Original protection patch failed" }
+          python apply-jf-original-center.py
+          if ($LASTEXITCODE) { throw "Native center patch failed" }
+          python apply-jf-adaptive-latewarp.py
+          if ($LASTEXITCODE) { throw "Adaptive LateWarp patch failed" }
+          python apply-jf-capture-first.py
+          if ($LASTEXITCODE) { throw "Capture-first patch failed" }
+          python apply-jf-stable-latewarp.py
+          if ($LASTEXITCODE) { throw "Stable LateWarp patch failed" }
+          python apply-jf-pure-fg.py
+          if ($LASTEXITCODE) { throw "Original compute FG patch failed" }
+          python apply-jf-native4-cache.py
+          if ($LASTEXITCODE) { throw "Native 4x4 cached protection patch failed" }
+          python apply-jf-hybrid-intel.py
+          if ($LASTEXITCODE) { throw "Hybrid Intel patch failed" }
+          python apply-jf-native2-tensor.py
+          if ($LASTEXITCODE) { throw "Native 2x2 Tensor patch failed" }
+          python apply-jf-final-ram.py
+          if ($LASTEXITCODE) { throw "Final RAM patch failed" }
+          python apply-jf-temporal-hud.py
+          if ($LASTEXITCODE) { throw "Temporal HUD patch failed" }
+          python apply-jf-fused-latency.py
+          if ($LASTEXITCODE) { throw "Fused latency patch failed" }
+          python apply-jf-clean-latewarp.py
+          if ($LASTEXITCODE) { throw "Clean LateWarp patch failed" }
+          python apply-jf-off-quality.py
+          if ($LASTEXITCODE) { throw "Off-quality LateWarp patch failed" }
+          python apply-jf-adaptive-quality.py
+          if ($LASTEXITCODE) { throw "Adaptive quality patch failed" }
+          python apply-jf-mouse-frames.py
+          if ($LASTEXITCODE) { throw "Mouse frames patch failed" }
+          python apply-jf-continuous.py
+          if ($LASTEXITCODE) { throw "Continuous prediction patch failed" }
+          python apply-jf-quality-learning.py
+          if ($LASTEXITCODE) { throw "Quality learning patch failed" }
+          python apply-jf-offline-trained.py
+          if ($LASTEXITCODE) { throw "Offline trained patch failed" }
+          python apply-jf-native-all-student.py
+          if ($LASTEXITCODE) { throw 'Student integration failed' }
+          python apply-native-ai-disable-latewarp.py
+          if ($LASTEXITCODE) { throw 'LateWarp disable failed' }
+          python apply-jf-motion-only-native.py
+          if ($LASTEXITCODE) { throw 'Motion-only integration failed' }
+          python apply-jf-responsive-mouse.py
+          if ($LASTEXITCODE) { throw 'Responsive mouse integration failed' }
+          $testPath = 'fg/tests/compile_shaders.cpp'
+          $test = Get-Content $testPath -Raw
+          $oldEntries = '{"VS","PSMask","PSWarp"}'
+          if (!$test.Contains($oldEntries)) { throw 'Unexpected shader validation manifest' }
+          $test = $test.Replace($oldEntries, '{"VS","PSNative"}')
+          Set-Content -Path $testPath -Value $test -Encoding utf8
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Assemble actual FP16 Tensor Core PTX for Blackwell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m pip install nvidia-cuda-nvcc-cu12==12.9.86
+          if ($LASTEXITCODE) { throw 'CUDA assembler install failed' }
+          $site = python -c "import sysconfig; print(sysconfig.get_paths()['purelib'])"
+          $ptxas = Get-ChildItem $site -Filter ptxas.exe -Recurse | Select-Object -First 1
+          if (!$ptxas) { throw 'CUDA assembler not found' }
+          & $ptxas.FullName -arch=sm_120 fg/source/jf_tensor_refine.ptx -o fg/jf-tensor-refine.cubin
+          if ($LASTEXITCODE) { throw 'Tensor Core PTX validation failed' }
+      - name: Compile existing FG application
+        shell: powershell
+        working-directory: fg
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\Build-V117.ps1
+          if (!(Test-Path bin/FG.exe)) { throw "No executable" }
+      - name: Compile all shader variants and pacing checks
+        shell: cmd
+        working-directory: fg
+        run: |
+          python tests/extract_shaders.py || exit /b 1
+          cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib || exit /b 1
+          shader-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1
+          pacing-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_prediction.cpp /Fe:prediction-check.exe || exit /b 1
+          prediction-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_all_fps.cpp /Fe:all-fps-check.exe || exit /b 1
+          all-fps-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_gray_extent.cpp /Fe:gray-extent-check.exe || exit /b 1
+          gray-extent-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_final_ram.cpp /Fe:final-ram-check.exe || exit /b 1
+          final-ram-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_warp_bound.cpp /Fe:warp-bound-check.exe || exit /b 1
+          warp-bound-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_mouse_frames.cpp /Fe:mouse-frames-check.exe || exit /b 1
+          mouse-frames-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_continuous.cpp /Fe:continuous-check.exe || exit /b 1
+          continuous-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_online_learning.cpp /Fe:online-learning-check.exe || exit /b 1
+          online-learning-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_offline_weights.cpp /Fe:offline-weights-check.exe || exit /b 1
+          offline-weights-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_student.cpp /Fe:student-check.exe || exit /b 1
+          student-check.exe || exit /b 1
+      - name: Compile actual JustFlow protection compute shaders and LateWarp compositor
+        shell: pwsh
+        working-directory: fg
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = Get-Content source/v130_protected_warp.h -Raw
+          $m = [regex]::Match($source, '(?s)R"V130\((.*?)\)V130"')
+          if (!$m.Success) { throw 'Missing compositor shader' }
+          [IO.File]::WriteAllText((Join-Path $PWD 'latewarp-composite.hlsl'), $m.Groups[1].Value)
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter fxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'fxc missing' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
+          if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
+          if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
+          foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
+            & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
+            if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
+          }
+          & $fxc.FullName /nologo /T cs_5_0 /E Convert /Fo expand-protect-fused.cso justflow-original/expand-protect-fused.hlsl
+          if ($LASTEXITCODE) { throw 'Fused expansion and protection shader failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PSDirect /Fo warp-direct-cached.cso justflow-original/warp-direct-cached.hlsl
+          if ($LASTEXITCODE) { throw "Direct cached presentation shader failed" }
+          $intel = Get-Content source/jf_intel_predict.h -Raw
+          $m = [regex]::Match($intel, '(?s)R"HLSL\((.*?)\)HLSL"')
+          if (!$m.Success) { throw 'Missing Intel shader' }
+          [IO.File]::WriteAllText((Join-Path $PWD 'intel-predict.hlsl'), $m.Groups[1].Value)
+          & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo intel-predict.cso intel-predict.hlsl
+          if ($LASTEXITCODE) { throw "Intel auxiliary prediction shader failed" }
+      - name: Package FG update
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
+          Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
+          Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
+          New-Item -ItemType Directory -Force package/AI | Out-Null
+          Copy-Item student/* package/AI -Recurse -Force
+          @'
+          FG Motion Only Native - Windows x64.
+          Extract the entire ZIP. Launch FG.exe. Select game and Dynamic 320 FPS.
+          Original motion-only reconstruction and pacing retained. Nonblocking mouse calibration snapshot; actual mouse counts refreshed immediately before draw recording; independent 48px camera correction cap at 1080p. Target less than 1ms added input processing, not 1ms mouse-to-photon; not measured.
+          Only six trained motion residual output channels execute during gameplay. No neural HUD, crosshair, hand or weapon inference. No manual rectangles, center radius/feather or active LateWarp.
+          The existing fused dense flow pass compares stationary and motion-compensated luma hypotheses. A pixel is held exactly at its real-frame RGB value only when the zero-motion hypothesis wins conservatively on observed motion and contrast. No semantic or fixed-screen protection. Flat scenes/ties follow motion rather than pinning the world. Native stretch/resampling may change output pixels.
+          Same learned mouse calibration algorithm, raw mouse correction, original NVOFA 2x2 and bounded adaptive motion gain. No extra GPU dispatch, neural pixel inference or new buffering. Original model files included for provenance; only motion outputs used at runtime.
+          GPU latency, static-mask quality and gameplay smoothness remain unverified. Stationary detection uses luma and imperfect optical flow, so some static pixels may move or moving pixels may be pinned.
+          '@ | Set-Content package/BUILD-VERIFICATION.txt
+          Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Motion-Only-Responsive-Mouse-Windows-x64
+          path: package/
+          if-no-files-found: error
