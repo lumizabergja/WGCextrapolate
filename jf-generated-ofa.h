@@ -70,7 +70,7 @@ cbuffer C:register(b0){uint fw,fh,gw,gh,dw,dh;};
 [numthreads(8,8,1)]
 void CSMain(uint3 id:SV_DispatchThreadID){
  if(id.x>=dw||id.y>=dh)return;
- const float2 q=(float2(id.xy)+.5)*float2(gw,gh)/float2(dw,dh)/4.-.5;
+ const float2 q=(float2(id.xy)+.5)*float2(gw,gh)/float2(dw,dh)/2.-.5;
  const int2 a=int2(floor(q)),lim=int2(fw-1,fh-1);
  const float2 f=frac(q);
  const float2 x0=lerp(float2(flow.Load(int3(clamp(a,0,lim),0))),float2(flow.Load(int3(clamp(a+int2(1,0),0,lim),0))),f.x);
@@ -83,7 +83,7 @@ public:
     void Init(ID3D12Device* dev,ID3D12CommandQueue* queue,ID3D12Resource* real0,ID3D12Resource* real1,ID3D12Resource* generated,UINT dw,UINT dh){
         queue_=queue;dw_=dw;dh_=dh;
         auto desc=generated->GetDesc();w_=UINT(desc.Width);h_=desc.Height;
-        gw_=(w_+1)/2;gh_=(h_+1)/2;fw_=(gw_+3)/4;fh_=(gh_+3)/4;
+        gw_=(w_+1)/2;gh_=(h_+1)/2;fw_=(gw_+1)/2;fh_=(gh_+1)/2;
         lib_=LoadLibraryExW(L"nvofapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         if(!lib_)throw std::runtime_error("Generated NVOFA: driver library missing");
         using Creator=NV_OF_STATUS(NVOFAPI*)(uint32_t,NV_OF_D3D12_API_FUNCTION_LIST*);
@@ -92,10 +92,17 @@ public:
         Check(create(NV_OF_API_VERSION,&fn_),"API");
         if(!fn_.nvCreateOpticalFlowD3D12||!fn_.nvOFInit||!fn_.nvOFRegisterResourceD3D12||
            !fn_.nvOFUnregisterResourceD3D12||!fn_.nvOFExecuteD3D12||!fn_.nvOFDestroy||
-           !fn_.nvOFGetSurfaceFormatCountD3D12||!fn_.nvOFGetSurfaceFormatD3D12)
+           !fn_.nvOFGetSurfaceFormatCountD3D12||!fn_.nvOFGetSurfaceFormatD3D12||!fn_.nvOFGetCaps)
             throw std::runtime_error("Generated NVOFA: incomplete D3D12 interface");
         Check(fn_.nvCreateOpticalFlowD3D12(dev,&session_),"second session");
         if(!session_)throw std::runtime_error("Generated NVOFA: null session");
+        uint32_t gridCount=0;
+        Check(fn_.nvOFGetCaps(session_,NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES,nullptr,&gridCount),"grid caps count");
+        if(!gridCount)throw std::runtime_error("Every-frame NVOFA: no output grids");
+        std::vector<uint32_t> grids(gridCount);
+        Check(fn_.nvOFGetCaps(session_,NV_OF_CAPS_SUPPORTED_OUTPUT_GRID_SIZES,grids.data(),&gridCount),"grid caps");
+        if(std::find(grids.begin(),grids.end(),2u)==grids.end())
+            throw std::runtime_error("Every-frame NVOFA: strict 2x2 output grid unsupported");
         auto supports=[&](NV_OF_BUFFER_USAGE usage,DXGI_FORMAT fmt){
             uint32_t n=0;Check(fn_.nvOFGetSurfaceFormatCountD3D12(session_,usage,NV_OF_MODE_OPTICALFLOW,&n),"format count");
             if(!n)return false;
@@ -107,12 +114,12 @@ public:
            !supports(NV_OF_BUFFER_USAGE_OUTPUT,DXGI_FORMAT_R16G16_SINT))
             throw std::runtime_error("Generated NVOFA: driver lacks D3D12 grayscale/RG16S flow format");
         NV_OF_INIT_PARAMS init{};init.width=gw_;init.height=gh_;
-        init.outGridSize=NV_OF_OUTPUT_VECTOR_GRID_SIZE_4;
+        init.outGridSize=NV_OF_OUTPUT_VECTOR_GRID_SIZE_2;
         init.hintGridSize=NV_OF_HINT_VECTOR_GRID_SIZE_UNDEFINED;
         init.mode=NV_OF_MODE_OPTICALFLOW;init.perfLevel=NV_OF_PERF_LEVEL_FAST;
         init.enableExternalHints=NV_OF_FALSE;init.enableOutputCost=NV_OF_FALSE;
         init.predDirection=NV_OF_PRED_DIRECTION_FORWARD;init.inputBufferFormat=NV_OF_BUFFER_FORMAT_GRAYSCALE8;
-        Check(fn_.nvOFInit(session_,&init),"4x4 FAST grayscale init");
+        Check(fn_.nvOFInit(session_,&init),"2x2 FAST grayscale init (no fallback)");
         HR(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&ready_)),"Generated NVOFA ready fence");
         HR(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&done_)),"Generated NVOFA done fence");
         HR(dev->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&reg_)),"Generated NVOFA registration fence");
