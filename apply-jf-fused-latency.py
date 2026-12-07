@@ -104,8 +104,8 @@ def main(s):
       "                        specDone=")
     # On native dimensions cached direct PS now handles the first prediction
     # too. On scaled dimensions cached compute+blit remains necessary.
-    s=sub(s,"d.v129SpecFence->GetCompletedValue()>=specDone);",
-      "d.v120HistoryFence->GetCompletedValue()>=motionReady[jfFlow]);")
+    s=sub(s,"jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&\n                        d.v129SpecFence->GetCompletedValue()>=specDone);",
+      "jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&\n                        d.v120HistoryFence->GetCompletedValue()>=motionReady[jfFlow]);")
     # Deduplicate already enqueued queue waits, not CPU-observed
     # completion: a queued wait also orders every subsequent submission
     # on that history queue. Never suppress a larger fence value.
