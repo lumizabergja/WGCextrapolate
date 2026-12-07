@@ -188,6 +188,12 @@ def main(s):
       "const bool prepare=haveReal && (!jf::continuousFrames||multiplier_||flowResolved) && synthetic<generatedLimit &&")
     s=sub(s,"if(haveReal && (synthetic<generatedLimit || (v130WarpEnabled_&&d.v130Warp.HasCache())))",
       "if(haveReal && ((synthetic<generatedLimit&&(!jf::continuousFrames||multiplier_||flowResolved)) || (v130WarpEnabled_&&d.v130Warp.HasCache())))")
+    s=sub(s,"auto realGuardEnd=[&](LONGLONG now)->LONGLONG {",
+      "auto realGuardEnd=[&](LONGLONG now)->LONGLONG {\n                if(jf::continuousFrames&&!multiplier_)return 0; // only actual real arrivals preempt continuous mode")
+    s=sub(s,"if(!realReady && haveReal && synthetic<generatedLimit && now.QuadPart-nextSynthetic>=step)",
+      "if(!realReady && haveReal && (!jf::continuousFrames||multiplier_||flowResolved) && synthetic<generatedLimit && now.QuadPart-nextSynthetic>=step)")
+    s=sub(s,"nextSynthetic,lead,synthetic<generatedLimit,warpDeadline,",
+      "nextSynthetic,lead,synthetic<generatedLimit&&(!jf::continuousFrames||multiplier_||flowResolved),warpDeadline,")
     s=sub(s,"            jf::MotionHistory ramHistory;",
       "            jf::MotionHistory ramHistory;\n            jf::RegionalMotion regionalMotion;")
     s=sub(s,"ramHistory.Add(jfT0[i],jfT1[i],jfMedianX[i],jfMedianY[i]);",
