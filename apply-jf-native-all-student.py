@@ -178,7 +178,16 @@ def patch_fused(s):
 p=assets/"expand-protect-fused.hlsl";fused=patch_fused(p.read_text(encoding="utf-8"));p.write_text(fused,encoding="utf-8")
 p=root/"v117_extrapolation.h";s=p.read_text(encoding="utf-8")
 s='#include "jf_student.h"\n'+s
-a=s.index('R"CONVERT(')+len('R"CONVERT(');b=s.index(')CONVERT";',a);s=s[:a]+fused+s[b:]
+a=s.index('R"CONVERT(')+len('R"CONVERT(');b=s.index(')CONVERT";',a);# MSVC limits individual string literal tokens; concatenate smaller raw tokens.
+chunks=[];chunk=""
+for line in fused.splitlines(keepends=True):
+    if len(chunk)+len(line)>8000 and chunk:
+        chunks.append(chunk);chunk=""
+    while len(line)>8000:
+        chunks.append(line[:8000]);line=line[8000:]
+    chunk+=line
+if chunk:chunks.append(chunk)
+s=s[:a]+')CONVERT" R"CONVERT('.join(chunks)+s[b:]
 s=sub(s,"cp[1].Constants.Num32BitValues=7;","cp[1].Constants.Num32BitValues=8;")
 s=sub(s,"const UINT extent[]={flowW_,flowH_,jf::GrayW(w_),jf::GrayH(h_),w_,h_,priorHudValid?1u:0u};",
     "const UINT extent[]={flowW_,flowH_,jf::GrayW(w_),jf::GrayH(h_),w_,h_,priorHudValid?1u:0u,UINT(jf::studentProfile)};")
