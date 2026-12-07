@@ -1,4 +1,8 @@
 // Native Windows DA3 multiview model contract test. Not a presenter.
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#define ORT_API_MANUAL_INIT
 #include <onnxruntime_cxx_api.h>
 #include <filesystem>
 #include <fstream>
@@ -10,10 +14,34 @@
 #include <stdexcept>
 #include <string>
 #include <memory>
+#include <iterator>
 namespace fs=std::filesystem;
 static void require(bool condition,const char* msg){if(!condition)throw std::runtime_error(msg);}
 static size_t count(const std::vector<int64_t>& shape){
     size_t n=1; for(auto d:shape){require(d>0&&d<=4096,"invalid/static extent required");require(n<=100000000/size_t(d),"tensor too large");n*=size_t(d);}return n;
+}
+// Load the packaged runtime explicitly, after the pure math test. Keep the
+// library resident for all ORT objects. Never substitute a system ORT DLL.
+static void initOrt(){
+    wchar_t exe[32768]{};
+    DWORD n=GetModuleFileNameW(nullptr,exe,DWORD(std::size(exe)));
+    require(n>0&&n<std::size(exe),"cannot resolve executable path");
+    auto dll=fs::path(exe).parent_path()/L"onnxruntime.dll";
+    require(fs::is_regular_file(dll),"onnxruntime.dll missing beside executable");
+    HMODULE h=LoadLibraryExW(dll.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if(!h){
+        auto error=GetLastError();
+        throw std::runtime_error("Cannot load packaged onnxruntime.dll or one of its dependencies; Win32 error "+std::to_string(error));
+    }
+    using GetBase=const OrtApiBase* (ORT_API_CALL*)();
+    auto getBase=reinterpret_cast<GetBase>(GetProcAddress(h,"OrtGetApiBase"));
+    require(getBase!=nullptr,"OrtGetApiBase export absent");
+    const auto* base=getBase();
+    require(base!=nullptr,"OrtGetApiBase returned null");
+    const auto* api=base->GetApi(ORT_API_VERSION);
+    require(api!=nullptr,"ORT API version mismatch");
+    Ort::InitApi(api);
+    std::cout<<"Loaded packaged ONNX Runtime "<<base->GetVersionString()<<"\n";
 }
 int wmain(int argc,wchar_t** argv){
  try{
@@ -23,7 +51,9 @@ int wmain(int argc,wchar_t** argv){
         require(bad,"dynamic shape rejection failed");
         std::cout<<"Scene3D shape tests PASS\n";return 0;
     }
+    if(argc==2&&std::wstring(argv[1])==L"--runtime"){initOrt();return 0;}
     if(argc==2&&std::wstring(argv[1])==L"--providers"){
+        initOrt();
         const auto providers=Ort::GetAvailableProviders();
         for(const auto& p:providers)std::cout<<p<<"\n";
         require(std::find(providers.begin(),providers.end(),"TensorrtExecutionProvider")!=providers.end(),"TensorRT provider absent");
@@ -32,6 +62,7 @@ int wmain(int argc,wchar_t** argv){
     require(argc==4,"usage: DA3-Preflight.exe multiview.onnx normalized_nchw_f32.bin output_directory");
     const fs::path model(argv[1]),input(argv[2]),out(argv[3]);
     require(fs::is_regular_file(model),"missing model");
+    initOrt();
     Ort::Env env(ORT_LOGGING_LEVEL_WARNING,"FG-DA3");
     Ort::SessionOptions opt;
     opt.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
