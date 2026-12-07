@@ -1,0 +1,31 @@
+name: Retrieve ABCurves verified prepared examples
+on:
+  push:
+    branches: [cs2-camera-v3-real-data]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  data:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: optima-manent/ABCurves
+          ref: e197441f8d343d3b4a4069c7cae20764d0953d15
+          persist-credentials: false
+          sparse-checkout: |
+            examples
+            docs
+            DATASET_LICENSE.md
+      - run: |
+          mkdir -p data
+          cp examples/aim_{train,val,test}.npz data/
+          cp DATASET_LICENSE.md data/
+          cp docs/DATASET.md data/
+          sha256sum data/* > data/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ABCurves-prepared-aim-traces
+          path: data/
+          if-no-files-found: error
