@@ -1,0 +1,47 @@
+name: Runtime-first unified FG student distillation
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/runtime_student.py
+      - training/student_motion_features.py
+      - training/student_teacher_features.py
+      - training/train_runtime_student.py
+      - .github/workflows/runtime-student.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  distill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: unified-fg-research-model
+          run-id: 47832819592
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: teacher
+      - name: Install training and export dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy opencv-python-headless av huggingface_hub onnx onnxruntime
+      - name: Train shared native-input student and evaluate both tasks
+        run: python -u training/train_runtime_student.py
+      - name: Include runtime feature contract
+        if: always()
+        run: |
+          mkdir -p runtime-student-results
+          cp training/runtime_student.py runtime-student-results/
+          printf '%s\n' 'Single shared 32x16x16 neural graph. Motion rows: four completed real-pair local vectors, four global vectors, confidence and tile coordinates; normalized velocity units. HUD rows: two R8 luma anchors, backward flow, temporal confidence, cross-neighborhood error and contrast, normalized screen coordinates. Task flags 22:24, game flags 24:27. Outputs 0:6 are motion residual /16; outputs 6:9 are background, reticle/cursor and HUD logits. FP16 ONNX is a deployment candidate, not a TensorRT engine or proof of hardware performance. No hands/gun checkpoint. The GPU feature adapter, exact source-pixel compositor and runtime latency measurement must be validated before release.' > runtime-student-results/README.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FG-Runtime-Student-Research
+          path: runtime-student-results/
+          if-no-files-found: warn
