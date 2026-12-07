@@ -1,0 +1,79 @@
+name: FG all-head native-pixel student 4x3
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/train_native_all_student.py
+      - training/prepare_runtime_viewmodel.py
+      - training/native_copy_contract.py
+      - .github/workflows/native-all-student.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  prepare-viewmodel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: viewmodel-v2-labels-*
+          run-id: 47830347671
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: cache
+      - name: Install label dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          python -m pip install numpy opencv-python-headless av "huggingface_hub>=0.34,<1" transformers==4.57.1 pillow
+      - name: Recover real temporal anchors and expand independent validation
+        run: python -u training/prepare_runtime_viewmodel.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: viewmodel-native-features
+          path: viewmodel-native/
+          if-no-files-found: warn
+  distill-all:
+    needs: prepare-viewmodel
+    runs-on: ubuntu-latest
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: viewmodel-native-features
+          path: viewmodel-native
+      - uses: actions/download-artifact@v4
+        with:
+          name: unified-fg-research-model
+          run-id: 47832819592
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: teacher
+      - name: Install training dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install numpy opencv-python-headless av huggingface_hub onnx onnxruntime
+      - name: Check exact-copy CPU contract at both 4x3 sizes
+        run: python -u training/native_copy_contract.py
+      - name: Distill and train all heads of one shared student
+        run: python -u training/train_native_all_student.py
+      - name: Write deployment contract
+        if: always()
+        run: |
+          mkdir -p native-all-student-results
+          cp training/runtime_student.py training/native_copy_contract.py native-all-student-results/
+          printf '%s\n' 'One 800-parameter 32->16->16 network. Output 0:6 motion, 6:9 background/reticle/HUD, 9:11 independent hands and gun logits. Row 27 indicates 4:3. Thresholds selected on validation only. Final compositor must copy latest real source texels wherever any protected mask is true, including after optional LateWarp. No model-based reconstruction of selected pixels. CPU contract test is not GPU validation. 4:3 augmentations approximate native capture geometry; hands/gun pseudo-labels are not human ground truth. Runtime integration, TensorRT, online neural training and actual latency are still unverified.' > native-all-student-results/README.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FG-All-Heads-Native-4x3
+          path: native-all-student-results/
+          if-no-files-found: warn
