@@ -1,0 +1,38 @@
+name: Motion V3 long-history training
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/motion_v3.py
+      - .github/workflows/motion-v3.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gameplay-motion-research-results
+          run-id: 47817588745
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prior
+      - name: Install training dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install "huggingface_hub>=0.26,<2" av opencv-python-headless numpy
+      - name: Train long-history correction model
+        run: python -u training/motion_v3.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: motion-v3-research-results
+          path: motion-v3-results/
+          if-no-files-found: warn
