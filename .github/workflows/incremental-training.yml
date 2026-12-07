@@ -1,0 +1,59 @@
+name: Incremental gameplay and HUD training
+on:
+  push:
+    branches: [fg-hud-lol-training]
+    paths:
+      - training/incremental_train.py
+      - training/hud_train.py
+      - .github/workflows/incremental-training.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  motion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: gameplay-motion-research-results
+          run-id: 47817588745
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: prior
+      - name: Install dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install "huggingface_hub>=0.26,<2" av opencv-python-headless numpy
+      - name: Continue previous motion checkpoint
+        run: python -u training/incremental_train.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: incremental-motion-results
+          path: incremental-results/
+          if-no-files-found: warn
+  hud:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install "huggingface_hub>=0.26,<2" opencv-python-headless numpy
+      - name: Train HUD and crosshair localization
+        run: python -u training/hud_train.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: hud-location-results
+          path: hud-results/
+          if-no-files-found: warn
