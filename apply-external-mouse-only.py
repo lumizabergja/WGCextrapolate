@@ -880,3 +880,237 @@ assert "Copy(l,cache_.Get(),generatedSource)" not in cs
 assert "d.v130Warp.RealTarget(realIndex)" in main
 assert "d.v130Warp.RealTargetRtv(realIndex)" in main
 print("DirectLatency V2: RAW directly to alternating retained real texture, native copy or identical 4:3 scaling shader, no steady-state backbuffer-history copy, original protection and capture fences retained.")
+
+
+# V3: fit only the effective camera gains and capture-to-pose age.
+# A small bounded CPU worker consumes existing completed OFA samples.
+# No new GPU work, no future frame wait, no input smoothing, no FOV fit.
+(root/"jf_camera_calibration.h").write_text(r'''#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+namespace jf {
+constexpr unsigned CalDelays=13,CalWindow=64;
+struct CameraCalibration {double x=1.,y=1.;unsigned delay=0;}; // delay bins of 2 ms
+struct CalObservation {
+    double mx=0,my=0;
+    std::array<double,CalDelays> px{},py{};
+};
+inline double CalGain(double cross,double energy,double current){
+    return energy>100.?std::clamp(cross/energy,.85,1.15):current;
+}
+inline CameraCalibration FitCamera(const CalObservation* obs,unsigned n,CameraCalibration current){
+    if(n<24||n>CalWindow||current.delay>=CalDelays)return current;
+    struct Fit {double x=1,y=1,loss=1e9;};
+    std::array<Fit,CalDelays> fits{};
+    double total=0;
+    for(unsigned i=0;i<n;++i)total+=obs[i].mx*obs[i].mx+obs[i].my*obs[i].my;
+    if(total<1200.||!std::isfinite(total))return current;
+    for(unsigned d=0;d<CalDelays;++d){
+        double xx=0,yy=0,xm=0,ym=0;
+        for(unsigned i=0;i<n;++i){
+            const auto& o=obs[i];
+            xx+=o.px[d]*o.px[d];yy+=o.py[d]*o.py[d];
+            xm+=o.px[d]*o.mx;ym+=o.py[d]*o.my;
+        }
+        // Require agreement with the configured direction and enough
+        // excitation. Never invert a mouse axis based on image evidence.
+        if(xx+yy<200.||xm+ym<=0)continue;
+        const double gx=CalGain(xm,xx,current.x),gy=CalGain(ym,yy,current.y);
+        double loss=0;
+        for(unsigned i=0;i<n;++i){
+            const auto& o=obs[i];
+            const double dx=o.mx-gx*o.px[d],dy=o.my-gy*o.py[d];
+            loss+=dx*dx+dy*dy;
+        }
+        fits[d]={gx,gy,loss/total};
+    }
+    unsigned best=current.delay;
+    for(unsigned d=0;d<CalDelays;++d)if(fits[d].loss<fits[best].loss)best=d;
+    // Do not learn on scene cuts, inconsistent motion or ambiguous timing.
+    if(fits[best].loss>.25)return current;
+    if(best!=current.delay&&fits[current.delay].loss-fits[best].loss<.035)best=current.delay;
+    if(fits[best].loss>.25)return current;
+    // Change at most one delay bin and 1% gain per accepted update.
+    if(best!=current.delay){
+        const unsigned next=best>current.delay?current.delay+1:current.delay-1;
+        if(fits[next].loss<=fits[current.delay].loss+.01)current.delay=next;
+        // No gain update until the pose window has caught up.
+        return current;
+    }
+    current.x=std::clamp(current.x+std::clamp(fits[best].x-current.x,-.01,.01),.85,1.15);
+    current.y=std::clamp(current.y+std::clamp(fits[best].y-current.y,-.01,.01),.85,1.15);
+    return current;
+}
+inline std::uint64_t PackCalibration(std::uint32_t epoch,CameraCalibration c){
+    return (std::uint64_t(epoch)<<32)|(std::uint64_t(c.delay)<<24)|
+           (std::uint64_t(std::lround(c.y*1000))<<12)|std::uint64_t(std::lround(c.x*1000));
+}
+inline CameraCalibration ReadCalibration(std::uint64_t v,std::uint32_t epoch){
+    if((v>>32)!=epoch)return {};
+    return {double(v&4095)/1000.,double((v>>12)&4095)/1000.,unsigned((v>>24)&15)};
+}
+}
+''',encoding="utf-8")
+(root/"jf_camera_calibration_worker.h").write_text(r'''#pragma once
+#include "jf_camera_calibration.h"
+#include "jf_mouse.h"
+#include <atomic>
+#include <condition_variable>
+#include <cstring>
+#include <mutex>
+#include <thread>
+namespace jf {
+class CameraCalibrationWorker {
+    struct Job {
+        long long a=0,b=0,hz=0;
+        double gx=0,gy=0,fx=0,fy=0,mx=0,my=0;
+        std::array<float,1152> vectors{};
+        std::uint32_t epoch=0;
+    };
+    std::atomic<std::uint32_t> epoch_{1};
+    std::atomic<std::uint64_t> result_{PackCalibration(1,{})};
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    Job pending_{};
+    bool dirty_=false,stop_=false;
+    std::thread worker_;
+    static bool Observation(const Job& j,CalObservation& o){
+        if(j.hz<=0||j.a<=0||j.b<=j.a||j.b-j.a>j.hz/20||
+           !std::isfinite(j.mx)||!std::isfinite(j.my)||!std::isfinite(j.fx)||
+           !std::isfinite(j.fy)||!std::isfinite(j.gx)||!std::isfinite(j.gy)||
+           j.fx<=0||j.fy<=0)return false;
+        const double mag=std::hypot(j.mx,j.my);
+        if(mag<2.||mag>120.)return false;
+        unsigned coherent=0,valid=0;
+        // Use the interior world-dominated grid, not HUD or weapon edges.
+        for(unsigned y=3;y<12;++y)for(unsigned x=4;x<28;++x){
+            const unsigned i=2*(y*32+x);
+            const double vx=j.vectors[i],vy=j.vectors[i+1];
+            if(!std::isfinite(vx)||!std::isfinite(vy))continue;
+            ++valid;
+            if(std::hypot(vx-j.mx,vy-j.my)<std::max(1.5,mag*.40))++coherent;
+        }
+        if(valid<150||coherent*100<valid*65)return false;
+        o.mx=j.mx;o.my=j.my;
+        for(unsigned d=0;d<CalDelays;++d){
+            const long long shift=j.hz*long long(d*2)/1000;
+            double counts[4]{};
+            if(!MouseAnglesInput(j.a-shift,j.b-shift,j.b,counts))return false;
+            const double ax=counts[0]*j.gx,ay=counts[1]*j.gy;
+            if(!std::isfinite(ax)||!std::isfinite(ay)||std::abs(ax)>.25||std::abs(ay)>.25)return false;
+            o.px[d]=j.fx*std::tan(ax);o.py[d]=j.fy*std::tan(ay);
+        }
+        return true;
+    }
+    void Run(){
+        std::array<CalObservation,CalWindow> window{};
+        unsigned n=0,next=0,since=0;
+        std::uint32_t active=0;
+        CameraCalibration state{};
+        for(;;){
+            Job j{};
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock,[&]{return dirty_||stop_;});
+                if(stop_)return;
+                j=pending_;dirty_=false;
+            }
+            if(j.epoch!=epoch_.load(std::memory_order_acquire))continue;
+            if(active!=j.epoch){active=j.epoch;n=next=since=0;state={};}
+            CalObservation o{};
+            if(!Observation(j,o))continue;
+            window[next]=o;next=(next+1)%CalWindow;n=std::min(n+1,CalWindow);
+            if(++since<12||n<24)continue;
+            since=0;state=FitCamera(window.data(),n,state);
+            if(active==epoch_.load(std::memory_order_acquire))
+                result_.store(PackCalibration(active,state),std::memory_order_release);
+        }
+    }
+public:
+    CameraCalibrationWorker():worker_([this]{Run();}){}
+    ~CameraCalibrationWorker(){
+        {std::lock_guard<std::mutex> lock(mutex_);stop_=true;}
+        cv_.notify_one();worker_.join();
+    }
+    void Reset()noexcept{epoch_.fetch_add(1,std::memory_order_acq_rel);}
+    CameraCalibration Snapshot()const noexcept{
+        const auto e=epoch_.load(std::memory_order_acquire);
+        return ReadCalibration(result_.load(std::memory_order_acquire),e);
+    }
+    void Submit(long long a,long long b,long long hz,double gx,double gy,double fx,double fy,
+                double mx,double my,const float* vectors){
+        std::unique_lock<std::mutex> lock(mutex_,std::try_to_lock);
+        if(!lock.owns_lock())return; // no presentation wait
+        pending_.a=a;pending_.b=b;pending_.hz=hz;
+        pending_.gx=gx;pending_.gy=gy;pending_.fx=fx;pending_.fy=fy;
+        pending_.mx=mx;pending_.my=my;
+        std::memcpy(pending_.vectors.data(),vectors,sizeof(float)*1152);
+        pending_.epoch=epoch_.load(std::memory_order_acquire);
+        dirty_=true;lock.unlock();cv_.notify_one();
+    }
+};
+}
+'''.replace("j.hz*long long(d*2)","j.hz*static_cast<long long>(d*2)"),encoding="utf-8")
+main=p.read_text(encoding="utf-8")
+main='#include "jf_camera_calibration_worker.h"\n'+main
+# Main already has the completed 32x18 readback and the nominal physical
+# camera parameters. The worker uses native source dimensions, not
+# stretched output dimensions, for its optical-flow fit.
+main=one(main,"            jf::MotionHistory ramHistory;",
+    "            jf::MotionHistory ramHistory;\n            jf::CameraCalibrationWorker cameraCalibration;")
+main=one(main,"                        ramHistory.Add(jfT0[i],jfT1[i],jfMedianX[i],jfMedianY[i]);",
+    r'''                        ramHistory.Add(jfT0[i],jfT1[i],jfMedianX[i],jfMedianY[i]);
+                        if(jf::mouseFrames&&v130TanX>0&&v130TanY>0){
+                            constexpr double radians=.017453292519943295;
+                            cameraCalibration.Submit(jfT0[i],jfT1[i],freq,
+                                gMouseSensitivity*gMouseYawDegreesPerCount*radians,
+                                gMouseSensitivity*gMousePitchDegreesPerCount*radians,
+                                double(d.sourceWidth)/(2*v130TanX),double(d.sourceHeight)/(2*v130TanY),
+                                jfMedianX[i],jfMedianY[i],vectors);
+                        }''')
+main=one(main,"ramHistory.Clear();jfWeightGeneration[0]",
+    "ramHistory.Clear();cameraCalibration.Reset();jfWeightGeneration[0]")
+main=one(main,"                        const bool fresh=jf::mouseFrames && ageMs<=50. &&\n                            MouseAnglesInput(previousTime,latestTime,inputNow.QuadPart,counts);",
+    r'''                        const auto cal=cameraCalibration.Snapshot();
+                        const auto shift=freq*static_cast<LONGLONG>(cal.delay*2)/1000;
+                        const bool fresh=jf::mouseFrames && ageMs<=50. &&
+                            MouseAnglesInput(previousTime-shift,latestTime-shift,inputNow.QuadPart,counts);''')
+main=one(main,"                            gMouseSensitivity*gMouseYawDegreesPerCount*rad,\n                            gMouseSensitivity*gMousePitchDegreesPerCount*rad,",
+    "                            gMouseSensitivity*gMouseYawDegreesPerCount*rad*cal.x,\n                            gMouseSensitivity*gMousePitchDegreesPerCount*rad*cal.y,")
+p.write_text(main,encoding="utf-8")
+# Unit tests cover bounded fitting, insufficient samples, timing
+# discrimination and epoch invalidation; no real gameplay is simulated.
+rt=Path("fg/tests/jf_final_ram.cpp")
+s=rt.read_text(encoding="utf-8")
+s='#include "../source/jf_camera_calibration.h"\n'+s
+s=one(s,"int main(){",r'''int main(){
+ {
+  jf::CalObservation o[48]{};
+  for(unsigned i=0;i<48;++i){
+   const double v=(i%2?1.:-1.)*(5.+i%7);
+   o[i].mx=v*1.10;o[i].my=v*.90;
+   for(unsigned d=0;d<jf::CalDelays;++d){o[i].px[d]=v;o[i].py[d]=v;}
+  }
+  jf::CameraCalibration c{};
+  assert(jf::FitCamera(o,12,c).x==1.);
+  for(unsigned i=0;i<25;++i)c=jf::FitCamera(o,48,c);
+  assert(std::abs(c.x-1.10)<.001&&std::abs(c.y-.90)<.001&&c.delay==0);
+  for(unsigned i=0;i<48;++i){
+   for(unsigned d=0;d<jf::CalDelays;++d){
+    const double v=(i%2?1.:-1.)*(5.+i%7);
+    o[i].px[d]=o[i].py[d]=(d==0?-v:v);
+   }
+  }
+  const auto timed=jf::FitCamera(o,48,c);
+  assert(timed.delay==1);
+  const auto packed=jf::PackCalibration(7,timed);
+  assert(jf::ReadCalibration(packed,7).delay==1);
+  assert(jf::ReadCalibration(packed,8).x==1.);
+  for(auto& v:o){v.mx=0;v.my=0;}
+  assert(jf::FitCamera(o,48,c).x==c.x);
+ }
+''')
+rt.write_text(s,encoding="utf-8")
+print("V3 automatic camera calibration: background bounded fit of nominal yaw/pitch and 0-24ms pose age, coherent world motion admission, epoch reset, atomic snapshot, unchanged FOV and protection.")
