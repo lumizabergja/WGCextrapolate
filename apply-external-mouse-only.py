@@ -607,3 +607,191 @@ assert cs.index("std::memcpy(poseMapped_")<cs.index("queue->ExecuteCommandLists(
 assert cs.count("SetGraphicsRootConstantBufferView(1,poseAddress_")==1
 assert "if(p.dx==0.f && p.dy==0.f)" not in cs
 print("HyperLatency: persistent fence-owned CBV, optional GPU upload heap, post-Close pre-submit input latch, exact zero-motion pixel path. No in-flight writes.")
+
+
+# DirectLatency: two native-size prediction render targets. Retain the
+# last accepted one directly and render the next prediction into the other.
+# All producer and consumer fences are preserved. The retained image is
+# never the next speculative destination, even across real-frame arrivals.
+(root/"jf_direct_surfaces.h").write_text(r'''#pragma once
+namespace jf {
+inline constexpr unsigned NoPrediction=2;
+inline constexpr unsigned NextPrediction(unsigned retained) noexcept {
+    return retained==0?1u:0u;
+}
+inline constexpr unsigned PredictionTable(unsigned surface,unsigned realIndex) noexcept {
+    return 6u+2u*surface+realIndex;
+}
+}
+''',encoding="utf-8")
+main=p.read_text(encoding="utf-8")
+main='#include "jf_direct_surfaces.h"\n'+main
+main=one(main,"    ComPtr<ID3D12Resource> v129Surface;",
+    "    ComPtr<ID3D12Resource> v129Surface,v129SurfaceAlternate;")
+main=one(main,'            D3D12_DESCRIPTOR_HEAP_DESC sr{};sr.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;sr.NumDescriptors=1;',
+    r'''            if(v130WarpEnabled_){
+                HR(d.device->CreateCommittedResource(&sh,D3D12_HEAP_FLAG_NONE,&sd,
+                    D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&d.v129SurfaceAlternate)),
+                    "DirectLatency alternate prediction surface");
+                d.v130Warp.BindDirectPredictions(d.device.Get(),d.v129Surface.Get(),d.v129SurfaceAlternate.Get());
+            }
+            D3D12_DESCRIPTOR_HEAP_DESC sr{};sr.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;sr.NumDescriptors=v130WarpEnabled_?2u:1u;''')
+main=one(main,"            const auto specRtv=d.v129RtvHeap->GetCPUDescriptorHandleForHeapStart();\n            d.device->CreateRenderTargetView(d.v129Surface.Get(),nullptr,specRtv);",
+    r'''            const auto specRtv0=d.v129RtvHeap->GetCPUDescriptorHandleForHeapStart();
+            auto specRtv1=specRtv0;
+            specRtv1.ptr+=d.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            d.device->CreateRenderTargetView(d.v129Surface.Get(),nullptr,specRtv0);
+            if(v130WarpEnabled_)d.device->CreateRenderTargetView(d.v129SurfaceAlternate.Get(),nullptr,specRtv1);
+            auto specRtv=specRtv0;
+            ID3D12Resource* specTarget=d.v129Surface.Get();''')
+main=one(main,'                    HR(d.v129SpecAllocator->Reset(),"V129 speculative allocator reset");',
+    r'''                    if(v130WarpEnabled_){
+                        // A completed final graphics fence is already required
+                        // by this launch condition, as is the previous spec fence.
+                        const unsigned writeSlot=jf::NextPrediction(d.v130Warp.RetainedPrediction());
+                        specTarget=writeSlot?d.v129SurfaceAlternate.Get():d.v129Surface.Get();
+                        specRtv=writeSlot?specRtv1:specRtv0;
+                    }
+                    HR(d.v129SpecAllocator->Reset(),"V129 speculative allocator reset");''')
+main=one(main,"d.extrapolator.Draw(d.v129SpecList.Get(),d.rootSignature.Get(),d.v129Surface.Get(),specRtv,",
+    "d.extrapolator.Draw(d.v129SpecList.Get(),d.rootSignature.Get(),specTarget,specRtv,")
+main=one(main,"(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,",
+    "(!real&&!reuseWarp)?specTarget:nullptr,")
+main=one(main,"if(!real&&!reuseWarp)specCopyDone=warpDone; // protect FG source until cache copy completes",
+    "if(!real&&!reuseWarp)specCopyDone=warpDone; // protect directly sampled prediction until final fence")
+p.write_text(main,encoding="utf-8")
+
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,'#include "dlss_bridge.h"','#include "dlss_bridge.h"\n#include "jf_direct_surfaces.h"')
+cs=one(cs,"    UINT64 busy_[Ring]{};",
+    r'''    UINT64 busy_[Ring]{};
+    ComPtr<ID3D12Resource> directPrediction_[2];
+    unsigned retainedPrediction_=jf::NoPrediction;
+    ComPtr<ID3D12CommandAllocator> directBundleAllocator_;
+    ComPtr<ID3D12GraphicsCommandList> directBundles_[Ring][6];
+    bool directBundlesReady_=false;''')
+cs=one(cs,"sh.NumDescriptors=6*TexCount;","sh.NumDescriptors=10*TexCount;")
+# All descriptors are immutable once initialized. The two generated
+# texture variants each have both current-real/mask index combinations.
+# Use device-created SRVs, not CopyDescriptors from a shader-visible heap.
+cs=one(cs,"    bool HasCache() const {return haveCache_;}",
+    r'''    unsigned RetainedPrediction()const noexcept {
+        return haveCache_&&!cacheIsReal_?retainedPrediction_:jf::NoPrediction;
+    }
+    void BindDirectPredictions(ID3D12Device* dev,ID3D12Resource* a,ID3D12Resource* b){
+        if(!a||!b||a==b)throw std::runtime_error("DirectLatency needs two different prediction textures");
+        directPrediction_[0]=a;directPrediction_[1]=b;
+        for(UINT j=0;j<2;++j)for(UINT i=0;i<2;++i){
+            auto cpu=srv_->GetCPUDescriptorHandleForHeapStart();
+            cpu.ptr+=SIZE_T(jf::PredictionTable(j,i))*TexCount*stride_;
+            ID3D12Resource* rs[]={directPrediction_[j].Get(),real_[i].Get(),real_[1-i].Get(),
+                mask_[i].Get(),mask_[1-i].Get(),cache_.Get()};
+            static_assert(sizeof(rs)/sizeof(rs[0])==TexCount);
+            for(auto* r:rs){
+                D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+                desc.Format=r->GetDesc().Format;desc.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+                desc.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                desc.Texture2D.MipLevels=1;
+                dev->CreateShaderResourceView(r,&desc,cpu);cpu.ptr+=stride_;
+            }
+        }
+        // One immutable bundle for each combination of fence-owned pose
+        // slot and immutable SRV table. The parent sets its own backbuffer
+        // RTV, viewport, scissors and resource barriers.
+        HRESULT hr=dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE,
+            IID_PPV_ARGS(&directBundleAllocator_));
+        if(SUCCEEDED(hr)){
+            bool ok=true;
+            for(UINT slot=0;slot<Ring&&ok;++slot)for(UINT t=0;t<6&&ok;++t){
+                auto& bundle=directBundles_[slot][t];
+                hr=dev->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_BUNDLE,
+                    directBundleAllocator_.Get(),nativeComposite_.Get(),IID_PPV_ARGS(&bundle));
+                if(FAILED(hr)){ok=false;break;}
+                bundle->SetGraphicsRootSignature(root_.Get());
+                ID3D12DescriptorHeap* heaps[]={srv_.Get()};
+                bundle->SetDescriptorHeaps(1,heaps);
+                auto gpu=srv_->GetGPUDescriptorHandleForHeapStart();
+                gpu.ptr+=SIZE_T(t+4)*TexCount*stride_;
+                bundle->SetGraphicsRootDescriptorTable(0,gpu);
+                bundle->SetGraphicsRootConstantBufferView(1,poseAddress_+UINT64(slot)*PoseStride);
+                bundle->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                bundle->DrawInstanced(3,1,0,0);
+                ok=SUCCEEDED(bundle->Close());
+            }
+            directBundlesReady_=ok;
+        }
+        // Bundle creation is optional: the ordinary direct-list draw
+        // remains available and uses the same shader and source textures.
+        OutputDebugStringW(directBundlesReady_?L"FG DirectLatency: reusable draw bundles ready\n":
+            L"FG DirectLatency: standard direct-list draw\n");
+    }
+    bool HasCache() const {return haveCache_;}''')
+cs=one(cs,"                if(!generatedSource)throw std::runtime_error(\"V131 completed FG source missing\");\n                Barrier(l,generatedSource,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);\n                Copy(l,cache_.Get(),generatedSource);\n                Barrier(l,generatedSource,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);",
+    r'''                if(generatedSource==directPrediction_[0].Get()&&generatedSource)retainedPrediction_=0;
+                else if(generatedSource==directPrediction_[1].Get()&&generatedSource)retainedPrediction_=1;
+                else throw std::runtime_error("DirectLatency completed prediction texture not registered");
+                // No CopyResource here: the texture remains owned by the
+                // cache until another image replaces it.''')
+cs=one(cs,"            cacheIsReal_=real;haveCache_=true;",
+    "            cacheIsReal_=real;haveCache_=true;\n            if(real)retainedPrediction_=jf::NoPrediction;")
+cs=one(cs,"        auto* input=cacheIsReal_?real_[index_].Get():cache_.Get();",
+    r'''        if(!cacheIsReal_&&retainedPrediction_>1)throw std::runtime_error("DirectLatency no retained prediction");
+        auto* input=cacheIsReal_?real_[index_].Get():directPrediction_[retainedPrediction_].Get();
+        if(!cacheIsReal_)Barrier(l,input,D3D12_RESOURCE_STATE_COMMON,Read);''')
+cs=one(cs,"draw(nativeComposite_.Get(),(cacheIsReal_?4:0)+index_,target);",
+    "draw(nativeComposite_.Get(),cacheIsReal_?4+index_:jf::PredictionTable(retainedPrediction_,index_),target);")
+# Only the final draw uses this lambda now. Keep all CPU mask recording,
+# resource ownership and rectangle restoration unchanged. Reuse bundles
+# only when successfully created; otherwise record the same draw inline.
+a=cs.index("        auto draw=[&](ID3D12PipelineState* ps,UINT table,D3D12_CPU_DESCRIPTOR_HANDLE dst)")
+b=cs.index("\n",cs.index("l->DrawInstanced(3,1,0,0);};",a))
+cs=cs[:a]+r'''        auto draw=[&](ID3D12PipelineState* ps,UINT table,D3D12_CPU_DESCRIPTOR_HANDLE dst){
+            ID3D12DescriptorHeap* heaps[]={srv_.Get()};l->SetDescriptorHeaps(1,heaps);
+            D3D12_VIEWPORT vp{0,0,float(w_),float(h_),0,1};
+            D3D12_RECT sc{0,0,LONG(w_),LONG(h_)};
+            l->RSSetViewports(1,&vp);l->RSSetScissorRects(1,&sc);
+            l->OMSetRenderTargets(1,&dst,FALSE,nullptr);
+            if(directBundlesReady_&&ps==nativeComposite_.Get()&&table>=4&&table<10){
+                l->ExecuteBundle(directBundles_[slot][table-4].Get());
+            }else{
+                l->SetPipelineState(ps);l->SetGraphicsRootSignature(root_.Get());
+                auto gpu=srv_->GetGPUDescriptorHandleForHeapStart();
+                gpu.ptr+=SIZE_T(table)*TexCount*stride_;
+                l->SetGraphicsRootDescriptorTable(0,gpu);
+                l->SetGraphicsRootConstantBufferView(1,poseAddress_+UINT64(slot)*PoseStride);
+                l->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                l->DrawInstanced(3,1,0,0);
+            }
+        };'''+cs[b:]
+cs=one(cs,"        if(measure){\n            l->EndQuery(costQueries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*2+1);",
+    "        if(!cacheIsReal_)Barrier(l,input,Read,D3D12_RESOURCE_STATE_COMMON);\n        if(measure){\n            l->EndQuery(costQueries_.Get(),D3D12_QUERY_TYPE_TIMESTAMP,slot*2+1);")
+# Cached source identity is invalidated on discontinuity. Outstanding work
+# still follows the existing fence checks before any resource is reused.
+cs=one(cs,"void ResetHistory(){haveCache_=haveReal_=cacheIsReal_=false;",
+    "void ResetHistory(){retainedPrediction_=jf::NoPrediction;haveCache_=haveReal_=cacheIsReal_=false;")
+comp.write_text(cs,encoding="utf-8")
+assert "Copy(l,cache_.Get(),generatedSource)" not in cs
+assert "l->ExecuteBundle(directBundles_[slot][table-4].Get())" in cs
+assert "if(!cacheIsReal_)Barrier(l,input,Read,D3D12_RESOURCE_STATE_COMMON);" in cs
+# Verify texture selection and descriptor mapping across consecutive
+# predictions and real-frame resets without requiring a GPU.
+rt=Path("fg/tests/jf_final_ram.cpp")
+s=rt.read_text(encoding="utf-8")
+s='#include "../source/jf_direct_surfaces.h"\n'+s
+s=one(s,"int main(){",r'''int main(){
+ {
+  unsigned retained=jf::NoPrediction;
+  for(unsigned n=0;n<1000;++n){
+    const unsigned next=jf::NextPrediction(retained);
+    assert(next<2&&next!=retained);
+    assert(jf::PredictionTable(next,0)==6+2*next);
+    assert(jf::PredictionTable(next,1)==7+2*next);
+    retained=next;
+    if(n%17==0)retained=jf::NoPrediction;
+  }
+  assert(jf::NextPrediction(0)==1&&jf::NextPrediction(1)==0);
+  assert(jf::NextPrediction(jf::NoPrediction)==0);
+ }
+''')
+rt.write_text(s,encoding="utf-8")
+print("DirectLatency: two immutable prediction SRV/RTV sets, no generated-frame cache copy, optional recorded draw bundles, post-recording pose latch and original protection/fences.")
