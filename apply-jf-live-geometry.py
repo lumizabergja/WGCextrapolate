@@ -37,12 +37,12 @@ def compositor(s):
 edit("v130_protected_warp.h",compositor)
 
 def main(s):
-    anchor="(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,\n                        jfFlow>=0 && jfHudTime[jfFlow]==latestTime && jfT1[jfFlow]==latestTime &&\n                        jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&\n                        d.v129SpecFence->GetCompletedValue()>=specDone);"
+    anchor="(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,\n                        jfFlow>=0 && jfHudTime[jfFlow]==latestTime && jfT1[jfFlow]==latestTime &&\n                        jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&\n                        d.v120HistoryFence->GetCompletedValue()>=motionReady[jfFlow]);"
     s=sub(s,anchor,
       """(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,
                         jfFlow>=0 && jfHudTime[jfFlow]==latestTime && jfT1[jfFlow]==latestTime &&
                         jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&
-                        d.v129SpecFence->GetCompletedValue()>=specDone,
+                        d.v120HistoryFence->GetCompletedValue()>=motionReady[jfFlow],
                         [&](V130ProtectedWarp::Params& late){
                             LARGE_INTEGER nowInput{};QueryPerformanceCounter(&nowInput);
                             float x=0.f,y=0.f;
