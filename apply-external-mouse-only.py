@@ -250,3 +250,143 @@ test.write_text(one(test.read_text(encoding="utf-8"),"    static_assert(sizeof(j
     }
 '''),encoding="utf-8")
 print("Custom all-frame asynchronous reprojection: final input latch, real + extrapolated + spare slots, no NGX LateWarp, existing protection and bounded edges.")
+
+
+# 1 ms internal latency target: no per-report scan on the render thread.
+# Each raw packet carries cumulative displacement, published with the
+# existing atomic sequence. Three timestamp queries replace two walks.
+ringfile=root/"jf_atomic_mouse_ring.h"
+rs=ringfile.read_text(encoding="utf-8")
+rs=one(rs,"std::atomic<int> dx{0},dy{0};","std::atomic<int> dx{0},dy{0};\n        std::atomic<long long> totalX{0},totalY{0};")
+rs=one(rs,"std::atomic<std::uint64_t> end_{0},floor_{0};","std::atomic<std::uint64_t> end_{0},floor_{0};\n    long long totalX_=0,totalY_=0; // single producer only")
+rs=one(rs,"struct View{std::uint64_t begin,end;};","struct View{std::uint64_t begin,end;bool truncated=false;};\n    struct Prefix{long long x=0,y=0;};")
+rs=one(rs,"p.seq.store(n+1);end_.store(n+1,std::memory_order_release);",
+    "totalX_+=s.dx;totalY_+=s.dy;\n        p.totalX.store(totalX_);p.totalY.store(totalY_);\n        p.seq.store(n+1);end_.store(n+1,std::memory_order_release);")
+rs=one(rs,"return {std::min(e,std::max(floor_.load(std::memory_order_acquire),e>Capacity?e-Capacity:0)),e};",
+    "const auto floor=std::min(e,floor_.load(std::memory_order_acquire));\n        const auto earliest=e>Capacity?e-Capacity:0;\n        return {std::max(floor,earliest),e,earliest>floor};")
+rs=one(rs,"    void Clear() noexcept",r'''    // Prefix sums use the same frozen view for all three boundaries.
+    bool ReadPrefix(std::uint64_t n,RawSample& s,Prefix& total)const noexcept {
+        const auto& p=slots_[n%Capacity];
+        if(p.seq.load()!=n+1)return false;
+        s={p.t.load(),p.dx.load(),p.dy.load(),p.held.load()};
+        total={p.totalX.load(),p.totalY.load()};
+        return p.seq.load()==n+1;
+    }
+    bool PrefixAt(long long t,View view,Prefix& total)const noexcept {
+        total={};
+        if(view.begin==view.end)return true;
+        auto lo=view.begin,hi=view.end;
+        RawSample s{};
+        // Late-latching almost always asks for the newest available report.
+        // Bypass the binary search if the newest timestamp is already <= t.
+        if(!ReadPrefix(view.end-1,s,total))return false;
+        if(s.t<=t)return true;
+        while(lo<hi){
+            const auto mid=lo+(hi-lo)/2;
+            if(!Read(mid,s))return false;
+            if(s.t<=t)lo=mid+1;else hi=mid;
+        }
+        if(lo>view.begin)return ReadPrefix(lo-1,s,total);
+        if(!ReadPrefix(view.begin,s,total))return false;
+        // If the ring wrapped, an older interval cannot be reconstructed.
+        // Decline it rather than silently inventing missing input.
+        if(view.truncated && t<s.t)return false;
+        total.x-=s.dx;total.y-=s.dy;
+        return true;
+    }
+    void Clear() noexcept''')
+ringfile.write_text(rs,encoding="utf-8")
+mousecode=mouse.read_text(encoding="utf-8")
+a=mousecode.index("    const auto samples = ring.Snapshot();",mousecode.index("bool MouseAnglesInput("))
+b=mousecode.index("\n    return true;",a)
+mousecode=mousecode[:a]+r'''    // Bounded retry only on a concurrent ring overwrite. No locks,
+    // allocations, mouse prediction, or wait for another report.
+    for(unsigned retry=0;retry<2;++retry){
+        const auto view=ring.Snapshot();
+        jf::RawRing<kRing>::Prefix p0{},p1{},p2{};
+        if(!ring.PrefixAt(previous,view,p0)||!ring.PrefixAt(anchor,view,p1)||
+           !ring.PrefixAt(now,view,p2))continue;
+        counts[0]=double(p1.x-p0.x);counts[1]=double(p1.y-p0.y);
+        counts[2]=double(p2.x-p1.x);counts[3]=double(p2.y-p1.y);
+        return true;
+    }
+    return false;'''+mousecode[b+len("\n    return true;"):]
+# Give the tiny raw input worker precedence over normal prediction work;
+# never use realtime priority or change the mouse's actual USB polling.
+mousecode=one(mousecode,"SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);",
+    "SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_HIGHEST);")
+mouse.write_text(mousecode,encoding="utf-8")
+
+# Move the late sample inside the compositor, after allocator acquisition
+# and source-cache command recording. The callback is statically typed
+# (no std::function, no heap allocation) and is called exactly once.
+main=p.read_text(encoding="utf-8")
+a=main.index("                    double counts[4]{};",main.index("// Late latch from the same physical input snapshot"))
+b=main.index("                    const float hx=0.f,hy=0.f;",a)
+main=main[:a]+r'''                    bool doWarp=false;
+                    if(jfFlow>=0 && jfT1[jfFlow]!=latestTime)jfFlow=-1;
+                    const float tx=v130TanX,ty=v130TanY;
+                    V130ProtectedWarp::Params wp{
+                        0.f,0.f,
+                        jfFlow>=0?jfMedianX[jfFlow]:0.f,jfFlow>=0?jfMedianY[jfFlow]:0.f,
+                        tx,ty,jfFlow>=0?1.f:0.f,real?0.f:1.f,
+                        1.f/d.width,1.f/d.height,0.f,0.f,
+                        float(std::max(0,jfFlow)),0.f,0.f,0.f};
+                    auto latchInput=[&](V130ProtectedWarp::Params& params){
+                        LARGE_INTEGER inputNow{};QueryPerformanceCounter(&inputNow);
+                        double counts[4]{};
+                        const double ageMs=1000.*double(std::max<LONGLONG>(0,inputNow.QuadPart-latestTime))/double(freq);
+                        const bool fresh=jf::mouseFrames && ageMs<=50. &&
+                            MouseAnglesInput(previousTime,latestTime,inputNow.QuadPart,counts);
+                        constexpr double rad=.017453292519943295;
+                        const auto delta=fresh?jf::ResidualAngles(counts,
+                            gMouseSensitivity*gMouseYawDegreesPerCount*rad,
+                            gMouseSensitivity*gMousePitchDegreesPerCount*rad,
+                            real?0.:double(v130CacheAlpha),tx,ty,float(d.width),float(d.height),
+                            float(jf::maxWarpPixels)*float(d.height)/1080.f):jf::Angles{};
+                        params.dx=delta.x;params.dy=delta.y;
+                        doWarp=delta.x!=0.f||delta.y!=0.f;
+                    };
+'''+main[b:]
+# Only modify the actual compositor call, not another fence comparison.
+a=main.index("d.v130Warp.Submit(")
+b=main.index(");",a)
+main=main[:b]+",latchInput"+main[b:]
+# No auxiliary iGPU workload for camera pose. Existing RAM/world-motion
+# predictor and GPU optical flow are unchanged.
+main=one(main,"jf::IntelPredict intelPredict(v130WarpEnabled_);","jf::IntelPredict intelPredict(false);")
+p.write_text(main,encoding="utf-8")
+
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"void Submit(ID3D12CommandQueue* queue,","template<class Latch> void Submit(ID3D12CommandQueue* queue,")
+cs=one(cs,"UINT64 maskGeneration,bool temporalHudReady){","UINT64 maskGeneration,bool temporalHudReady,Latch&& latch){")
+cs=one(cs,"const bool measure=costReadback_!=nullptr&&(p.dx!=0.f||p.dy!=0.f);",
+    "const bool measure=costReadback_!=nullptr; // include cache and final-pass cost")
+cs=one(cs,"        if(real)haveReal_=true;\n        // The last unwarped real image",
+    "        if(real)haveReal_=true;\n        latch(p); // latest physical input, after source preparation\n        // The last unwarped real image")
+comp.write_text(cs,encoding="utf-8")
+
+# Validate the exact new prefix path, including no-motion intervals,
+# reversal, duplicate timestamps, ring wrap and clear.
+rt=Path("fg/tests/jf_final_ram.cpp")
+rt.write_text(one(rt.read_text(encoding="utf-8")," jf::RawRing<8> r;",r'''
+ {
+  jf::RawRing<4> p;
+  using R=jf::RawRing<4>;
+  R::Prefix a{},b{},c{};
+  p.Push({10,4,-2,false});p.Push({11,-1,3,false});p.Push({11,2,1,true});
+  auto v=p.Snapshot();
+  assert(p.PrefixAt(9,v,a)&&a.x==0&&a.y==0);
+  assert(p.PrefixAt(10,v,b)&&b.x==4&&b.y==-2);
+  assert(p.PrefixAt(12,v,c)&&c.x==5&&c.y==2);
+  assert(p.PrefixAt(11,v,b)&&b.x==5&&b.y==2);
+  p.Push({12,1,0,false});p.Push({13,1,0,false});v=p.Snapshot();
+  assert(v.truncated&&!p.PrefixAt(10,v,a));
+  assert(p.PrefixAt(11,v,b)&&b.x==5&&b.y==2);
+  assert(p.PrefixAt(13,v,c)&&c.x-b.x==2);
+  p.Clear();v=p.Snapshot();assert(p.PrefixAt(14,v,a)&&a.x==0);
+  p.Push({15,-4,1,false});v=p.Snapshot();
+  assert(p.PrefixAt(14,v,a)&&p.PrefixAt(15,v,b)&&b.x-a.x==-4&&b.y-a.y==1);
+ }
+ jf::RawRing<8> r;'''),encoding="utf-8")
+print("1 ms internal target: cumulative lock-free input, latest-report fast path, compositor-local late latch, no auxiliary GPU contention. No mouse-to-photon guarantee.")
