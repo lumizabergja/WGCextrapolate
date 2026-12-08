@@ -1135,9 +1135,9 @@ main=p.read_text(encoding="utf-8")
 main='#include "jf_fresh_frame.h"\n'+main
 main=one(main,"warpBudget=0,ultraCpuCost=0;",
     "warpBudget=0,ultraCpuCost=0,lastFreshPrediction=0;")
-main=one(main,"                    if(real)v130CacheAlpha=0.f;else if(!reuseWarp)v130CacheAlpha=v130SpecAlpha;",
+main=one(main,"                    if(real){v130CacheAlpha=0.f;jfCacheResidualX=jfCacheResidualY=0.f;}else if(!reuseWarp)v130CacheAlpha=v130SpecAlpha;",
     r'''                    if(real){
-                        v130CacheAlpha=0.f;lastFreshPrediction=0;
+                        v130CacheAlpha=0.f;jfCacheResidualX=jfCacheResidualY=0.f;lastFreshPrediction=0;
                     }else if(!reuseWarp){
                         v130CacheAlpha=v130SpecAlpha;
                         lastFreshPrediction=now.QuadPart;
