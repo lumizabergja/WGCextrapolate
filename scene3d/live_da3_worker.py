@@ -5,9 +5,7 @@ scene scale. No game hooks, upload to a service, or synthetic flat depth."""
 import sys, time, traceback
 from pathlib import Path
 import numpy as np
-import torch
 from PIL import Image
-from depth_anything_3.api import DepthAnything3
 
 def atomic(path, data):
     tmp=path.with_suffix(path.suffix+".tmp")
@@ -63,6 +61,8 @@ def convert(pred,w,h):
     return ndc.tobytes(),np.nan_to_num(mv).clip(-65504,65504).astype("<f2").tobytes(),projection.tobytes()+view.astype("<f4").tobytes()
 
 def main():
+    import torch
+    from depth_anything_3.api import DepthAnything3
     root=Path(sys.argv[1]);resolution=int(sys.argv[2])
     if not torch.cuda.is_available():raise RuntimeError("CUDA PyTorch unavailable")
     model=DepthAnything3.from_pretrained("depth-anything/DA3-LARGE-1.1").to(device="cuda").eval()
