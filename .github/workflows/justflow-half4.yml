@@ -1,7 +1,7 @@
-name: FG Async Reprojection 1ms Target
+name: FG UltraLatency 320
 on:
   push:
-    branches: [fg-async-reprojection-1ms]
+    branches: [fg-async-reprojection-ultralatency]
   workflow_dispatch:
 permissions:
   contents: read
@@ -138,12 +138,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. 1 ms is an internal target, not measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Adaptive fixed-refresh phase timing where available. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Custom external analytical reprojection. Cumulative raw-input ring, compositor-local late latch, no NGX LateWarp evaluation, and no auxiliary Intel prediction worker. CPU and shader tests run in this workflow. 1 ms internal latency is a target only; no live GPU or game validation. Matching runtime DLLs must be added for the full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "UltraLatency: external analytical reprojection, cumulative raw-input ring, compositor-local late latch, single final GPU submission and DXGI frame credit, high priority graphics queue when supported, measured fixed-refresh scheduling. Normal timing fallback on unsupported phase/priority. No live GPU or game latency validation. Matching runtime DLLs must be added for the full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Async-Reprojection-1ms-Compiled-Windows-x64
+          name: FG-UltraLatency-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
