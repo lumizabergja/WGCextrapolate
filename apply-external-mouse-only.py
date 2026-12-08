@@ -390,3 +390,121 @@ rt.write_text(one(rt.read_text(encoding="utf-8")," jf::RawRing<8> r;",r'''
  }
  jf::RawRing<8> r;'''),encoding="utf-8")
 print("1 ms internal target: cumulative lock-free input, latest-report fast path, compositor-local late latch, no auxiliary GPU contention. No mouse-to-photon guarantee.")
+
+
+# UltraLatency: keep the existing single-credit DXGI swap chain, bound
+# outstanding graphics work, and schedule against measured refresh phase
+# only when DXGI reports stable fixed-refresh timing. Tearing/VRR is not
+# treated as a stable vblank clock.
+(root/"jf_ultra_pacing.h").write_text(r'''#pragma once
+#include <algorithm>
+#include <cstdint>
+namespace jf {
+using UltraTick=long long;
+// Submission margin covers measured final GPU execution plus CPU recording
+// overhead, a small timer guard, and no more than half of a display period.
+inline UltraTick FinalLead(UltraTick period,UltraTick gpu,UltraTick cpu,UltraTick hz){
+    if(period<=0||hz<=0)return 0;
+    const auto ceiling=std::max<UltraTick>(1,period/2);
+    const auto guard=std::max<UltraTick>(1,hz/10000);
+    gpu=std::clamp(gpu,UltraTick(0),ceiling);
+    cpu=std::clamp(cpu,UltraTick(0),ceiling);
+    return std::clamp(gpu+cpu+guard, std::min(ceiling,std::max<UltraTick>(1,hz/5000)),ceiling);
+}
+// Next fixed-refresh deadline, with no catch-up burst and no waiting for
+// an extra refresh just because the last submission was slightly early.
+inline UltraTick PhaseDeadline(UltraTick last,UltraTick now,UltraTick phase,
+                              UltraTick period,UltraTick step,UltraTick lead){
+    if(period<=0||step<=0||phase<=0||now<phase)return 0;
+    if(std::max(period,step)-std::min(period,step)>period/20)return 0;
+    lead=std::clamp(lead,UltraTick(1),std::max<UltraTick>(1,period/2));
+    const auto earliest=std::max(last+std::max<UltraTick>(1,step/2),
+                                 now+std::max<UltraTick>(1,period/64));
+    const auto target=earliest+lead;
+    const auto delta=std::max<UltraTick>(0,target-phase);
+    const auto n=delta/period+(delta%period!=0);
+    return phase+n*period-lead;
+}
+}
+''',encoding="utf-8")
+main=p.read_text(encoding="utf-8")
+main='#include "jf_ultra_pacing.h"\n'+main
+# Try the supported HIGH priority graphics queue; if the driver denies
+# creation, retry normal priority without dropping capture or protection.
+main=one(main,"if(gV114HighPresentPriority && !frameWarpEnabled_) {",
+    "if((gV114HighPresentPriority && !frameWarpEnabled_) || d.v117Extrapolate) {")
+main=one(main,"    hr = d.device->CreateCommandQueue(&q, IID_PPV_ARGS(&d.queue));",
+    r'''    hr = d.device->CreateCommandQueue(&q, IID_PPV_ARGS(&d.queue));
+    if(FAILED(hr)&&q.Priority==D3D12_COMMAND_QUEUE_PRIORITY_HIGH){
+        q.Priority=D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+        d.queue.Reset();
+        hr=d.device->CreateCommandQueue(&q,IID_PPV_ARGS(&d.queue));
+    }''')
+# The preexisting DXGI frame-latency cap is already one on this path.
+# Also forbid starting a second final GPU submission until the preceding
+# one is complete. Preserve the held presentation credit and re-arbitrate
+# the freshest RAW image after the fence wake. No fence wait is inserted
+# into the mouse callback and no unbounded CPU spin.
+main=one(main,"                // V128: final latest-frame arbitration, even if NvOFA has already started.",
+    r'''                if(v130WarpEnabled_&&d.frameFence->GetCompletedValue()<lastGpuDone){
+                    waitProgress(nullptr,d.frameFence.Get(),lastGpuDone,1);continue;
+                }
+                // V128: final latest-frame arbitration, even if NvOFA has already started.''')
+main=one(main,"LONGLONG specStart=0,specLatency=freq/2000,warpBudget=0;",
+    "LONGLONG specStart=0,specLatency=freq/2000,warpBudget=0,ultraCpuCost=0;")
+# Use a fixed minimum guard plus measured recording/execution time. Keep
+# RAW admission immediate; only prediction/reuse deadlines are phase locked.
+main=one(main,"                    d.v130Warp.Submit(",
+    "                    LARGE_INTEGER ultraRecordBegin{};QueryPerformanceCounter(&ultraRecordBegin);\n                    d.v130Warp.Submit(")
+a=main.index("                    d.v130Warp.Submit(")
+b=main.index(");",a)+2
+main=main[:b]+r'''
+                    LARGE_INTEGER ultraRecordEnd{};QueryPerformanceCounter(&ultraRecordEnd);
+                    const auto observedCpu=std::clamp<LONGLONG>(
+                        ultraRecordEnd.QuadPart-ultraRecordBegin.QuadPart,0,displayStep/2);
+                    // Fast attack, gradual decay; no extra readback or wait.
+                    ultraCpuCost=std::max(observedCpu,(7*ultraCpuCost+observedCpu)/8);'''+main[b:]
+main=one(main,"if(v130WarpEnabled_)nextWarp=v133::NextWarp(submitTime,minStep);",
+    r'''if(v130WarpEnabled_){
+                    nextWarp=v133::NextWarp(submitTime,minStep);
+                    // Fresh phase samples are advisory only. On VRR, tearing,
+                    // mismatched targets, or unreliable statistics, keep the
+                    // original QPC/credit pacing rather than guess scanout.
+                    if(!d.allowTearing && d.phaseStable>=3 && d.phasePeriod>0 &&
+                       d.phaseQpc>0 && now.QuadPart>=d.phaseSampleQpc &&
+                       now.QuadPart-d.phaseSampleQpc<freq/2){
+                        const auto margin=jf::FinalLead(displayStep,warpBudget,ultraCpuCost,freq);
+                        const auto deadline=jf::PhaseDeadline(submitTime,now.QuadPart,
+                            d.phaseQpc,d.phasePeriod,minStep,margin);
+                        if(deadline>0){
+                            nextWarp=deadline;
+                            if(!reuseWarp && synthetic<generatedLimit)nextSynthetic=deadline;
+                        }
+                    }
+                }''')
+# Protect the real guard and shader cache ownership. When there is no
+# current completed prediction and no in-flight speculative reader, permit
+# a camera-only spare slot rather than waiting for another optical-flow
+# result. Do not suppress normal speculative preparation before a slot.
+main=one(main,"((!flowResolved || synthetic>=generatedLimit) && d.frameFence->GetCompletedValue()>=lastGpuDone && d.v129SpecFence->GetCompletedValue()>=specDone",
+    "((!flowResolved || synthetic>=generatedLimit || !(specSequence==lastSequence && specOrdinal==synthetic && specDone)) && d.frameFence->GetCompletedValue()>=lastGpuDone && d.v129SpecFence->GetCompletedValue()>=specDone")
+p.write_text(main,encoding="utf-8")
+# Deterministic tests for margins, phase alignment, missed slots and
+# nonmatching refresh rates, compiled by the existing Windows workflow.
+rt=Path("fg/tests/jf_final_ram.cpp")
+s=rt.read_text(encoding="utf-8")
+s='#include "../source/jf_ultra_pacing.h"\n'+s
+s=one(s,"int main(){",r'''int main(){
+ {
+  constexpr long long hz=3200000,period=10000;
+  assert(jf::FinalLead(period,0,0,hz)==640);
+  assert(jf::FinalLead(period,960,320,hz)==1600);
+  assert(jf::FinalLead(period,99999,99999,hz)==5000);
+  assert(jf::PhaseDeadline(198000,198100,100000,period,period,1600)==208400);
+  assert(jf::PhaseDeadline(198000,220000,100000,period,period,1600)==228400);
+  assert(jf::PhaseDeadline(198000,198100,100000,period,20000,1600)==0);
+  assert(jf::PhaseDeadline(198000,198100,0,period,period,1600)==0);
+ }
+''')
+rt.write_text(s,encoding="utf-8")
+print("UltraLatency: one final GPU submission, supported high-priority graphics queue, measured deadline lead, stable-phase pacing and unchanged raw capture/quality guards.")
