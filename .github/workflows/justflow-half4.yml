@@ -1,7 +1,7 @@
-name: FG DirectLatency V4 Fresh Frame 320
+name: FG DirectLatency V5 Unified 320
 on:
   push:
-    branches: [fg-directlatency-v4-fresh-frame]
+    branches: [fg-directlatency-v5-unified]
   workflow_dispatch:
 permissions:
   contents: read
@@ -138,12 +138,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Fresh-source prediction expiry, single-source motion edge selection, V3 automatic calibration and original protection. No measured ghosting or mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Unified newest-real-frame camera and residual optical-flow reprojection, no speculative color pass, V3 calibration and original protection. GPU quality and latency unverified.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
           "DirectLatency V2: RAW transfer directly to retained real texture, no steady-state backbuffer-history copy or generated cache copy. Native RAW copy or identical 4:3 scaling path, original protection, independent OFA history and all fences retained. First-history initialization copy and rectangle restoration remain. Mask reader fence now tracks every selected flow. No live GPU latency or Independent Flip validation. Matching runtime DLLs required for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-DirectLatency-V4-FreshFrame-320-Compiled-Windows-x64
+          name: FG-DirectLatency-V5-Unified-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
