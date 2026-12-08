@@ -13,8 +13,8 @@ def compositor(s):
     s=sub(s,"native_.Init(dev,queue,w_,h_,workW_,workH_);",
       "geometry_.Init(dev);\n        native_.Init(dev,queue,w_,h_,geometry_.Active()?w_:workW_,geometry_.Active()?h_:workH_);")
     s=sub(s,"void ResetHistory(){","void ResetHistory(){geometry_.Reset();")
-    s=sub(s,"ID3D12Resource* generatedSource,UINT64 maskGeneration){",
-      "ID3D12Resource* generatedSource,UINT64 maskGeneration,const std::function<void(Params&)>& lateSample={}){")
+    s=sub(s,"ID3D12Resource* generatedSource,UINT64 maskGeneration,bool temporalHudReady){",
+      "ID3D12Resource* generatedSource,UINT64 maskGeneration,bool temporalHudReady,const std::function<void(Params&)>& lateSample={}){")
     s=sub(s,"if(p.dx==0.f && p.dy==0.f) {","if(!geometry_.Active() && p.dx==0.f && p.dy==0.f) {")
     s=sub(s,"native_.Evaluate(l,ngxColor,mask,p.dx,p.dy,p.tanX,p.tanY);",
       """if(geometry_.Active()){
@@ -37,9 +37,12 @@ def compositor(s):
 edit("v130_protected_warp.h",compositor)
 
 def main(s):
-    anchor="(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0);"
-    return sub(s,anchor,
+    anchor="(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,\n                        jfFlow>=0 && jfHudTime[jfFlow]==latestTime && jfT1[jfFlow]==latestTime &&\n                        jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&\n                        d.v129SpecFence->GetCompletedValue()>=specDone);"
+    s=sub(s,anchor,
       """(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,
+                        jfFlow>=0 && jfHudTime[jfFlow]==latestTime && jfT1[jfFlow]==latestTime &&
+                        jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&
+                        d.v129SpecFence->GetCompletedValue()>=specDone,
                         [&](V130ProtectedWarp::Params& late){
                             LARGE_INTEGER nowInput{};QueryPerformanceCounter(&nowInput);
                             float x=0.f,y=0.f;
@@ -50,5 +53,6 @@ def main(s):
                             const bool warp=ok&&jf::BoundWarp(x,y,float(d.height),limitNow);
                             late.dx=warp?atanf(-x/focalX):0.f;late.dy=warp?atanf(-y/focalY):0.f;
                         });""")
+    return sub(s,"if(doWarp && jfFlow>=0)historyReadDone[jfFlow]=warpDone;","if((doWarp || jf_live::Enabled()) && jfFlow>=0)historyReadDone[jfFlow]=warpDone;")
 edit("main.cpp",main)
 print("Opt-in live DA3 geometry connected to actual FG native LateWarp submission for real and synthetic anchors. Blocking quality-first CUDA PyTorch worker; no flat fallback in live mode.")
