@@ -508,3 +508,102 @@ s=one(s,"int main(){",r'''int main(){
 ''')
 rt.write_text(s,encoding="utf-8")
 print("UltraLatency: one final GPU submission, supported high-priority graphics queue, measured deadline lead, stable-phase pacing and unchanged raw capture/quality guards.")
+
+
+# HyperLatency: record the complete final command list before taking the
+# camera sample. Bind a persistent, 256-byte-aligned per-slot CBV instead
+# of inline camera constants; the existing allocator fence also protects
+# the CBV. No writes after ExecuteCommandLists and no cross-thread GPU race.
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"#include <array>","#include <array>\n#include <cstring>\n#include <immintrin.h>")
+cs=one(cs,"    UINT64 busy_[Ring]{};",r'''    UINT64 busy_[Ring]{};
+    static constexpr UINT64 PoseStride=D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT;
+    ComPtr<ID3D12Resource> poseBuffer_;
+    BYTE* poseMapped_=nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS poseAddress_=0;
+    bool gpuUploadPose_=false;''')
+cs=one(cs,"static_assert(sizeof(Params)==16*sizeof(float));",
+    "static_assert(sizeof(Params)==16*sizeof(float));\n    static_assert(sizeof(Params)<=PoseStride && PoseStride%256==0);")
+# Prefer CPU-accessible VRAM when advertised. Allocation/map failure
+# falls back to standard upload memory, not an unsupported heap type.
+cs=one(cs,"        D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;",r'''        {
+            D3D12_RESOURCE_DESC buf{};
+            buf.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+            buf.Width=Ring*PoseStride;buf.Height=1;
+            buf.DepthOrArraySize=1;buf.MipLevels=1;buf.SampleDesc.Count=1;
+            buf.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            auto allocatePose=[&](D3D12_HEAP_TYPE type){
+                D3D12_HEAP_PROPERTIES ph{};ph.Type=type;
+                ph.CreationNodeMask=ph.VisibleNodeMask=1;
+                poseBuffer_.Reset();poseMapped_=nullptr;
+                HRESULT r=dev->CreateCommittedResource(&ph,D3D12_HEAP_FLAG_NONE,&buf,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,nullptr,IID_PPV_ARGS(&poseBuffer_));
+                if(SUCCEEDED(r)){
+                    D3D12_RANGE noRead{0,0};void* mapped=nullptr;
+                    r=poseBuffer_->Map(0,&noRead,&mapped);
+                    if(SUCCEEDED(r)&&mapped)poseMapped_=static_cast<BYTE*>(mapped);
+                    else if(SUCCEEDED(r))r=E_FAIL;
+                }
+                return r;
+            };
+            D3D12_FEATURE_DATA_D3D12_OPTIONS16 options16{};
+            if(SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
+                &options16,sizeof(options16)))&&options16.GPUUploadHeapSupported)
+                gpuUploadPose_=SUCCEEDED(allocatePose(D3D12_HEAP_TYPE_GPU_UPLOAD));
+            if(!gpuUploadPose_)HR(allocatePose(D3D12_HEAP_TYPE_UPLOAD),"FG pose upload allocation");
+            poseAddress_=poseBuffer_->GetGPUVirtualAddress();
+            if(!poseMapped_||!poseAddress_||poseAddress_%PoseStride)
+                throw std::runtime_error("FG pose CBV alignment or mapping failed");
+        }
+        D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;''')
+cs=one(cs,"p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;p[1].Constants.Num32BitValues=16;",
+    "p[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;p[1].Descriptor.ShaderRegister=0;p[1].Descriptor.RegisterSpace=0;")
+cs=one(cs,"l->SetGraphicsRoot32BitConstants(1,16,&p,0);",
+    "l->SetGraphicsRootConstantBufferView(1,poseAddress_+UINT64(slot)*PoseStride);")
+# The old no-motion CPU branch could decide the wrong path if movement
+# arrives after recording. Move that decision into the final pixel shader.
+# Preserve the exact unwarped source on zero motion, not bilinear resampling.
+cs=one(cs,"    const float4 base=picture.Load(int3(p,0));",
+    "    const float4 base=picture.Load(int3(p,0));\n    [branch] if(all(delta==0.0))return base;")
+cs=one(cs,"        latch(p); // latest physical input, after source preparation\n","")
+a=cs.index("        if(p.dx==0.f && p.dy==0.f) {")
+b=cs.index("            ID3D12Resource* mask=nullptr;",a)
+# Maintain the enclosing scope used by the existing mask and rectangle
+# passes. All metadata-dependent operations are still recorded as before.
+cs=cs[:a]+"        { // Camera motion is selected by the GPU using the final CBV.\n"+cs[b:]
+cs=one(cs,"            p.historyX=sinf(p.dx);p.historyY=cosf(p.dx);\n            p.realDx=sinf(p.dy);p.realDy=cosf(p.dy);\n","")
+# The only CBV consumer is the final composite draw. No mask constants
+# depend on the late sample; they were recorded from completed flow.
+cs=one(cs,'        HR(l->Close(),"V130 final close");ID3D12CommandList* commands[]={l};queue->ExecuteCommandLists(1,commands);',
+    r'''        HR(l->Close(),"V130 final close");
+        // At this point the command list is completely recorded and closed.
+        // The slot was acquired only after its previous fence completed.
+        latch(p);
+        p.historyX=sinf(p.dx);p.historyY=cosf(p.dx);
+        p.realDx=sinf(p.dy);p.realDy=cosf(p.dy);
+        std::memcpy(poseMapped_+UINT64(slot)*PoseStride,&p,sizeof(p));
+        // CPU writes to write-combined upload memory finish before GPU
+        // submission. Never modify this slot while its fence is outstanding.
+        _mm_sfence();
+        ID3D12CommandList* commands[]={l};queue->ExecuteCommandLists(1,commands);''')
+# Remove stale comments about CPU-side zero-motion bypass. The equivalent
+# decision is now made per pixel before mask or texture resampling.
+cs=cs.replace("// JustFlow bypasses NGX until its learned model has reliable movement.",
+    "// Native analytical projection: zero-motion path is an exact GPU copy.")
+comp.write_text(cs,encoding="utf-8")
+# Keep the prior raw ring and deadlines. The final GPU path can accept a
+# new mouse report during CPU command-list recording without another pass.
+# Report the exact feature mode through the existing debug channel.
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"            poseAddress_=poseBuffer_->GetGPUVirtualAddress();",
+    r'''            OutputDebugStringW(gpuUploadPose_?L"FG HyperLatency: GPU upload pose CBV\n":L"FG HyperLatency: system upload pose CBV\n");
+            poseAddress_=poseBuffer_->GetGPUVirtualAddress();''')
+comp.write_text(cs,encoding="utf-8")
+# Ensure required sequencing and resource alignment assumptions remain
+# auditable in CI; shader and C++ compiler also validate actual bindings.
+assert cs.index("latch(p);")>cs.index('HR(l->Close(),"V130 final close");')
+assert cs.index("latch(p);")<cs.index("std::memcpy(poseMapped_")
+assert cs.index("std::memcpy(poseMapped_")<cs.index("queue->ExecuteCommandLists(1,commands);")
+assert cs.count("SetGraphicsRootConstantBufferView(1,poseAddress_")==1
+assert "if(p.dx==0.f && p.dy==0.f)" not in cs
+print("HyperLatency: persistent fence-owned CBV, optional GPU upload heap, post-Close pre-submit input latch, exact zero-motion pixel path. No in-flight writes.")
