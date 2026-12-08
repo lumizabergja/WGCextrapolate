@@ -1,7 +1,7 @@
-name: FG DirectLatency V2 320
+name: FG DirectLatency V3 Calibration 320
 on:
   push:
-    branches: [fg-async-reprojection-directlatency-v2]
+    branches: [fg-directlatency-v3-calibration]
   workflow_dispatch:
 permissions:
   contents: read
@@ -138,12 +138,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct retained real and prediction textures. Existing native copy or 4:3 scaling; original protection and latest mouse latch. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Background bounded yaw/pitch and capture-pose timing calibration; configured FOV and original protection retained. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
           "DirectLatency V2: RAW transfer directly to retained real texture, no steady-state backbuffer-history copy or generated cache copy. Native RAW copy or identical 4:3 scaling path, original protection, independent OFA history and all fences retained. First-history initialization copy and rectangle restoration remain. Mask reader fence now tracks every selected flow. No live GPU latency or Independent Flip validation. Matching runtime DLLs required for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-DirectLatency-V2-320-Compiled-Windows-x64
+          name: FG-DirectLatency-V3-Calibration-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
