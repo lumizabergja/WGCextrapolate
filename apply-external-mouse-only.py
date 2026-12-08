@@ -1118,3 +1118,119 @@ s=one(s,"int main(){",r'''int main(){
 ''')
 rt.write_text(s,encoding="utf-8")
 print("V3 automatic camera calibration: background bounded fit of nominal yaw/pitch and 0-24ms pose age, coherent world motion admission, epoch reset, atomic snapshot, unchanged FOV and protection.")
+
+
+# V4: reject stale retained predictions and avoid blending two positions
+# of the same feature. Keep the original motion/HUD mask generation,
+# calibration worker, real-frame ownership, and last-moment mouse latch.
+(root/"jf_fresh_frame.h").write_text(r'''#pragma once
+#include <algorithm>
+namespace jf {
+inline bool RetainedTooOld(long long now,long long accepted,long long step) noexcept{
+    return accepted<=0||step<=0||now<accepted||now-accepted>step+step/2;
+}
+}
+''',encoding="utf-8")
+main=p.read_text(encoding="utf-8")
+main='#include "jf_fresh_frame.h"\n'+main
+main=one(main,"warpBudget=0,ultraCpuCost=0;",
+    "warpBudget=0,ultraCpuCost=0,lastFreshPrediction=0;")
+main=one(main,"                    if(real)v130CacheAlpha=0.f;else if(!reuseWarp)v130CacheAlpha=v130SpecAlpha;",
+    r'''                    if(real){
+                        v130CacheAlpha=0.f;lastFreshPrediction=0;
+                    }else if(!reuseWarp){
+                        v130CacheAlpha=v130SpecAlpha;
+                        lastFreshPrediction=now.QuadPart;
+                    }else if(d.v130Warp.RetainedPrediction()!=jf::NoPrediction&&
+                             jf::RetainedTooOld(now.QuadPart,lastFreshPrediction,displayStep)){
+                        // The previous final fence is already complete here.
+                        // Expire the stale object positions, retain the latest
+                        // native real texture and recompute its mouse pose.
+                        d.v130Warp.UseLatestReal();v130CacheAlpha=0.f;
+                    }
+                    const bool predictionSource=!real&&(!reuseWarp||
+                        d.v130Warp.RetainedPrediction()!=jf::NoPrediction);''')
+main=one(main,"tx,ty,jfFlow>=0?1.f:0.f,real?0.f:1.f,",
+    "tx,ty,jfFlow>=0?1.f:0.f,predictionSource?1.f:0.f,")
+p.write_text(main,encoding="utf-8")
+
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"    unsigned NextRealIndex()const noexcept{return 1-index_;}",
+    r'''    void UseLatestReal()noexcept{
+        if(haveReal_){cacheIsReal_=true;retainedPrediction_=jf::NoPrediction;}
+    }
+    unsigned NextRealIndex()const noexcept{return 1-index_;}''')
+# Preserve original mask classification and protected destination path.
+# If a sample crosses a protected source footprint or exits the image,
+# use the newest real frame, not a stale predicted feature at that spot.
+cs=one(cs,"    [branch] if(any(suv<low)||any(suv>high))return base;",
+    "    [branch] if(any(suv<low)||any(suv>high))return realNow.Load(int3(p,0));")
+cs=one(cs,"    [branch] if(MaskAt(srcP)>.5)return base;",
+    "    [branch] if(MaskAt(srcP)>.5)return realNow.Load(int3(p,0));")
+cs=one(cs,"MaskAt(clamp(a+int2(1,1),int2(0,0),last))))>.5)return base;",
+    "MaskAt(clamp(a+int2(1,1),int2(0,0),last))))>.5)return realNow.Load(int3(p,0));")
+# No temporal crossfade at the disocclusion or crosshair boundary.
+# Keep subpixel bilinear sampling of a SINGLE selected source position.
+a=cs.index("    // Feather the outer disocclusion edge")
+b=cs.index("    return float4(outColor.rgb,1);",a)
+cs=cs[:a]+r'''    // Single-source selection, rather than a double image produced
+    // by blending differently located edges. A narrow seam may remain
+    // where the capture lacks the newly visible background.
+    [branch] if(radius>0 && feather>0 && distancePx<radius+feather*.5)
+        return realNow.Load(int3(p,0));
+'''+cs[b:]
+comp.write_text(cs,encoding="utf-8")
+
+# Apply the same single-source policy to both runtime shader variants
+# and their separately compiled on-disk equivalents. Existing per-pair
+# temporal protection weights are preserved as a binary confidence gate.
+def fresh_shader(s):
+    s=one(s,"    float4 c = src.SampleLevel(samp, saturate(suv), 0);",
+      r'''    const float2 dims=float2(ww,wh);
+    const float2 flowPx=duv*dims;
+    bool reliable=all(suv>=0.0)&&all(suv<=1.0);
+    [branch] if(reliable && t>.10 && dot(flowPx,flowPx)>4.0){
+        const float2 sourceFlow=mv.SampleLevel(samp,suv,0);
+        const float2 diff=sourceFlow-flowPx;
+        // A flow discontinuity indicates that the extrapolated location
+        // may sample a different object. Prefer the native pixel rather
+        // than spreading an older object's silhouette.
+        reliable=dot(diff,diff)<=max(16.0,.64*dot(flowPx,flowPx));
+    }
+    [branch] if(reliable&&reuseWeights!=0){
+        const int2 limit=int2(w-1,h-1);
+        const int2 p=int2(floor(saturate(suv)*float2(w,h)-.5));
+        const int2 p0=clamp(p,int2(0,0),limit),p1=clamp(p+int2(1,0),int2(0,0),limit);
+        const int2 p2=clamp(p+int2(0,1),int2(0,0),limit),p3=clamp(p+int2(1,1),int2(0,0),limit);
+        // Do not pull a protected HUD/weapon pixel into adjacent world.
+        reliable=max(max(cachedWeight.Load(int3(p0,0)),cachedWeight.Load(int3(p1,0))),
+                     max(cachedWeight.Load(int3(p2,0)),cachedWeight.Load(int3(p3,0))))<.65;
+    }
+    float4 c=reliable?src.SampleLevel(samp,suv,0):src[id.xy];''')
+    s=one(s,"    [branch] if (ws > 0.001) c = lerp(c, src.SampleLevel(samp, uv, 0), ws);",
+      "    [branch] if (ws >= .5) c = src[id.xy];")
+    return s
+assets=Path("fg/justflow-original")
+for n in ["warp-native-center.hlsl","warp-direct-cached.hlsl"]:
+    a=assets/n;a.write_text(fresh_shader(a.read_text(encoding="utf-8")),encoding="utf-8")
+ex=root/"v117_extrapolation.h"
+s=ex.read_text(encoding="utf-8")
+for delim in ["JFCOMPUTE","JFDIRECT"]:
+    a=s.index('R"'+delim+'(')+len('R"'+delim+'(');b=s.index(')'+delim+'";',a)
+    s=s[:a]+fresh_shader(s[a:b])+s[b:]
+ex.write_text(s,encoding="utf-8")
+rt=Path("fg/tests/jf_final_ram.cpp")
+s='#include "../source/jf_fresh_frame.h"\n'+rt.read_text(encoding="utf-8")
+s=one(s,"int main(){",r'''int main(){
+ assert(!jf::RetainedTooOld(100,100,10));
+ assert(!jf::RetainedTooOld(115,100,10));
+ assert(jf::RetainedTooOld(116,100,10));
+ assert(jf::RetainedTooOld(99,100,10));
+ assert(jf::RetainedTooOld(100,0,10));
+ assert(jf::RetainedTooOld(100,100,0));
+''')
+rt.write_text(s,encoding="utf-8")
+assert "UseLatestReal();v130CacheAlpha=0.f;" in main
+assert "outColor=lerp(base,outColor" not in cs
+assert "if(MaskAt(p)>.5)return base;" in cs
+print("V4 Fresh Frame: retained prediction expires after 1.5 display intervals, single-source disocclusion/center selection, motion discontinuity and protected source rejection, original mask classification and camera calibration retained.")
