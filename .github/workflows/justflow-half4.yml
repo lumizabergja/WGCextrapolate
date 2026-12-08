@@ -1,7 +1,7 @@
-name: FG DirectLatency 320
+name: FG Native Layer Isolation 320
 on:
   push:
-    branches: [fg-async-reprojection-directlatency]
+    branches: [fg-async-native-layer-isolation]
   workflow_dispatch:
 permissions:
   contents: read
@@ -116,6 +116,8 @@ jobs:
           if (!$fxc) { throw 'fxc missing' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PSLayerMask /Fo native-layer-mask.cso latewarp-composite.hlsl
+          if ($LASTEXITCODE) { throw 'Native layer mask shader compile failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
           foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
@@ -138,12 +140,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Camera input latched immediately before submission. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Automatic native foreground protection; no manual rectangles needed. Conservative RGB mask can hold surrounding world pixels. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; post-recording fence-owned pose CBV; existing NVOFA, pacing, masks and real capture. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "Native Layer Isolation: separate R8 real-frame-only protection mask, temporal HUD heuristic, conservative weapon/hand and crosshair envelope, exact native RGB for protected output pixels, source-footprint rejection, hard protection in extrapolation. No semantic segmentation or game layer access. Adds a GPU mask pass per real frame. DirectLatency surface ownership and late input latch retained. Gameplay accuracy and timing unverified. Matching runtime DLLs required for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-DirectLatency-320-Compiled-Windows-x64
+          name: FG-NativeLayerIsolation-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
