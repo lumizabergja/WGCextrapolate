@@ -1,7 +1,7 @@
-name: FG HyperLatency 320
+name: FG DirectLatency 320
 on:
   push:
-    branches: [fg-async-reprojection-hyperlatency]
+    branches: [fg-async-reprojection-directlatency]
   workflow_dispatch:
 permissions:
   contents: read
@@ -138,12 +138,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Camera input latched after command-list recording, before GPU submission. GPU upload heap where supported; standard upload fallback. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Camera input latched immediately before submission. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "HyperLatency: fence-owned persistent GPU-readable CBV; mouse sample after command-list Close and before ExecuteCommandLists; GPU_UPLOAD when supported, system UPLOAD otherwise; single presentation credit, existing protection and NVOFA. No writes to in-flight slots. Compilation and shader checks do not measure live GPU or game latency. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; post-recording fence-owned pose CBV; existing NVOFA, pacing, masks and real capture. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-HyperLatency-320-Compiled-Windows-x64
+          name: FG-DirectLatency-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
