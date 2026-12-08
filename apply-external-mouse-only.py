@@ -848,7 +848,7 @@ body=one(body,"raw->OMSetRenderTargets(1,&d.cachedBackbufferRtvs[frame],FALSE,nu
 # The extrapolation branch initialization is after RAW descriptors and
 # rawScalePipeline are ready. Existing immutable backbuffer lists are
 # retained for other modes; they are not executed in this mode.
-a=main.index("            if(v130WarpEnabled_)d.v130Warp.Init(")
+a=main.index("d.v130Warp.Init(")
 b=main.index(";",a)+1
 main=main[:b]+r'''
             if(v130WarpEnabled_){
