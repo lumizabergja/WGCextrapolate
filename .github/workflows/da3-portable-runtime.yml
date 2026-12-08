@@ -1,0 +1,28 @@
+name: FG portable DA3 runtime
+on:
+  push:
+    branches: [fg-da3-large-native-preflight]
+    paths:
+      - 'scene3d/Prepare-Portable-DA3.ps1'
+      - '.github/workflows/da3-portable-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and install portable Windows Python, CUDA PyTorch, DA3 and official pretrained weights
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          & ./scene3d/Prepare-Portable-DA3.ps1 -Root "$PWD/package"
+      - name: Upload complete portable runtime
+        uses: actions/upload-artifact@v4
+        with:
+          name: DA3Runtime-Windows-x64-CUDA128-Offline
+          path: package/DA3Runtime/
+          compression-level: 0
+          if-no-files-found: error
