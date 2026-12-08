@@ -119,3 +119,134 @@ math_test = """
     assert(rest.cy==1 && rest.cp==1 && rest.sy==0 && rest.sp==0);
 """
 test.write_text('#include "../source/jf_direct_camera.h"\n'+test.read_text().replace("int main(){","int main(){"+math_test))
+
+
+# All-frame external analytical reprojection. Use the existing fenced final
+# compositor and spare-slot scheduler, but do not create or evaluate NGX
+# LateWarp. The speculative predictor remains pure optical flow; the final
+# pass replaces its estimated camera pose with the latest observed mouse pose.
+main = p.read_text(encoding="utf-8")
+def one(s,a,b):
+    if s.count(a)!=1: raise RuntimeError("Async reprojection anchor: "+a[:100])
+    return s.replace(a,b,1)
+
+main=one(main,"static constexpr bool v130WarpEnabled_=false;","static constexpr bool v130WarpEnabled_=true; // custom analytic final compositor")
+main=one(main,'JustFlow native NGX LateWarp ON: real and generated images; estimated residual camera pose.',
+    'External analytic reprojection: read-only mouse; real and extrapolated images; no NGX LateWarp.')
+# The final submission owns mouse correction. Do not bake it into the
+# speculative source and then correct it again.
+a=main.index("                    jf::DirectCamera camera{};")
+b=main.index("                    d.extrapolator.Draw(",a)
+main=main[:a]+"                    jf::DirectCamera camera{}; // pure world prediction; final pose is late-latched\n"+main[b:]
+a=main.index("                    float sx=0.f,sy=0.f;",main.index("                    jfPoll();"))
+b=main.index("                    const float hx=0.f,hy=0.f;",a)
+main=main[:a]+r'''                    // Late latch from the same physical input snapshot, immediately
+                    // before the final compositor is recorded. No predicted mouse
+                    // reports and no injection into the game.
+                    double counts[4]{};
+                    const double ageMs=1000.*double(std::max<LONGLONG>(0,lateNow.QuadPart-latestTime))/double(freq);
+                    const bool fresh=jf::mouseFrames && ageMs<=50. &&
+                        MouseAnglesInput(previousTime,latestTime,lateNow.QuadPart,counts);
+                    constexpr double rad=.017453292519943295;
+                    const double gainX=gMouseSensitivity*gMouseYawDegreesPerCount*rad;
+                    const double gainY=gMouseSensitivity*gMousePitchDegreesPerCount*rad;
+                    const float tx=v130TanX,ty=v130TanY;
+                    const double oldAlpha=real?0.:double(v130CacheAlpha);
+                    const float cap=float(jf::maxWarpPixels)*float(d.height)/1080.f;
+                    const auto delta=fresh?jf::ResidualAngles(counts,gainX,gainY,oldAlpha,
+                        tx,ty,float(d.width),float(d.height),cap):jf::Angles{};
+                    const bool doWarp=delta.x!=0.f||delta.y!=0.f;
+                    // A mask must describe this exact real frame, not an older
+                    // anchor. Avoid stale resource reads and never stall on OFA.
+                    if(jfFlow>=0 && jfT1[jfFlow]!=latestTime)jfFlow=-1;
+                    V130ProtectedWarp::Params wp{
+                        delta.x,delta.y,
+                        jfFlow>=0?jfMedianX[jfFlow]:0.f,jfFlow>=0?jfMedianY[jfFlow]:0.f,
+                        tx,ty,jfFlow>=0?1.f:0.f,real?0.f:1.f,
+                        1.f/d.width,1.f/d.height,0.f,0.f,
+                        float(std::max(0,jfFlow)),0.f,0.f,0.f};
+'''+main[b:]
+# Raise the extreme-shift bound for ordinary CS2 flicks; keep it configurable.
+main=one(main,'L"max_warp_pixels_at_1080",24,','L"max_warp_pixels_at_1080",96,')
+p.write_text(main,encoding="utf-8")
+
+# Uniform CPU calculation; no inference, no waits, no fabricated input.
+with header.open("a",encoding="utf-8") as f:
+    f.write(r'''
+namespace jf {
+struct Angles {float x=0,y=0;};
+inline Angles ResidualAngles(const double (&c)[4],double gx,double gy,double alpha,
+                            double tx,double ty,double w,double h,double cap) {
+    if(!std::isfinite(gx)||!std::isfinite(gy)||!std::isfinite(alpha)||
+       !std::isfinite(tx)||!std::isfinite(ty)||!std::isfinite(w)||!std::isfinite(h)||
+       !std::isfinite(cap)||tx<=0||ty<=0||w<=0||h<=0||alpha<0||alpha>1||cap<0)return {};
+    for(double x:c)if(!std::isfinite(x))return {};
+    double x=(c[2]-alpha*c[0])*gx, y=(c[3]-alpha*c[1])*gy;
+    // RGB-only extrapolation has no overscan. Guard extreme angles even
+    // when the configurable pixel cap is disabled.
+    double angle=std::hypot(x,y);
+    if(!std::isfinite(angle))return {};
+    constexpr double maxAngle=.35;
+    if(angle>maxAngle){x*=maxAngle/angle;y*=maxAngle/angle;}
+    const double px=std::hypot(x*w/(2*tx),y*h/(2*ty));
+    if(!std::isfinite(px)||px<.05)return {};
+    if(cap>0&&px>cap){x*=cap/px;y*=cap/px;}
+    return {float(x),float(y)};
+}
+}
+''')
+
+comp=root/"v130_protected_warp.h"
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"native_.Init(dev,queue,w_,h_,workW_,workH_);","// No native NGX feature creation: analytic reprojection only.")
+# Keep the immutable descriptor table layout but use an already-owned color
+# resource in the now-unused t5 slot. No null-resource dereference.
+cs=one(cs,"mask_[1-i].Get(),native_.Output()};","mask_[1-i].Get(),cache_.Get()};")
+a=cs.index("            ID3D12Resource* ngxColor=input;")
+b=cs.index("            // Same UI rectangles",a)
+cs=cs[:a]+r'''            // The current input and masks are already in the readable
+            // state except a newly generated mask. No NGX evaluate, no
+            // world-only scratch dispatch, no extra GPU wait.
+            if(mask)Barrier(l,mask,npsr,Read);
+            p.keyR=mask?(UINT(p.keyR)==index_?1.f:2.f):0.f;
+            p.historyX=sinf(p.dx);p.historyY=cosf(p.dx);
+            p.realDx=sinf(p.dy);p.realDy=cosf(p.dy);
+            Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            draw(nativeComposite_.Get(),(cacheIsReal_?4:0)+index_,target);
+            Barrier(l,back,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
+'''+cs[b:]
+# Exact projection in normalized SOURCE coordinates (stretched 4:3 is
+# represented by the configured FOV, not the monitor's physical aspect).
+cs=one(cs,"return .5+float2(q.x/tanHalf.x,-q.y/tanHalf.y)*(.5/max(q.z,.001));",
+    "if(q.z<=.001)return float2(-2,-2);\n    return .5+float2(q.x/tanHalf.x,-q.y/tanHalf.y)*(.5/q.z);")
+a=cs.index("    const float4 ngx=nativeWarp.Load(")
+b=cs.index("    // Feather the outer disocclusion edge",a)
+cs=cs[:a]+"    float4 outColor=ref; // one color sample, no NGX image or neural pass\n"+cs[b:]
+cs=one(cs,"saturate(min(edge.x,edge.y)*.5)","smoothstep(0.0,6.0,min(edge.x,edge.y))")
+if "native_.Evaluate(" in cs or "native_.Init(" in cs or "native_.Output()" in cs:
+    raise RuntimeError("Unexpected native LateWarp dependency in final compositor")
+comp.write_text(cs,encoding="utf-8")
+
+ini=Path("fg/FrameWarp.ini")
+ini.write_text(ini.read_text(encoding="utf-8").replace(
+    "; 24 pixels at 1080p, scaled by output height. 0 disables cap.\nmax_warp_pixels_at_1080=24",
+    "; 96 pixels at 1080p, scaled by output height. 0 disables pixel cap.\nmax_warp_pixels_at_1080=96"),encoding="utf-8")
+test.write_text(one(test.read_text(encoding="utf-8"),"    static_assert(sizeof(jf::DirectCamera)==40);",r'''
+    static_assert(sizeof(jf::DirectCamera)==40);
+    {
+        double c[4]={100,50,50,25};
+        auto d=jf::ResidualAngles(c,.001,.001,.5,1.,.75,1440,1080,96);
+        assert(d.x==0 && d.y==0); // already predicted camera; no double motion
+        d=jf::ResidualAngles(c,.001,.001,0,1.,.75,1440,1080,96);
+        assert(std::abs(d.x-.05f)<1e-6 && std::abs(d.y-.025f)<1e-6);
+        c[2]=0;c[3]=0;
+        d=jf::ResidualAngles(c,.001,.001,.5,1.,.75,1440,1080,96);
+        assert(d.x<0&&d.y<0); // mouse stopped: cancel stale extrapolated rotation
+        c[2]=100000;c[3]=100000;
+        d=jf::ResidualAngles(c,.001,.001,0,1.,.75,1440,1080,96);
+        assert(std::hypot(d.x*720,d.y*720)<=96.001);
+        d=jf::ResidualAngles(c,.001,.001,0,0,.75,1440,1080,96);
+        assert(d.x==0&&d.y==0);
+    }
+'''),encoding="utf-8")
+print("Custom all-frame asynchronous reprojection: final input latch, real + extrapolated + spare slots, no NGX LateWarp, existing protection and bounded edges.")
