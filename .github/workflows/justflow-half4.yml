@@ -1,7 +1,7 @@
-name: FG Final native 2x2 mouse responsive
+name: FG Async Reprojection 320
 on:
   push:
-    branches: [fg-native2-external-mouse-no-framewarp]
+    branches: [fg-native2-async-reprojection]
   workflow_dispatch:
 permissions:
   contents: read
@@ -139,10 +139,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Native2 external mouse control. Raw input corrects camera movement in generated images after calibration. Native LateWarp disabled at compile time. CPU and shader tests run in this workflow. No live GPU or game validation." | Set-Content package/BUILD-VERIFICATION.txt
+          "Custom external analytic reprojection, final raw-input latch for real and generated images, no NGX LateWarp evaluation. CPU and shader tests run in this workflow. No live GPU or game validation." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-External-Mouse-Windows-x64
+          name: FG-Async-Reprojection-320-Windows-x64
           path: package/
           if-no-files-found: error
