@@ -1059,17 +1059,21 @@ main='#include "jf_camera_calibration_worker.h"\n'+main
 # camera parameters. The worker uses native source dimensions, not
 # stretched output dimensions, for its optical-flow fit.
 main=one(main,"            jf::MotionHistory ramHistory;",
-    "            jf::MotionHistory ramHistory;\n            jf::CameraCalibrationWorker cameraCalibration;")
+    "            jf::MotionHistory ramHistory;\n            jf::CameraCalibrationWorker cameraCalibration;\n            double calFocalX=0.,calFocalY=0.;")
 main=one(main,"                        ramHistory.Add(jfT0[i],jfT1[i],jfMedianX[i],jfMedianY[i]);",
     r'''                        ramHistory.Add(jfT0[i],jfT1[i],jfMedianX[i],jfMedianY[i]);
-                        if(jf::mouseFrames&&v130TanX>0&&v130TanY>0){
+                        if(jf::mouseFrames&&calFocalX>0&&calFocalY>0){
                             constexpr double radians=.017453292519943295;
                             cameraCalibration.Submit(jfT0[i],jfT1[i],freq,
                                 gMouseSensitivity*gMouseYawDegreesPerCount*radians,
                                 gMouseSensitivity*gMousePitchDegreesPerCount*radians,
-                                double(d.sourceWidth)/(2*v130TanX),double(d.sourceHeight)/(2*v130TanY),
+                                calFocalX,calFocalY,
                                 jfMedianX[i],jfMedianY[i],vectors);
                         }''')
+# The pose constants are declared after jfPoll; initialize the captured
+# focal variables at the first final draw, after FOV is in scope.
+main=one(main,"                    const float tx=v130TanX,ty=v130TanY;",
+    "                    const float tx=v130TanX,ty=v130TanY;\n                    calFocalX=tx>0?double(d.sourceWidth)/(2*tx):0.;\n                    calFocalY=ty>0?double(d.sourceHeight)/(2*ty):0.;")
 main=one(main,"ramHistory.Clear();jfWeightGeneration[0]",
     "ramHistory.Clear();cameraCalibration.Reset();jfWeightGeneration[0]")
 main=one(main,"                        const bool fresh=jf::mouseFrames && ageMs<=50. &&\n                            MouseAnglesInput(previousTime,latestTime,inputNow.QuadPart,counts);",
