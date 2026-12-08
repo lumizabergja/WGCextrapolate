@@ -22,7 +22,7 @@ inline ComPtr<ID3D12Resource> Buffer(ID3D12Device* d,UINT64 size,D3D12_HEAP_TYPE
     HR(d->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,state,nullptr,IID_PPV_ARGS(&r)),"Scene replay buffer");
     return r;
 }
-inline void Transition(ID3D12GraphicsCommandList* l,ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
+inline void ReplayTransition(ID3D12GraphicsCommandList* l,ID3D12Resource* r,D3D12_RESOURCE_STATES from,D3D12_RESOURCE_STATES to){
     D3D12_RESOURCE_BARRIER b{};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition={r,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,from,to};l->ResourceBarrier(1,&b);
 }
@@ -44,7 +44,7 @@ inline Uploaded Texture(ID3D12Device* d,ID3D12GraphicsCommandList* l,UINT w,UINT
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=result.upload.Get();src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;src.PlacedFootprint=layout;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=result.tex.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     l->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-    Transition(l,result.tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ReplayTransition(l,result.tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return result;
 }
 inline void Wait(ID3D12Device* d,ID3D12CommandQueue* q){
@@ -90,11 +90,11 @@ inline void Run(const std::filesystem::path& dir){
     dev->GetCopyableFootprints(&desc,0,1,0,&layout,&rows,&row,&total);
     Need(rows==h&&row==UINT64(w)*4,"Scene replay output extent");
     auto readback=Buffer(dev.Get(),total,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
-    Transition(l.Get(),out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ReplayTransition(l.Get(),out,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_TEXTURE_COPY_LOCATION src{};src.pResource=out;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     D3D12_TEXTURE_COPY_LOCATION dst{};dst.pResource=readback.Get();dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint=layout;
     l->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
-    Transition(l.Get(),out,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ReplayTransition(l.Get(),out,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     HR(l->Close(),"Scene replay close");ID3D12CommandList* lists[]={l.Get()};queue->ExecuteCommandLists(1,lists);Wait(dev.Get(),queue.Get());
     void* mapped=nullptr;D3D12_RANGE range{0,SIZE_T(total)};
     HR(readback->Map(0,&range,&mapped),"Scene replay map");
