@@ -795,3 +795,169 @@ s=one(s,"int main(){",r'''int main(){
 ''')
 rt.write_text(s,encoding="utf-8")
 print("DirectLatency: two immutable prediction SRV/RTV sets, no generated-frame cache copy, optional recorded draw bundles, post-recording pose latch and original protection/fences.")
+
+
+# Native Layer Isolation: conservative automatic screen-space priors,
+# temporal RGB evidence and the existing motion/HUD confidence. This is
+# heuristic segmentation of RGB, not access to the game's object layers.
+# The current real-image mask is independent of OFA readiness.
+native_core=r'''
+bool NativeCore(float2 uv,float2 extent)
+{
+    // Resolution-aware crosshair envelope (includes a small amount of world).
+    const float2 d=abs((uv-.5)*extent);
+    const float scale=max(.5,extent.y/1080.0);
+    if(max(d.x,d.y)<=25.0*scale)return true;
+    // Conservative first-person weapon/hand envelope, symmetric for left-
+    // and right-handed viewmodels. The outer world can remain frozen here.
+    const float y=uv.y;
+    const float halfWidth=min(.49,.105+1.12*(y-.50));
+    return y>.50 && abs(uv.x-.5)<halfWidth;
+}
+'''
+# Add hard native protection to BOTH extrapolation routes. Keep weight
+# generation intact and forbid core/known-static source samples when the
+# cached weight texture is valid. No new readback, queue wait or model.
+def isolate_extrap(shader):
+    a=shader.index("float StaticWeight(")
+    shader=shader[:a]+native_core+"\n"+shader[a:]
+    shader=one(shader,"    float4 c = src.SampleLevel(samp, saturate(suv), 0);",r'''    const float2 extent=float2(w,h);
+    bool protectedSample=NativeCore(uv,extent)||NativeCore(saturate(suv),extent);
+    [branch] if(reuseWeights!=0&&!protectedSample){
+        const int2 last=int2(w-1,h-1);
+        const int2 p=int2(floor(saturate(suv)*extent-.5));
+        const int2 p0=clamp(p,int2(0,0),last),p1=clamp(p+int2(1,0),int2(0,0),last);
+        const int2 p2=clamp(p+int2(0,1),int2(0,0),last),p3=clamp(p+1,int2(0,0),last);
+        protectedSample=max(max(cachedWeight.Load(int3(p0,0)),cachedWeight.Load(int3(p1,0))),
+            max(cachedWeight.Load(int3(p2,0)),cachedWeight.Load(int3(p3,0))))>=.65;
+    }
+    float4 c=protectedSample?src[id.xy]:src.SampleLevel(samp,saturate(suv),0);''')
+    shader=one(shader,"    [branch] if (ws > 0.001)",
+        "    [branch] if(protectedSample||ws>=.65)c=src[id.xy];\n    else if (ws > 0.001)")
+    return shader
+assets=Path("fg/justflow-original")
+for n in ["warp-native-center.hlsl","warp-direct-cached.hlsl"]:
+    asset=assets/n
+    asset.write_text(isolate_extrap(asset.read_text(encoding="utf-8")),encoding="utf-8")
+ex=root/"v117_extrapolation.h"
+s=ex.read_text(encoding="utf-8")
+for delim in ["JFCOMPUTE","JFDIRECT"]:
+    a=s.index('R"'+delim+'(')+len('R"'+delim+'(')
+    b=s.index(')'+delim+'";',a)
+    s=s[:a]+isolate_extrap(s[a:b])+s[b:]
+ex.write_text(s,encoding="utf-8")
+
+# Hard weights for native foreground in the existing per-real-pair
+# fused motion/history dispatch, matching both extrapolation routes.
+def isolate_weights(shader):
+    a=shader.index("float StaticWeight(")
+    shader=shader[:a]+native_core+"\n"+shader[a:]
+    return one(shader," weightOut[id.xy]=max(StaticWeight(uv,v/float2(w,h)),smoothstep(.65,.95,confidence));",
+        " weightOut[id.xy]=(NativeCore(uv,float2(w,h))||confidence>=.65)?1.0:StaticWeight(uv,v/float2(w,h));")
+asset=assets/"expand-protect-fused.hlsl"
+asset.write_text(isolate_weights(asset.read_text(encoding="utf-8")),encoding="utf-8")
+s=ex.read_text(encoding="utf-8")
+a=s.index('R"CONVERT(')+len('R"CONVERT(');b=s.index(')CONVERT";',a)
+s=s[:a]+isolate_weights(s[a:b])+s[b:]
+ex.write_text(s,encoding="utf-8")
+
+# One independent R8 layer mask per real captured frame. It is rendered
+# after the real-image copy and before the final draw on the same queue.
+# Camera-only and generated presentations reuse it without another mask
+# pass. The existing optical-flow mask remains additional evidence.
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"    UINT64 busy_[Ring]{};",
+    "    UINT64 busy_[Ring]{};\n    ComPtr<ID3D12Resource> nativeLayer_;\n    ComPtr<ID3D12PipelineState> nativeLayerPso_;")
+cs=one(cs,"Texture2D<float4> nativeWarp:register(t5);",
+    "Texture2D<float> nativeLayer:register(t5);\nTexture2D<float4> realOld:register(t2);")
+layer_shader=native_core+r'''
+float RGBDiff(float3 a,float3 b)
+{
+    const float3 d=abs(a-b);
+    return max(d.x,max(d.y,d.z));
+}
+float PSLayerMask(V i):SV_Target
+{
+    uint w,h;
+    realNow.GetDimensions(w,h);
+    const float2 extent=float2(w,h);
+    const float2 uv=i.p.xy/extent;
+    [branch] if(NativeCore(uv,extent))return 1;
+    // Only search likely HUD regions. Spatial and temporal edge evidence
+    // protects text, icons, radar and ammo without freezing the whole screen.
+    const bool hudZone=(uv.y<.23)||(uv.y>.78)||
+        ((uv.x<.17||uv.x>.83)&&uv.y<.43);
+    [branch] if(!hudZone)return 0;
+    const int2 p=int2(i.p.xy),last=int2(w-1,h-1);
+    const float3 c=realNow.Load(int3(p,0)).rgb;
+    const float3 o=realOld.Load(int3(p,0)).rgb;
+    float edge=0,change=0;
+    const int2 taps[4]={int2(-2,0),int2(2,0),int2(0,-2),int2(0,2)};
+    [unroll] for(uint k=0;k<4;++k){
+        const int2 q=clamp(p+taps[k],int2(0,0),last);
+        const float3 n=realNow.Load(int3(q,0)).rgb;
+        edge=max(edge,RGBDiff(n,c));
+        change=max(change,RGBDiff(n,realOld.Load(int3(q,0)).rgb));
+    }
+    const float bright=max(c.x,max(c.y,c.z));
+    const float sat=bright-min(c.x,min(c.y,c.z));
+    const bool stable=RGBDiff(c,o)<.055;
+    const bool ink=(bright>.64||sat>.43)&&edge>.095;
+    return (ink||(stable&&edge>.085&&change>.035))?1.0:0.0;
+}
+'''
+cs=one(cs,"float MaskAt(int2 p)",layer_shader+"\nfloat MaskAt(int2 p)")
+cs=one(cs,"    [branch] if(flowIndex<.5)return 0;",
+    "    [branch] if(nativeLayer.Load(int3(p,0))>.5)return 1;\n    [branch] if(flowIndex<.5)return 0;")
+# All detected foreground comes from the exact same native real-image
+# coordinate, even for generated presentations and zero mouse motion.
+cs=one(cs,"    [branch] if(all(delta==0.0))return base;","")
+cs=one(cs,"    [branch] if(MaskAt(p)>.5)return base;",
+    "    [branch] if(MaskAt(p)>.5)return realNow.Load(int3(p,0));\n    [branch] if(all(delta==0.0))return base;")
+cs=one(cs,"    [branch] if(MaskAt(srcP)>.5)return base;",
+    "    [branch] if(MaskAt(srcP)>.5)return realNow.Load(int3(p,0));")
+cs=one(cs,"    [branch] if(flowIndex>.5){\n        const int2 a=int2(floor(suv/pixel-.5));",
+    "    {\n        const int2 a=int2(floor(suv/pixel-.5));")
+cs=one(cs,"MaskAt(clamp(a+int2(1,1),int2(0,0),last))))>.5)return base;",
+    "MaskAt(clamp(a+int2(1,1),int2(0,0),last))))>.5)return realNow.Load(int3(p,0));")
+# Keep immutable descriptor tables. Mask-rendering tables 2/3 bind the
+# old dummy t5 resource instead of the R8 texture being rendered to.
+cs=one(cs,"        D3D12_DESCRIPTOR_HEAP_DESC sh{};",
+    r'''        auto nativeLayerDesc=colorDesc;
+        nativeLayerDesc.Format=DXGI_FORMAT_R8_UNORM;
+        nativeLayerDesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        HR(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&nativeLayerDesc,Read,
+            nullptr,IID_PPV_ARGS(&nativeLayer_)),"NativeLayer R8 protection texture");
+        D3D12_DESCRIPTOR_HEAP_DESC sh{};''')
+cs=one(cs,"rh.NumDescriptors=jf::centerRadius?3:2;","rh.NumDescriptors=4;")
+cs=one(cs,"rstride_=dev->GetDescriptorHandleIncrementSize(rh.Type);",
+    "rstride_=dev->GetDescriptorHandleIncrementSize(rh.Type);\n        dev->CreateRenderTargetView(nativeLayer_.Get(),nullptr,MaskRtv(3));")
+cs=one(cs,"mask_[(table<2||table>=4)?i:1-i].Get(),mask_[1-i].Get(),cache_.Get()};",
+    "mask_[(table<2||table>=4)?i:1-i].Get(),mask_[1-i].Get(),table>=4?nativeLayer_.Get():cache_.Get()};")
+cs=one(cs,"mask_[i].Get(),mask_[1-i].Get(),cache_.Get()};",
+    "mask_[i].Get(),mask_[1-i].Get(),nativeLayer_.Get()};")
+cs=one(cs,'pso("PSNative",desc.Format,nativeComposite_);',
+    'pso("PSNative",desc.Format,nativeComposite_);pso("PSLayerMask",DXGI_FORMAT_R8_UNORM,nativeLayerPso_);')
+cs=one(cs,"        if(real)haveReal_=true;",
+    r'''        if(real){
+            // This shader reads only the two native RGB history textures.
+            // No late pose constants, no OFA dependency, no extra CPU wait.
+            Barrier(l,nativeLayer_.Get(),Read,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            draw(nativeLayerPso_.Get(),2+index_,MaskRtv(3));
+            Barrier(l,nativeLayer_.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,Read);
+            haveReal_=true;
+        }''')
+# Explicit user rectangles, if configured, also use native real pixels.
+# They are never restored from the extrapolated prediction texture.
+cs=one(cs,"                Barrier(l,input,Read,D3D12_RESOURCE_STATE_COPY_SOURCE);",
+    "                auto* nativeRectSource=real_[index_].Get();\n                Barrier(l,nativeRectSource,Read,D3D12_RESOURCE_STATE_COPY_SOURCE);")
+cs=one(cs,"src.pResource=input;dst.pResource=back;",
+    "src.pResource=nativeRectSource;dst.pResource=back;")
+cs=one(cs,"                Barrier(l,input,D3D12_RESOURCE_STATE_COPY_SOURCE,Read);",
+    "                Barrier(l,nativeRectSource,D3D12_RESOURCE_STATE_COPY_SOURCE,Read);")
+comp.write_text(cs,encoding="utf-8")
+assert "if(MaskAt(p)>.5)return realNow.Load" in cs
+assert cs.index("if(MaskAt(p)>.5)")<cs.index("if(all(delta==0.0))")
+assert "draw(nativeLayerPso_.Get(),2+index_,MaskRtv(3));" in cs
+assert "src.pResource=nativeRectSource" in cs
+print("Native Layer Isolation: automatic conservative weapon/crosshair core, real-frame R8 temporal HUD mask, hard native foreground restore and source rejection, existing motion evidence. RGB heuristics, not semantic game layers.")
