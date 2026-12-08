@@ -795,3 +795,88 @@ s=one(s,"int main(){",r'''int main(){
 ''')
 rt.write_text(s,encoding="utf-8")
 print("DirectLatency: two immutable prediction SRV/RTV sets, no generated-frame cache copy, optional recorded draw bundles, post-recording pose latch and original protection/fences.")
+
+
+# DirectLatency V2: use the original RAW transfer operation but target
+# the compositor's next retained real texture instead of the backbuffer.
+# The final pass therefore never needs a backbuffer-to-history copy.
+# Neither the protection shader nor capture/OFA history is changed.
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"        for(auto& r:real_) HR(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&colorDesc,Read,nullptr,IID_PPV_ARGS(&r)),",
+    "        auto realDesc=colorDesc;realDesc.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;\n        for(auto& r:real_) HR(dev->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&realDesc,Read,nullptr,IID_PPV_ARGS(&r)),")
+cs=one(cs,"rh.NumDescriptors=jf::centerRadius?3:2;","rh.NumDescriptors=5;")
+cs=one(cs,"rstride_=dev->GetDescriptorHandleIncrementSize(rh.Type);",
+    "rstride_=dev->GetDescriptorHandleIncrementSize(rh.Type);\n        for(UINT i=0;i<2;++i)dev->CreateRenderTargetView(real_[i].Get(),nullptr,MaskRtv(3+i));")
+cs=one(cs,"    unsigned RetainedPrediction()const noexcept {",
+    r'''    unsigned NextRealIndex()const noexcept{return 1-index_;}
+    ID3D12Resource* RealTarget(UINT i)const noexcept{return real_[i].Get();}
+    D3D12_CPU_DESCRIPTOR_HANDLE RealTargetRtv(UINT i)const{return MaskRtv(3+i);}
+    unsigned RetainedPrediction()const noexcept {''')
+# Remove only the old backbuffer roundtrip. The input is already populated
+# and in PIXEL_SHADER_RESOURCE state by the same graphics queue.
+cs=one(cs,r'''                Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                index_=1-index_;Copy(l,real_[index_].Get(),back);
+                if(!haveReal_){Copy(l,real_[1-index_].Get(),back);p.historyValid=0;}
+                Barrier(l,back,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PRESENT);''',
+    r'''                index_=NextRealIndex();
+                if(!haveReal_){
+                    // Initialize the previous real image exactly as before.
+                    // This once-per-reset copy is not on the steady-state path.
+                    Barrier(l,real_[index_].Get(),Read,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    Copy(l,real_[1-index_].Get(),real_[index_].Get());
+                    Barrier(l,real_[index_].Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,Read);
+                    p.historyValid=0;
+                }''')
+comp.write_text(cs,encoding="utf-8")
+
+main=p.read_text(encoding="utf-8")
+main=one(main,"    ComPtr<ID3D12CommandAllocator> staticTransferAllocator;",
+    r'''    ComPtr<ID3D12CommandAllocator> staticTransferAllocator;
+    ComPtr<ID3D12CommandAllocator> directRealAllocator;
+    ComPtr<ID3D12GraphicsCommandList> directRealLists[kCaptureSlots][2];''')
+# Build immutable commands after the compositor creates its retained
+# resources. Reuse the identical old source-copy or RAW scale sequence
+# from the actual generated source, including BGRA layout and sampler.
+a=main.index("                    if(d.useDirectRawColor) {",main.index("bool App::InitStaticTransferLists("))
+b=main.index('            HR(raw->Close(),"V120 static real close");',a)
+body=main[a:b]
+assert "raw->CopyTextureRegion" in body and "raw->DrawInstanced" in body
+body=body.replace("d.backBuffers[frame].Get()","d.v130Warp.RealTarget(realIndex)")
+body=body.replace("D3D12_RESOURCE_STATE_PRESENT","D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE")
+body=one(body,"raw->OMSetRenderTargets(1,&d.cachedBackbufferRtvs[frame],FALSE,nullptr);",
+    "const auto targetRtv=d.v130Warp.RealTargetRtv(realIndex);\n                        raw->OMSetRenderTargets(1,&targetRtv,FALSE,nullptr);")
+# The extrapolation branch initialization is after RAW descriptors and
+# rawScalePipeline are ready. Existing immutable backbuffer lists are
+# retained for other modes; they are not executed in this mode.
+a=main.index("            if(v130WarpEnabled_)d.v130Warp.Init(")
+b=main.index(";",a)+1
+main=main[:b]+r'''
+            if(v130WarpEnabled_){
+                HR(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    IID_PPV_ARGS(&d.directRealAllocator)),"DirectLatency V2 real allocator");
+                for(UINT sourceSlot=0;sourceSlot<kCaptureSlots;++sourceSlot)
+                    for(UINT realIndex=0;realIndex<2;++realIndex){
+                    auto& raw=d.directRealLists[sourceSlot][realIndex];
+                    HR(d.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        d.directRealAllocator.Get(),nullptr,IID_PPV_ARGS(&raw)),"DirectLatency V2 real list");
+'''+body+r'''
+                    HR(raw->Close(),"DirectLatency V2 real close");
+                }
+            }
+'''+main[b:]
+main=one(main,"                    auto* transfer=d.staticRawTransferLists[0][UINT(slot)][frame].Get();",
+    r'''                    auto* transfer=v130WarpEnabled_?
+                        d.directRealLists[UINT(slot)][d.v130Warp.NextRealIndex()].Get():
+                        d.staticRawTransferLists[0][UINT(slot)][frame].Get();''')
+# The HyperLatency draw can consult its motion mask even at zero mouse
+# delta (mask preparation is recorded before the late latch). Preserve
+# cross-queue reader ownership for every selected flow, not just doWarp.
+main=one(main,"if(doWarp && jfFlow>=0)historyReadDone[jfFlow]=warpDone;",
+    "if(jfFlow>=0)historyReadDone[jfFlow]=warpDone;")
+p.write_text(main,encoding="utf-8")
+assert "d.directRealLists[UINT(slot)][d.v130Warp.NextRealIndex()]" in main
+assert "Copy(l,real_[index_].Get(),back)" not in cs
+assert "Copy(l,cache_.Get(),generatedSource)" not in cs
+assert "d.v130Warp.RealTarget(realIndex)" in main
+assert "d.v130Warp.RealTargetRtv(realIndex)" in main
+print("DirectLatency V2: RAW directly to alternating retained real texture, native copy or identical 4:3 scaling shader, no steady-state backbuffer-history copy, original protection and capture fences retained.")
