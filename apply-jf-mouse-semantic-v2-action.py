@@ -77,8 +77,8 @@ s=sub(s,"if(semantic_.Enabled() && semanticGeneration && reuseWeights && horizon
         if(semantic_.Enabled()){
             if(!semanticGeneration || !reuseWeights)throw std::runtime_error("V2 Action requires a completed real pair and NVOFA field.");""")
 # Blit root was inherited from V1. It only needs original twelve values.
-s=sub(s,"list->SetGraphicsRoot32BitConstants(1,22,&args,0);\n            D3D12_VIEWPORT vp",
-      "list->SetGraphicsRoot32BitConstants(1,12,&args,0);\n            D3D12_VIEWPORT vp")
+s=sub(s,"list->SetGraphicsRootDescriptorTable(0,semanticHandle);\n            list->SetGraphicsRoot32BitConstants(1,22,&args,0);",
+      "list->SetGraphicsRootDescriptorTable(0,semanticHandle);\n            list->SetGraphicsRoot32BitConstants(1,12,&args,0);")
 p.write_text(s,encoding="utf-8")
 p=root/"main.cpp"
 s=p.read_text(encoding="utf-8")
