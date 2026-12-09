@@ -12,7 +12,8 @@ StructuredBuffer<float> mods:register(t9);
 StructuredBuffer<float> rgbHead:register(t10);
 StructuredBuffer<float> semanticHead:register(t11);
 StructuredBuffer<float> filterHead:register(t12);
-StructuredBuffer<float> horizontal:register(t13);
+StructuredBuffer<float> kernelParams:register(t13);
+StructuredBuffer<float> packed:register(t14);
 RWStructuredBuffer<float> outputFeature:register(u0);
 RWTexture2D<float4> outputImage:register(u1);
 SamplerState bilinear:register(s0);
@@ -30,11 +31,12 @@ float cmd(uint i){
  return i==4?horizon:center;
 }
 float filterCmd(uint i){return i<4?command[i]*.5:(i==4?horizon:center);}
-float sampleHorizontal(float2 q,uint c){
+float samplePacked(float2 uv,uint c){
+ float2 q=uv*float2(aw,ah)-.5;
  int2 p=int2(floor(q));float2 f=frac(q);
- int2 a=clamp(p,int2(0,0),int2(sw-1,sh-1)),b=clamp(p+1,int2(0,0),int2(sw-1,sh-1));
- return lerp(lerp(horizontal[idx(a.x,a.y,c,sw,sh)],horizontal[idx(b.x,a.y,c,sw,sh)],f.x),
- lerp(horizontal[idx(a.x,b.y,c,sw,sh)],horizontal[idx(b.x,b.y,c,sw,sh)],f.x),f.y);
+ int2 a=clamp(p,int2(0,0),int2(aw-1,ah-1)),b=clamp(p+1,int2(0,0),int2(aw-1,ah-1));
+ return lerp(lerp(packed[idx(a.x,a.y,c,aw,ah)],packed[idx(b.x,a.y,c,aw,ah)],f.x),
+ lerp(packed[idx(a.x,b.y,c,aw,ah)],packed[idx(b.x,b.y,c,aw,ah)],f.x),f.y);
 }
 // Exact PyTorch pixel_shuffle at analysis resolution; interpolate only
 // the learned residual and logits for native-resolution presentation.
@@ -94,31 +96,57 @@ void CSMain(uint3 id:SV_DispatchThreadID){
  }else if(op==8){
   v=inputFeature[i];
  }else if(op==9){
-  float k[11],mx=-1e20,sum=0;
-  [unroll]for(uint j=0;j<11;j++)mx=max(mx,filterHead[j]);
-  [unroll]for(uint j2=0;j2<11;j2++){k[j2]=exp(filterHead[j2]-mx);sum+=k[j2];}
-  [unroll]for(int tap=-5;tap<=5;tap++)
-   v+=curFrame.SampleLevel(bilinear,uv+float2(float(tap)/aw,0),0)[c]*k[tap+5]/max(sum,1e-8);
- }else{
-  float3 src=curFrame.Load(int3(id.xy,0)).rgb;
-  float3 rgb=saturate(src+tanh(float3(head(false,uv,0),head(false,uv,1),head(false,uv,2))));
+  // Reduce each learned kernel to its most probable adjacent pair.
+  // This retains the neural filter, but avoids washing the image out
+  // across eleven widely separated native-resolution taps.
+  uint axis=c/2;uint first=0;
+  float best=-1e20;
+  [unroll]for(uint j=0;j<10;j++){
+   float a=filterHead[axis*11+j],b=filterHead[axis*11+j+1];
+   float m=max(a,b);
+   float score=m+log(exp(a-m)+exp(b-m));
+   if(score>best){best=score;first=j;}
+  }
+  float a=filterHead[axis*11+first],b=filterHead[axis*11+first+1];
+  // Sharpen softly rather than averaging multiple distant textures.
+  float w=sig(2.0*(b-a));
+  // The trained zero-action filter is not an identity. Enforce identity
+  // only on an axis with no accumulated or incremental mouse command.
+  if(abs(command[axis])+abs(command[2+axis])<.02){first=5;w=0;}
+  v=(c%2==0)?float(first)-5:w;
+ }else if(op==11){
+  // Precompute all residual / semantic nonlinearities on the learned grid,
+  // not at two million output pixels.
   float logit[5],mx=-1e20,sum=0;
   [unroll]for(uint j=0;j<5;j++){logit[j]=head(true,uv,j);mx=max(mx,logit[j]);}
-  [unroll]for(uint j2=0;j2<5;j2++){logit[j2]=exp(logit[j2]-mx);sum+=logit[j2];}
-  float mixLogit=weights[71051];
-  [unroll]for(uint j3=0;j3<5;j3++){logit[j3]/=max(sum,1e-8);mixLogit+=logit[j3]*weights[71046+j3];}
-  float alpha=logit[0]*(.85+.15*sig(mixLogit));
-  float k[11],km=-1e20,ks=0;
-  [unroll]for(uint j4=0;j4<11;j4++)km=max(km,filterHead[11+j4]);
-  [unroll]for(uint j5=0;j5<11;j5++){k[j5]=exp(filterHead[11+j5]-km);ks+=k[j5];}
-  float3 filtered=0;
-  [unroll]for(int tap=-5;tap<=5;tap++){
-   float2 q=float2(id.xy)+float2(0,float(tap)*sh/ah);
-   filtered+=float3(sampleHorizontal(q,0),sampleHorizontal(q,1),sampleHorizontal(q,2))*k[tap+5]/max(ks,1e-8);
+  [unroll]for(uint k=0;k<5;k++){logit[k]=exp(logit[k]-mx);sum+=logit[k];}
+  if(c<3)v=clamp(tanh(head(false,uv,c)),-.04,.04);
+  else {
+   float world=logit[0]/max(sum,1e-8);
+   // Preserve the latest weapon, hand and HUD detail where the semantic
+   // head is confident. World pixels are not blended with an old RGB pose.
+   v=smoothstep(.35,.80,world);
   }
-  // Extra display-only protection, outside recurrent state.
-  float protect=smoothstep(.6,.95,logit[3]+logit[4]);
-  outputImage[id.xy]=float4(lerp(lerp(rgb,filtered,alpha),src,protect),1);return;
+ }else{
+  float3 src=curFrame.Load(int3(id.xy,0)).rgb;
+  float2 first=float2(kernelParams[0],kernelParams[2]);
+  float2 w=float2(kernelParams[1],kernelParams[3]);
+  // Four fixed-tap samples of the learned separable kernel. No camera
+  // matrix, optical-flow warp or separate latewarp pass.
+  float2 du=1./float2(aw,ah);
+  float2 base=uv+first*du;
+  float3 a=lerp(curFrame.SampleLevel(bilinear,base,0).rgb,
+                curFrame.SampleLevel(bilinear,base+float2(du.x,0),0).rgb,w.x);
+  float3 b=lerp(curFrame.SampleLevel(bilinear,base+float2(0,du.y),0).rgb,
+                curFrame.SampleLevel(bilinear,base+du,0).rgb,w.x);
+  float3 filtered=lerp(a,b,w.y);
+  float world=samplePacked(uv,3);
+  float3 residual=float3(samplePacked(uv,0),samplePacked(uv,1),samplePacked(uv,2));
+  // Keep full native contrast. Never add a low-resolution residual to
+  // confident world pixels, and limit correction of non-world motion.
+  float3 rgb=lerp(saturate(src+residual*.25),filtered,world);
+  outputImage[id.xy]=float4(saturate(rgb),1);return;
  }
+
  outputFeature[i]=v;
 }
