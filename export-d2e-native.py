@@ -21,7 +21,8 @@ def main():
         assert sum(t.numel() for t in z)==offset
         t=sd[k].detach().float().contiguous().view(-1);assert torch.isfinite(t).all();z.append(t)
     blob=torch.cat(z);assert blob.numel()==26020
-    raw=blob.numpy().astype('<f4').tobytes()
+    import struct
+    raw=struct.pack('<26020f', *blob.tolist())
     assert len(raw)==104080
     tmp=o.with_suffix(o.suffix+'.tmp');tmp.write_bytes(raw);os.replace(tmp,o)
     with torch.inference_mode():
