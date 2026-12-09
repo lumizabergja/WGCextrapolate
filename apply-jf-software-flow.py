@@ -124,6 +124,11 @@ def main(s):
                         flowResolved=true;flowPending=false;
                     }
 """)
+    # Strict PID admission: never publish a known mismatched capture.
+    s=sub(s,"                    if(observedPid&&observedPid!=nvfbc.TargetPid())++pidMismatchStreak;else pidMismatchStreak=0;\n                    if(pidMismatchStreak>=3) throw std::runtime_error(\"NvFBC CUDA PID lock was lost.\");",
+      """                    if(observedPid && observedPid!=nvfbc.TargetPid())
+                        throw std::runtime_error("Strict NvFBC CUDA PID capture: target PID mismatch; no fallback.");
+                    pidMismatchStreak=0;""")
     # Keep the existing mouse checkbox independent; numeric legacy grid
     # CLI field stays for backward compatibility but is never evaluated.
     s=s.replace("2x2 FAST","DIS-style 35%")
