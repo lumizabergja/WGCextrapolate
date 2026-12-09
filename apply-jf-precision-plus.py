@@ -46,28 +46,27 @@ s=p.read_text(encoding="utf-8")
 a=s.index("float2 PreviousCamera(float2 uv){")
 b=s.index("float2 ReadMotion(float2 uv){",a)
 s=s[:a]+r'''
-bool PreviousToCurrent(float2 uv,out float2 mapped){
+float3 V7PreviousToCurrent(float2 uv){
     const float3 r=float3((uv.x*2-1)*tanHalf.x,(1-uv.y*2)*tanHalf.y,1);
     const float sy=priorRot.x,cy=priorRot.y,sp=priorRot.z,cp=priorRot.w;
     // Transpose of R_yaw * R_pitch, using the existing screen convention.
     const float3 q=float3(cy*r.x-sy*r.z,
                          sy*sp*r.x+cp*r.y+cy*sp*r.z,
                          sy*cp*r.x-sp*r.y+cy*cp*r.z);
-    mapped=uv;
-    if(q.z<=.001)return false;
-    mapped=.5+float2(q.x/tanHalf.x,-q.y/tanHalf.y)*(.5/q.z);
-    return all(abs(mapped)<4);
+    if(q.z<=.001)return float3(0,0,0);
+    const float2 mappedUV=.5+float2(q.x/tanHalf.x,-q.y/tanHalf.y)*(.5/q.z);
+    return float3(mappedUV,all(abs(mappedUV)<4)?1.0:0.0);
 }
 '''+s[b:]
 # Bound source footprints to the existing native-center disk and HUD mask.
 # If a residual sample would drag foreground pixels into the world, try
 # camera-only at that destination, not a temporally blended old image.
 s=one(s,"float4 PSNative(V i):SV_Target{",r'''
-bool InImage(float2 u){
+bool V7InImage(float2 u){
     return all(u>=pixel*.5)&&all(u<=1-pixel*.5);
 }
-bool FootprintClear(float2 u){
-    if(!InImage(u))return false;
+bool V7FootprintClear(float2 u){
+    if(!V7InImage(u))return false;
     const int2 last=int2(round(1/pixel))-1;
     const int2 a=int2(floor(u/pixel-.5));
     // The color filter below uses exactly this 2x2 native footprint.
@@ -78,18 +77,17 @@ bool FootprintClear(float2 u){
     if(radius>0 && length((u-.5)/pixel)<radius+max(0.0,feather)*.5+1.42)return false;
     return max(max(MaskAt(a00),MaskAt(a10)),max(MaskAt(a01),MaskAt(a11)))<=.5;
 }
-bool ObjectResidual(float2 u,out float2 residual){
-    residual=0;
-    const float2 prev=u+FlowUV(ReadMotion(u));
-    if(!InImage(prev))return false;
-    float2 mapped;
-    if(!PreviousToCurrent(prev,mapped))return false;
-    residual=mapped-u;
+float3 V7ObjectResidual(float2 u){
+    const float2 previousUV=u+FlowUV(ReadMotion(u));
+    if(!V7InImage(previousUV))return float3(0,0,0);
+    const float3 mappedUV=V7PreviousToCurrent(previousUV);
+    if(mappedUV.z<.5)return float3(0,0,0);
+    const float2 residual=mappedUV.xy-u;
     // Reject implausibly large residuals after removing camera rotation.
     // A corrupted motion field must not turn into a full-screen streak.
-    return length(residual/pixel)<=max(24.0,0.08/pixel.y);
+    return float3(residual,length(residual/pixel)<=max(24.0,0.08/pixel.y)?1.0:0.0);
 }
-float4 PrecisionSample(float2 u){
+float4 V7PrecisionSample(float2 u){
     const float2 pos=u/pixel-.5;
     const float2 t0=frac(pos);
     const int2 a=int2(floor(pos)),last=int2(round(1/pixel))-1;
@@ -118,18 +116,20 @@ float4 PSNative(V i):SV_Target{''')
 a=s.index("    const float2 low=pixel*.5,high=1-low;",s.index("float4 PSNative(V i):SV_Target{"))
 b=s.index("float4 PSSanitize",a)
 s=s[:a]+r'''    const float2 cameraUV=all(delta==0.0)?i.uv:SourceUV(i.uv);
-    if(!InImage(cameraUV))return base;
+    if(!V7InImage(cameraUV))return base;
     float2 q=cameraUV;
     [branch] if(objectAlpha>0 && flowIndex>.5){
         [branch] if(WeightAt(i.uv)>=.5)return base;
         const float conf=ConfidenceAt(cameraUV);
-        float2 r0=0;
-        [branch] if(conf>=.55&&WeightAt(cameraUV)<.5&&ObjectResidual(cameraUV,r0)){
+        [branch] if(conf>=.55&&WeightAt(cameraUV)<.5){
+            const float3 first=V7ObjectResidual(cameraUV);
+            const float2 r0=first.xy;
             const float amount=objectAlpha*smoothstep(.55,.9,conf);
             const float2 candidate=cameraUV+amount*r0;
-            [branch] if(InImage(candidate)&&ConfidenceAt(candidate)>=.55&&WeightAt(candidate)<.65){
-                float2 r1=0;
-                if(ObjectResidual(candidate,r1)){
+            [branch] if(first.z>.5&&V7InImage(candidate)&&ConfidenceAt(candidate)>=.55&&WeightAt(candidate)<.65){
+                const float3 second=V7ObjectResidual(candidate);
+                const float2 r1=second.xy;
+                if(second.z>.5){
                     // A single bounded fixed-point correction approximates
                     // backward sampling of a locally varying velocity.
                     // Compare camera-free residuals, not raw camera flow.
@@ -138,7 +138,7 @@ s=s[:a]+r'''    const float2 cameraUV=all(delta==0.0)?i.uv:SourceUV(i.uv);
                     const float tolerance=clamp(1.75+.12*speed,1.75,7.0);
                     if(error<=tolerance){
                         const float2 refined=cameraUV+amount*lerp(r0,r1,.5);
-                        if(FootprintClear(refined)&&ConfidenceAt(refined)>=.55&&WeightAt(refined)<.65)
+                        if(V7FootprintClear(refined)&&ConfidenceAt(refined)>=.55&&WeightAt(refined)<.65)
                             q=refined;
                     }
                 }
@@ -147,11 +147,11 @@ s=s[:a]+r'''    const float2 cameraUV=all(delta==0.0)?i.uv:SourceUV(i.uv);
     }
     // If the residual candidate is invalid, preserve the valid camera-only
     // correspondence. If even that is unavailable, restore the real pixel.
-    if(!FootprintClear(q)){
+    if(!V7FootprintClear(q)){
         q=cameraUV;
-        if(!FootprintClear(q))return base;
+        if(!V7FootprintClear(q))return base;
     }
-    return PrecisionSample(q);
+    return V7PrecisionSample(q);
 }
 '''+s[b:]
 # Force the existing late latch to remain after command recording and before
@@ -211,3 +211,12 @@ rt.write_text(s,encoding="utf-8")
 for path,digest in before.items():
     assert hashlib.sha256(path.read_bytes()).digest()==digest, "Unexpected CUDA bridge change: "+str(path)
 print("V7 Precision Plus: exact inverse camera-space residual, grid-edge and photometric confidence, bounded residual correction, protected single-source adaptive subpixel filtering. CUDA bridge unchanged.")
+
+# Diagnostic-only: keep every original shader test enabled.
+p=Path("fg/tests/compile_shaders.cpp")
+s=p.read_text(encoding="utf-8")
+s=one(s,"int main() {","int main() {\n    std::setvbuf(stdout,nullptr,_IONBF,0);\n    std::setvbuf(stderr,nullptr,_IONBF,0);")
+s=s.replace("HRESULT hr=D3DCompileFromFile(", "std::printf(\"Compiling shader at test line %d\\n\",__LINE__);\n        HRESULT hr=D3DCompileFromFile(")
+s=s.replace("if(FAILED(hr)) return 1;", "if(FAILED(hr)){std::fprintf(stderr,\"D3DCompile failed HRESULT 0x%08lX at %d\\n\",static_cast<unsigned long>(hr),__LINE__);return 1;}")
+s=s.replace("if(FAILED(hr))return 1;", "if(FAILED(hr)){std::fprintf(stderr,\"D3DCompile failed HRESULT 0x%08lX at %d\\n\",static_cast<unsigned long>(hr),__LINE__);return 1;}")
+p.write_text(s,encoding="utf-8")
