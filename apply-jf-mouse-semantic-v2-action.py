@@ -112,7 +112,7 @@ q=q.replace("&& nearReal(now.QuadPart))","&& !continuousAction && nearReal(now.Q
 q=q.replace("if(!v130WarpEnabled_) {if(nearReal(finalNow.QuadPart))","if(!v130WarpEnabled_ && !continuousAction) {if(nearReal(finalNow.QuadPart))")
 # Use elapsed wall time from anchor rather than an ordinal within a fixed
 # multiplier. Clamp the trained temporal input, not the number of frames.
-anchor="alpha=std::min(fraction,float(v133::SafeMotionWindow(delta,freq))/float(delta));"
+anchor="alpha=std::min(fraction*intelScale[color],float(v133::SafeMotionWindow(delta,freq))/float(delta));"
 q=sub(q,anchor,anchor+'''
                             if(continuousAction)alpha=std::clamp(float(elapsed)/float(delta),0.f,6.f);''')
 # Keep the read-only calibrated mouse model, but use its most recent
