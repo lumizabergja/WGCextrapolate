@@ -1379,3 +1379,178 @@ assert "realNow.SampleLevel(bilinear,q,0)" in cs
 assert "const bool prepare=!v130WarpEnabled_" in main
 assert "const bool completedPrediction=!v130WarpEnabled_" in main
 print("V5 Unified: one final native color sample, per-pixel rotational camera subtraction from completed flow, bounded residual object motion, unchanged original protection, no speculative color rendering on compositor path.")
+
+
+# V6 precision: native SDK bidirectional flow, shared packed buffer
+# with both planes, GPU round-trip confidence, stable anchor calibration.
+# Native OFA output is kept unrefined so both directions are comparable.
+h=root/"nvof_bridge.h"
+s=h.read_text(encoding="utf-8")
+s=one(s,"    void* flowHandles_[kFlowSlots]{};",
+    """    void* flowHandles_[kFlowSlots]{};
+    void* reverseHandles_[kFlowSlots]{};
+    uint64_t reversePointers_[kFlowSlots]{};
+    uint32_t reversePitches_[kFlowSlots]{};""")
+h.write_text(s,encoding="utf-8")
+cpath=root/"nvof_cuda_bridge.cpp"
+s=cpath.read_text(encoding="utf-8")
+s=one(s,"init.predDirection=NV_OF_PRED_DIRECTION_FORWARD;",
+    "init.predDirection=NV_OF_PRED_DIRECTION_BOTH;")
+s=one(s,"            cudaOutputPitches_[i]=stride.strideInfo[0].strideXInBytes;",
+    """            cudaOutputPitches_[i]=stride.strideInfo[0].strideXInBytes;
+            auto rs=c.fn.nvOFCreateGPUBufferCuda(h,&output,NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
+                reinterpret_cast<NvOFGPUBufferHandle*>(&reverseHandles_[i]));
+            if(rs!=NV_OF_SUCCESS||!reverseHandles_[i]){buffersReady=false;break;}
+            auto rh=static_cast<NvOFGPUBufferHandle>(reverseHandles_[i]);
+            reversePointers_[i]=c.fn.nvOFGPUBufferGetCUdeviceptr(rh);
+            NV_OF_CUDA_BUFFER_STRIDE_INFO rstride{};
+            if(!reversePointers_[i]||c.fn.nvOFGPUBufferGetStrideInfo(rh,&rstride)!=NV_OF_SUCCESS||
+               !rstride.numPlanes||rstride.strideInfo[0].strideXInBytes<flowW_*4){buffersReady=false;break;}
+            reversePitches_[i]=rstride.strideInfo[0].strideXInBytes;""")
+s=one(s,"desc.Width=UINT64(flowW_)*flowH_*4;",
+    "desc.Width=UINT64(flowW_)*flowH_*8; // forward SHORT2 plane followed by reverse SHORT2")
+s=one(s,"outParams.outputBuffer=static_cast<NvOFGPUBufferHandle>(flowHandles_[flowSlot]);",
+    """outParams.outputBuffer=static_cast<NvOFGPUBufferHandle>(flowHandles_[flowSlot]);
+        outParams.bwdOutputBuffer=static_cast<NvOFGPUBufferHandle>(reverseHandles_[flowSlot]);""")
+s=one(s,"} else if(c.refineFunction && grid_==2 && c.AdmitRefinement()) {",
+    "} else if(false && c.refineFunction && grid_==2 && c.AdmitRefinement()) { // raw matched forward/reverse pair")
+# Both planes must be complete before the same final external fence is
+# signaled; no new waits, CPU copies or shared handles.
+s=one(s,"        const void* signal[]={flowDoneSemaphore_};",
+    """        if(!cudaDirectMotion_){
+            Memcpy2D reverse{};reverse.srcMemoryType=CU_MEM_DEVICE;
+            reverse.srcDevice=reversePointers_[flowSlot];reverse.srcPitch=reversePitches_[flowSlot];
+            reverse.dstMemoryType=CU_MEM_DEVICE;
+            reverse.dstDevice=cudaFlowPointers_[flowSlot]+flowRowBytes*flowH_;
+            reverse.dstPitch=flowRowBytes;reverse.WidthInBytes=flowRowBytes;reverse.Height=flowH_;
+            if(c.copy(&reverse,cudaOutputStream_)!=0)break;
+        }
+        const void* signal[]={flowDoneSemaphore_};""")
+s=one(s,"                for(auto& h:flowHandles_)if(h){c.fn.nvOFDestroyGPUBufferCuda(static_cast<NvOFGPUBufferHandle>(h));h=nullptr;}",
+    """                for(auto& h:flowHandles_)if(h){c.fn.nvOFDestroyGPUBufferCuda(static_cast<NvOFGPUBufferHandle>(h));h=nullptr;}
+                for(auto& h:reverseHandles_)if(h){c.fn.nvOFDestroyGPUBufferCuda(static_cast<NvOFGPUBufferHandle>(h));h=nullptr;}""")
+cpath.write_text(s,encoding="utf-8")
+
+# Compute confidence at native source resolution in the existing fused
+# expansion dispatch. Forward vector maps current to previous; reverse
+# is sampled at that previous correspondence. Both are S10.5.
+def confidence_shader(s):
+    s=one(s,"RWTexture2D<float> hudOut:register(u2);",
+      "RWTexture2D<float> hudOut:register(u2);\nRWTexture2D<float> confidenceOut:register(u3);")
+    s=one(s,"[numthreads(16,8,1)]\nvoid Convert",r'''
+float2 ReverseFlow(int2 p){
+    uint x=packedFlow.Load(4*(fw*fh+p.y*fw+p.x));
+    return float2(int(x<<16)>>16,int(x)>>16);
+}
+float RoundTripConfidence(float2 q,float2 f){
+    const float2 dst=q+f/(32.0*2.0);
+    const int2 limit=int2(fw-1,fh-1);
+    if(any(dst<0)||any(dst>float2(limit)))return 0;
+    const int2 a=int2(floor(dst));const float2 t=frac(dst);
+    const float2 b=lerp(lerp(ReverseFlow(clamp(a,0,limit)),ReverseFlow(clamp(a+int2(1,0),0,limit)),t.x),
+                        lerp(ReverseFlow(clamp(a+int2(0,1),0,limit)),ReverseFlow(clamp(a+int2(1,1),0,limit)),t.x),t.y);
+    const float error=length(f+b)/32.0;
+    const float scale=(length(f)+length(b))/32.0;
+    const float tolerance=clamp(1.5+.03*scale,1.5,5.0);
+    return 1.0-smoothstep(tolerance,tolerance*2.0,error);
+}
+[numthreads(16,8,1)]
+void Convert''')
+    s=one(s," v=v/32.*float2(w,h)/float2(gw,gh);",
+      " confidenceOut[id.xy]=RoundTripConfidence(q,v);\n v=v/32.*float2(w,h)/float2(gw,gh);")
+    return s
+a=assets/"expand-protect-fused.hlsl"
+a.write_text(confidence_shader(a.read_text(encoding="utf-8")),encoding="utf-8")
+ex=root/"v117_extrapolation.h"
+s=ex.read_text(encoding="utf-8")
+s=one(s,"computed_,weight_[2],hud_[2];","computed_,weight_[2],hud_[2],confidence_[2];")
+s=one(s,"for(auto& hud:hud_)hud=jf::Tex(dev,w_,h_,DXGI_FORMAT_R8_UNORM);",
+    "for(auto& hud:hud_)hud=jf::Tex(dev,w_,h_,DXGI_FORMAT_R8_UNORM);\n        for(auto& confidence:confidence_)confidence=jf::Tex(dev,w_,h_,DXGI_FORMAT_R8_UNORM);")
+s=one(s,"    ID3D12Resource* Weight(UINT i)const{return weight_[i].Get();}",
+    "    ID3D12Resource* Weight(UINT i)const{return weight_[i].Get();}\n    ID3D12Resource* Confidence(UINT i)const{return confidence_[i].Get();}")
+s=one(s,"compact->GetDesc().Width<UINT64(flowW_)*flowH_*4","compact->GetDesc().Width<UINT64(flowW_)*flowH_*8")
+s=one(s,"hd.NumDescriptors=NvofBridge::kFlowSlots*2*7;","hd.NumDescriptors=NvofBridge::kFlowSlots*2*8;")
+s=one(s,"cr[1].NumDescriptors=3;cr[1].OffsetInDescriptorsFromTableStart=4;",
+    "cr[1].NumDescriptors=4;cr[1].OffsetInDescriptorsFromTableStart=4;")
+s=one(s,"const UINT offset=(slot*2+index)*7;","const UINT offset=(slot*2+index)*8;")
+s=one(s,"raw.Buffer.NumElements=flowW_*flowH_;","raw.Buffer.NumElements=flowW_*flowH_*2;")
+s=one(s,"jf::Uav(dev,hud_[index].Get(),cpu);",
+    "jf::Uav(dev,hud_[index].Get(),cpu);cpu.ptr+=stride_;\n        jf::Uav(dev,confidence_[index].Get(),cpu);\n        jf::Barrier(list,confidence_[index].Get(),jf::Read,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);")
+s=one(s,"jf::Barrier(list,hud_[index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,jf::Read);",
+    "jf::Barrier(list,hud_[index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,jf::Read);\n        jf::Barrier(list,confidence_[index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,jf::Read);")
+a=s.index('R"CONVERT(')+len('R"CONVERT(');b=s.index(')CONVERT";',a)
+s=s[:a]+confidence_shader(s[a:b])+s[b:]
+ex.write_text(s,encoding="utf-8")
+
+cs=comp.read_text(encoding="utf-8")
+cs=one(cs,"TexCount=10;","TexCount=12;")
+cs=one(cs,"unifiedFlow_[2],unifiedWeight_[2];","unifiedFlow_[2],unifiedWeight_[2],unifiedConfidence_[2];")
+cs=one(cs,"Texture2D<float> weight1:register(t9);",
+    "Texture2D<float> weight1:register(t9);\nTexture2D<float> confidence0:register(t10);\nTexture2D<float> confidence1:register(t11);")
+cs=one(cs,"ID3D12Resource* weightA,ID3D12Resource* weightB) {",
+    "ID3D12Resource* weightA,ID3D12Resource* weightB,ID3D12Resource* confA,ID3D12Resource* confB) {\n        unifiedConfidence_[0]=confA;unifiedConfidence_[1]=confB;")
+assert cs.count("unifiedWeight_[1].Get()};")==2
+cs=cs.replace("unifiedWeight_[1].Get()};",
+    "unifiedWeight_[1].Get(),unifiedConfidence_[0].Get(),unifiedConfidence_[1].Get()};")
+cs=one(cs,"float2 FlowUV(float2 v){",r'''
+float ConfidenceAt(float2 uv){
+    [branch] if(flowSlot<.5)return confidence0.SampleLevel(bilinear,uv,0);
+    return confidence1.SampleLevel(bilinear,uv,0);
+}
+float2 FlowUV(float2 v){''')
+cs=one(cs,"        float2 candidate=q+objectAlpha*residual;",
+    """        const float confidence=ConfidenceAt(q);
+        // Confidence affects object displacement, never mouse rotation.
+        // Reject uncertain correspondences rather than blend old colors.
+        float2 candidate=q+objectAlpha*residual*smoothstep(.55,.9,confidence);""")
+cs=one(cs,"bool valid=all(candidate>=low)&&all(candidate<=high);",
+    "bool valid=confidence>=.55&&all(candidate>=low)&&all(candidate<=high);")
+cs=one(cs,"valid=valid&&WeightAt(q)<.5&&WeightAt(candidate)<.65;",
+    "valid=valid&&WeightAt(q)<.5&&WeightAt(candidate)<.65&&ConfidenceAt(candidate)>=.55;")
+# Guard invalid FOV to avoid projecting through a singular lens.
+cs=one(cs,"    const float4 base=realNow.Load(int3(p,0));",
+    "    const float4 base=realNow.Load(int3(p,0));\n    [branch] if(any(tanHalf<=.001))return base;")
+comp.write_text(cs,encoding="utf-8")
+
+main=p.read_text(encoding="utf-8")
+main=one(main,"d.extrapolator.Weight(0),d.extrapolator.Weight(1));",
+    "d.extrapolator.Weight(0),d.extrapolator.Weight(1),d.extrapolator.Confidence(0),d.extrapolator.Confidence(1));")
+main=one(main,"double calFocalX=0.,calFocalY=0.;",
+    "double calFocalX=0.,calFocalY=0.;\n            jf::CameraCalibration anchorCalibration{};LONGLONG calAnchor=0;")
+main=one(main,"cameraCalibration.Reset();jfWeightGeneration[0]",
+    "cameraCalibration.Reset();calAnchor=0;anchorCalibration={};jfWeightGeneration[0]")
+main=one(main,"const auto cal=cameraCalibration.Snapshot();",
+    """if(calAnchor!=latestTime){calAnchor=latestTime;anchorCalibration=cameraCalibration.Snapshot();}
+                        const auto cal=anchorCalibration;""")
+# Smoothly shorten the object horizon after the nominal source interval.
+main=one(main,"params.objectAlpha=float(std::clamp(age/interval,0.,.95));",
+    """const double phase=age/interval;
+                                params.objectAlpha=float(std::clamp(phase,0.,.95)*std::clamp((1.25-phase)/.25,0.,1.));""")
+p.write_text(main,encoding="utf-8")
+
+# Deterministic scalar reference for the confidence formula. These tests
+# cover consistent translation, mismatch and magnitude-dependent cutoff.
+(root/"jf_bidirectional_confidence.h").write_text(r'''#pragma once
+#include <algorithm>
+#include <cmath>
+namespace jf {
+inline double RoundTripConfidence(double fx,double fy,double bx,double by){
+    const double error=std::hypot(fx+bx,fy+by);
+    const double scale=std::hypot(fx,fy)+std::hypot(bx,by);
+    const double tolerance=std::clamp(1.5+.03*scale,1.5,5.);
+    const double t=std::clamp((error-tolerance)/tolerance,0.,1.);
+    return 1.-t*t*(3.-2.*t);
+}
+}
+''',encoding="utf-8")
+rt=Path("fg/tests/jf_final_ram.cpp")
+s='#include "../source/jf_bidirectional_confidence.h"\n'+rt.read_text(encoding="utf-8")
+s=one(s,"int main(){",r'''int main(){
+ assert(jf::RoundTripConfidence(12,4,-12,-4)==1.);
+ assert(jf::RoundTripConfidence(12,4,12,4)==0.);
+ assert(jf::RoundTripConfidence(0,0,0,0)==1.);
+ assert(jf::RoundTripConfidence(100,0,-99,0)==1.);
+ assert(jf::RoundTripConfidence(100,0,-80,0)==0.);
+''')
+rt.write_text(s,encoding="utf-8")
+print("V6 Precision: real SDK bidirectional OFA, shared fenced forward+reverse planes, GPU round-trip confidence, camera-only uncertain regions, anchor-locked calibration. Raw matched flow replaces optional tensor refinement.")
