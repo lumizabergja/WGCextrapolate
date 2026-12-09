@@ -116,9 +116,9 @@ build_script:
       New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
       Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
       Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-      "Native2 external mouse control. Raw input corrects camera movement in generated images using the configured CS2 yaw and pitch. Native LateWarp disabled at compile time. CPU and shader tests run in this workflow. No live GPU or game validation." | Set-Content package/BUILD-VERIFICATION.txt
+      "Native all-frame candidate: retains NVOFA-generated RGB textures and applies mouse-driven reprojection to real and synthetic frames. Neural synthesis is NOT linked. Native NGX LateWarp is not used. CPU and shader tests run in this workflow. No live GPU or game validation." | Set-Content package/BUILD-VERIFICATION.txt
       Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       
-      Compress-Archive package/* FG-Direct-Mouse-CI.zip
+      Compress-Archive package/* FG-Hybrid-AllFrame-Native-Candidate-Windows-x64.zip
 artifacts:
-  - path: FG-Direct-Mouse-CI.zip
+  - path: FG-Hybrid-AllFrame-Native-Candidate-Windows-x64.zip
