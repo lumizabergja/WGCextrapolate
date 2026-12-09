@@ -1236,266 +1236,28 @@ assert "if(MaskAt(p)>.5)return base;" in cs
 print("V4 Fresh Frame: retained prediction expires after 1.5 display intervals, single-source disocclusion/center selection, motion discontinuity and protected source rejection, original mask classification and camera calibration retained.")
 
 
-# V5: one final color sample from the latest captured real image.
-# Reuse the completed native-resolution flow and protection weight maps.
-# Decompose backward flow into rotational camera motion and residual scene
-# motion. This is an RGB-only approximation, not game-engine motion vectors.
-ex=root/"v117_extrapolation.h"
-s=ex.read_text(encoding="utf-8")
-s=one(s,"    ID3D12Resource* Flow(UINT i)const{return flowHistory_[i].Get();}",
-    "    ID3D12Resource* Flow(UINT i)const{return flowHistory_[i].Get();}\n    ID3D12Resource* Weight(UINT i)const{return weight_[i].Get();}")
-ex.write_text(s,encoding="utf-8")
 
+# Native candidate: retain completed generated RGB textures in the final
+# compositor. V5/V6's unified real-only sampling is intentionally disabled.
+# Masked pixels must come from the latest real image even when delta is zero.
 cs=comp.read_text(encoding="utf-8")
-cs=one(cs,"TexCount=6;","TexCount=10;")
-cs=one(cs,"    ComPtr<ID3D12Resource> directPrediction_[2];",
-    "    ComPtr<ID3D12Resource> directPrediction_[2];\n    ComPtr<ID3D12Resource> unifiedFlow_[2],unifiedWeight_[2];")
-cs=one(cs,"float keyR,keyG,keyB,keyThreshold;};",
-    "float keyR,keyG,keyB,keyThreshold;float priorSy=0,priorCy=1,priorSp=0,priorCp=1;float objectAlpha=0,flowSlot=0,pad0=0,pad1=0;};")
-cs=one(cs,"static_assert(sizeof(Params)==16*sizeof(float));",
-    "static_assert(sizeof(Params)==24*sizeof(float));")
-cs=one(cs,"float flowIndex;float radius;float feather;float unused;};",
-    "float flowIndex;float radius;float feather;float unused;float4 priorRot;float objectAlpha;float flowSlot;float2 pad;};")
-cs=one(cs,"Texture2D<float4> nativeWarp:register(t5);",
-    """Texture2D<float4> nativeWarp:register(t5);
-Texture2D<float2> flow0:register(t6);
-Texture2D<float2> flow1:register(t7);
-Texture2D<float> weight0:register(t8);
-Texture2D<float> weight1:register(t9);""")
-cs=one(cs,"ID3D12Resource* hud0,ID3D12Resource* hud1) {",
-    """ID3D12Resource* hud0,ID3D12Resource* hud1,ID3D12Resource* weightA,ID3D12Resource* weightB) {
-        unifiedFlow_[0]=flow0;unifiedFlow_[1]=flow1;
-        unifiedWeight_[0]=weightA;unifiedWeight_[1]=weightB;""")
-# Every immutable table has the same extra four descriptors, including
-# the tables used by existing bundles. Only the selected completed slot
-# is accessed by the shader; no writes to shader-visible descriptors.
-cs=one(cs,"mask_[1-i].Get(),cache_.Get()};",
-    "mask_[1-i].Get(),cache_.Get(),unifiedFlow_[0].Get(),unifiedFlow_[1].Get(),unifiedWeight_[0].Get(),unifiedWeight_[1].Get()};") if cs.count("mask_[1-i].Get(),cache_.Get()};")==1 else cs.replace("mask_[1-i].Get(),cache_.Get()};","mask_[1-i].Get(),cache_.Get(),unifiedFlow_[0].Get(),unifiedFlow_[1].Get(),unifiedWeight_[0].Get(),unifiedWeight_[1].Get()};")
-assert cs.count("unifiedWeight_[1].Get()};")==2
-a=cs.index("float4 PSNative(V i):SV_Target{")
-b=cs.index("float4 PSSanitize",a)
-cs=cs[:a]+r'''
-float2 PreviousCamera(float2 uv){
-    const float3 r=float3((uv.x*2-1)*tanHalf.x,(1-uv.y*2)*tanHalf.y,1);
-    const float sy=priorRot.x,cy=priorRot.y,sp=priorRot.z,cp=priorRot.w;
-    const float3 q=float3(cy*r.x+sy*sp*r.y+sy*cp*r.z,
-                         cp*r.y-sp*r.z,
-                         -sy*r.x+cy*sp*r.y+cy*cp*r.z);
-    if(q.z<=.001)return uv;
-    return .5+float2(q.x/tanHalf.x,-q.y/tanHalf.y)*(.5/q.z);
-}
-float2 ReadMotion(float2 uv){
-    [branch] if(flowSlot<.5)return flow0.SampleLevel(bilinear,uv,0);
-    return flow1.SampleLevel(bilinear,uv,0);
-}
-float WeightAt(float2 uv){
-    [branch] if(flowSlot<.5)return weight0.SampleLevel(bilinear,uv,0);
-    return weight1.SampleLevel(bilinear,uv,0);
-}
-float2 FlowUV(float2 v){
-    uint w,h;
-    flow0.GetDimensions(w,h);
-    return v/float2(w,h);
-}
-float4 PSNative(V i):SV_Target{
-    const int2 p=int2(i.p.xy);
-    const float4 base=realNow.Load(int3(p,0));
-    const float distancePx=length((i.uv-.5)/pixel);
-    [branch] if(radius>0 && distancePx<radius+max(0.0,feather)*.5)return base;
-    [branch] if(MaskAt(p)>.5)return base;
-    [branch] if(all(delta==0.0)&&objectAlpha<=0)return base;
-    const float2 low=pixel*.5,high=1-low;
-    float2 q=all(delta==0.0)?i.uv:SourceUV(i.uv);
-    [branch] if(any(q<low)||any(q>high))return base;
-    [branch] if(objectAlpha>0 && flowIndex>.5){
-        // Use a spatially varying perspective transform rather than
-        // subtracting the same median motion at every pixel.
-        const float2 v=ReadMotion(q);
-        const float2 residual=FlowUV(v)-(PreviousCamera(q)-q);
-        float2 candidate=q+objectAlpha*residual;
-        bool valid=all(candidate>=low)&&all(candidate<=high);
-        [branch] if(valid){
-            const float2 other=ReadMotion(candidate);
-            const float2 diff=other-v;
-            valid=dot(diff,diff)<=max(16.0,.64*dot(v,v));
-            valid=valid&&WeightAt(q)<.5&&WeightAt(candidate)<.65;
-        }
-        if(valid)q=candidate; // otherwise camera-only, not a stale color
-        // Native screen-space content never inherits residual object motion.
-        [branch] if(WeightAt(i.uv)>=.5)return base;
-    }
-    [branch] if(MaskAt(int2(q/pixel))>.5)return base;
-    [branch] if(flowIndex>.5){
-        const int2 a=int2(floor(q/pixel-.5));
-        const int2 last=int2(round(1/pixel))-1;
-        if(max(max(MaskAt(clamp(a,int2(0,0),last)),MaskAt(clamp(a+int2(1,0),int2(0,0),last))),
-               max(MaskAt(clamp(a+int2(0,1),int2(0,0),last)),MaskAt(clamp(a+int2(1,1),int2(0,0),last))))>.5)return base;
-    }
-    // The only reprojected color sample is the newest native frame.
-    return float4(realNow.SampleLevel(bilinear,q,0).rgb,1);
-}
-'''+cs[b:]
+cs=one(cs,"    [branch] if(all(delta==0.0))return base;\n","")
+cs=one(cs,"    [branch] if(MaskAt(p)>.5)return base;",
+    "    [branch] if(MaskAt(p)>.5)return realNow.Load(int3(p,0));\n    [branch] if(all(delta==0.0)||any(tanHalf<=.001))return base;")
 comp.write_text(cs,encoding="utf-8")
 
+# Freeze the calibration per real anchor, to avoid a moving correction while
+# one generated image is retained. Alpha estimates its embedded camera pose.
 main=p.read_text(encoding="utf-8")
-main=one(main,"d.extrapolator.Hud(0),d.extrapolator.Hud(1));",
-    "d.extrapolator.Hud(0),d.extrapolator.Hud(1),d.extrapolator.Weight(0),d.extrapolator.Weight(1));")
-# All refreshes on the external compositor path use the latest real
-# texture. The legacy speculative path remains isolated for other modes.
-main=one(main,"const bool due=haveReal && synthetic<generatedLimit",
-    "const bool due=!v130WarpEnabled_ && haveReal && synthetic<generatedLimit")
-main=one(main,"const bool prepare=haveReal && synthetic<generatedLimit",
-    "const bool prepare=!v130WarpEnabled_ && haveReal && synthetic<generatedLimit")
-main=one(main,"nextSynthetic,lead,synthetic<generatedLimit,warpDeadline,",
-    "nextSynthetic,lead,!v130WarpEnabled_&&synthetic<generatedLimit,warpDeadline,")
-# The currentSpec remains false on this path. Explicitly prioritize the
-# existing independent warp deadline, even if source motion is not ready.
-main=one(main,"const bool completedPrediction=now.QuadPart>=nextSynthetic",
-    "const bool completedPrediction=!v130WarpEnabled_ && now.QuadPart>=nextSynthetic")
-main=one(main,"real?0.:double(v130CacheAlpha),tx,ty,float(d.width),float(d.height),",
-    "0.,tx,ty,float(d.width),float(d.height),")
-main=one(main,"                        params.dx=delta.x;params.dy=delta.y;",
-    r'''                        params.dx=delta.x;params.dy=delta.y;
-                        params.objectAlpha=0.f;
-                        // The completed pair and its protection maps must
-                        // describe the exact retained real generation.
-                        if(!real&&fresh&&jfFlow>=0&&previousTime>0&&latestTime>previousTime&&
-                           jfT0[jfFlow]==previousTime&&jfT1[jfFlow]==latestTime&&
-                           jfWeightGeneration[jfFlow]==motionReady[jfFlow]){
-                            const double ax=counts[0]*gMouseSensitivity*gMouseYawDegreesPerCount*rad*cal.x;
-                            const double ay=counts[1]*gMouseSensitivity*gMousePitchDegreesPerCount*rad*cal.y;
-                            const double interval=double(latestTime-previousTime);
-                            const double age=double(std::max<LONGLONG>(0,inputNow.QuadPart-latestTime));
-                            if(std::isfinite(ax)&&std::isfinite(ay)&&std::abs(ax)<=.25&&std::abs(ay)<=.25&&age<=interval*1.25){
-                                params.priorSy=float(std::sin(ax));params.priorCy=float(std::cos(ax));
-                                params.priorSp=float(std::sin(ay));params.priorCp=float(std::cos(ay));
-                                params.flowSlot=float(jfFlow);
-                                params.objectAlpha=float(std::clamp(age/interval,0.,.95));
-                            }
-                        }''')
-p.write_text(main,encoding="utf-8")
-assert "if(!cacheIsReal_)Barrier(l,input,Read,D3D12_RESOURCE_STATE_COMMON);" in cs
-assert "realNow.SampleLevel(bilinear,q,0)" in cs
-assert "const bool prepare=!v130WarpEnabled_" in main
-assert "const bool completedPrediction=!v130WarpEnabled_" in main
-print("V5 Unified: one final native color sample, per-pixel rotational camera subtraction from completed flow, bounded residual object motion, unchanged original protection, no speculative color rendering on compositor path.")
-
-
-# V6.2: keep the V5 CUDA bridge and compact buffer layout byte-for-byte.
-# Derive confidence from photometric correspondence using the already
-# available real-pair grayscale textures. No reverse OFA session, output
-# allocation, or new CUDA interop handle is required.
-def confidence_shader(s):
-    s=one(s,"RWTexture2D<float> hudOut:register(u2);",
-      "RWTexture2D<float> hudOut:register(u2);\nRWTexture2D<float> confidenceOut:register(u3);")
-    s=one(s,"[numthreads(16,8,1)]\nvoid Convert",r'''
-float PhotometricConfidence(float2 uv,float2 displacement){
-    const float2 other=uv+displacement;
-    const float2 margin=1.5/float2(w,h);
-    if(any(other<margin)||any(other>1-margin))return 0;
-    // Compare small aligned luma patches in the two original real images.
-    // Confidence is an approximation, not forward/backward consistency.
-    const float2 dx=float2(1.0/w,0),dy=float2(0,1.0/h);
-    const float c=gcur.SampleLevel(samp,uv,0);
-    const float p=gprev.SampleLevel(samp,other,0);
-    const float e0=abs(c-p);
-    const float ex=abs(gcur.SampleLevel(samp,uv+dx,0)-gprev.SampleLevel(samp,other+dx,0));
-    const float ey=abs(gcur.SampleLevel(samp,uv+dy,0)-gprev.SampleLevel(samp,other+dy,0));
-    const float error=(2*e0+ex+ey)*.25;
-    return 1-smoothstep(.025,.12,error);
-}
-[numthreads(16,8,1)]
-void Convert''')
-    s=one(s," v=v/32.*float2(w,h)/float2(gw,gh);",
-      " confidenceOut[id.xy]=PhotometricConfidence((float2(id.xy)+.5)/float2(w,h),v/(32.*float2(gw,gh)));\n v=v/32.*float2(w,h)/float2(gw,gh);")
-    return s
-a=assets/"expand-protect-fused.hlsl"
-a.write_text(confidence_shader(a.read_text(encoding="utf-8")),encoding="utf-8")
-ex=root/"v117_extrapolation.h"
-s=ex.read_text(encoding="utf-8")
-s=one(s,"computed_,weight_[2],hud_[2];","computed_,weight_[2],hud_[2],confidence_[2];")
-s=one(s,"for(auto& hud:hud_)hud=jf::Tex(dev,w_,h_,DXGI_FORMAT_R8_UNORM);",
-    "for(auto& hud:hud_)hud=jf::Tex(dev,w_,h_,DXGI_FORMAT_R8_UNORM);\n        for(auto& confidence:confidence_)confidence=jf::Tex(dev,w_,h_,DXGI_FORMAT_R8_UNORM);")
-s=one(s,"    ID3D12Resource* Weight(UINT i)const{return weight_[i].Get();}",
-    "    ID3D12Resource* Weight(UINT i)const{return weight_[i].Get();}\n    ID3D12Resource* Confidence(UINT i)const{return confidence_[i].Get();}")
-s=one(s,"hd.NumDescriptors=NvofBridge::kFlowSlots*2*7;","hd.NumDescriptors=NvofBridge::kFlowSlots*2*8;")
-s=one(s,"cr[1].NumDescriptors=3;cr[1].OffsetInDescriptorsFromTableStart=4;",
-    "cr[1].NumDescriptors=4;cr[1].OffsetInDescriptorsFromTableStart=4;")
-s=one(s,"const UINT offset=(slot*2+index)*7;","const UINT offset=(slot*2+index)*8;")
-s=one(s,"jf::Uav(dev,hud_[index].Get(),cpu);",
-    "jf::Uav(dev,hud_[index].Get(),cpu);cpu.ptr+=stride_;\n        jf::Uav(dev,confidence_[index].Get(),cpu);\n        jf::Barrier(list,confidence_[index].Get(),jf::Read,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);")
-s=one(s,"jf::Barrier(list,hud_[index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,jf::Read);",
-    "jf::Barrier(list,hud_[index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,jf::Read);\n        jf::Barrier(list,confidence_[index].Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS,jf::Read);")
-a=s.index('R"CONVERT(')+len('R"CONVERT(');b=s.index(')CONVERT";',a)
-s=s[:a]+confidence_shader(s[a:b])+s[b:]
-ex.write_text(s,encoding="utf-8")
-
-cs=comp.read_text(encoding="utf-8")
-cs=one(cs,"TexCount=10;","TexCount=12;")
-cs=one(cs,"unifiedFlow_[2],unifiedWeight_[2];","unifiedFlow_[2],unifiedWeight_[2],unifiedConfidence_[2];")
-cs=one(cs,"Texture2D<float> weight1:register(t9);",
-    "Texture2D<float> weight1:register(t9);\nTexture2D<float> confidence0:register(t10);\nTexture2D<float> confidence1:register(t11);")
-cs=one(cs,"ID3D12Resource* weightA,ID3D12Resource* weightB) {",
-    "ID3D12Resource* weightA,ID3D12Resource* weightB,ID3D12Resource* confA,ID3D12Resource* confB) {\n        unifiedConfidence_[0]=confA;unifiedConfidence_[1]=confB;")
-assert cs.count("unifiedWeight_[1].Get()};")==2
-cs=cs.replace("unifiedWeight_[1].Get()};",
-    "unifiedWeight_[1].Get(),unifiedConfidence_[0].Get(),unifiedConfidence_[1].Get()};")
-cs=one(cs,"float2 FlowUV(float2 v){",r'''
-float ConfidenceAt(float2 uv){
-    [branch] if(flowSlot<.5)return confidence0.SampleLevel(bilinear,uv,0);
-    return confidence1.SampleLevel(bilinear,uv,0);
-}
-float2 FlowUV(float2 v){''')
-cs=one(cs,"        float2 candidate=q+objectAlpha*residual;",
-    """        const float confidence=ConfidenceAt(q);
-        // Confidence affects object displacement, never mouse rotation.
-        // Reject uncertain correspondences rather than blend old colors.
-        float2 candidate=q+objectAlpha*residual*smoothstep(.55,.9,confidence);""")
-cs=one(cs,"bool valid=all(candidate>=low)&&all(candidate<=high);",
-    "bool valid=confidence>=.55&&all(candidate>=low)&&all(candidate<=high);")
-cs=one(cs,"valid=valid&&WeightAt(q)<.5&&WeightAt(candidate)<.65;",
-    "valid=valid&&WeightAt(q)<.5&&WeightAt(candidate)<.65&&ConfidenceAt(candidate)>=.55;")
-# Guard invalid FOV to avoid projecting through a singular lens.
-cs=one(cs,"    const float4 base=realNow.Load(int3(p,0));",
-    "    const float4 base=realNow.Load(int3(p,0));\n    [branch] if(any(tanHalf<=.001))return base;")
-comp.write_text(cs,encoding="utf-8")
-
-main=p.read_text(encoding="utf-8")
-main=one(main,"d.extrapolator.Weight(0),d.extrapolator.Weight(1));",
-    "d.extrapolator.Weight(0),d.extrapolator.Weight(1),d.extrapolator.Confidence(0),d.extrapolator.Confidence(1));")
 main=one(main,"double calFocalX=0.,calFocalY=0.;",
     "double calFocalX=0.,calFocalY=0.;\n            jf::CameraCalibration anchorCalibration{};LONGLONG calAnchor=0;")
 main=one(main,"cameraCalibration.Reset();jfWeightGeneration[0]",
     "cameraCalibration.Reset();calAnchor=0;anchorCalibration={};jfWeightGeneration[0]")
 main=one(main,"const auto cal=cameraCalibration.Snapshot();",
-    """if(calAnchor!=latestTime){calAnchor=latestTime;anchorCalibration=cameraCalibration.Snapshot();}
-                        const auto cal=anchorCalibration;""")
-# Smoothly shorten the object horizon after the nominal source interval.
-main=one(main,"params.objectAlpha=float(std::clamp(age/interval,0.,.95));",
-    """const double phase=age/interval;
-                                params.objectAlpha=float(std::clamp(phase,0.,.95)*std::clamp((1.25-phase)/.25,0.,1.));""")
+    "if(calAnchor!=latestTime){calAnchor=latestTime;anchorCalibration=cameraCalibration.Snapshot();}\n                        const auto cal=anchorCalibration;")
 p.write_text(main,encoding="utf-8")
-
-# Scalar reference tests use exactly the shader's photometric thresholds.
-(root/"jf_photometric_confidence.h").write_text(r'''#pragma once
-#include <algorithm>
-#include <cmath>
-namespace jf {
-inline double PhotometricConfidence(double center,double x,double y){
-    const double error=(2*std::abs(center)+std::abs(x)+std::abs(y))*.25;
-    const double t=std::clamp((error-.025)/(.12-.025),0.,1.);
-    return 1.-t*t*(3.-2.*t);
-}
-}
-''',encoding="utf-8")
-rt=Path("fg/tests/jf_final_ram.cpp")
-s='#include "../source/jf_photometric_confidence.h"\n'+rt.read_text(encoding="utf-8")
-s=one(s,"int main(){",r'''int main(){
- assert(jf::PhotometricConfidence(0,0,0)==1.);
- assert(jf::PhotometricConfidence(.01,.02,.02)==1.);
- assert(jf::PhotometricConfidence(.2,.2,.2)==0.);
- assert(jf::PhotometricConfidence(.06,.06,.06)>.5);
- assert(jf::PhotometricConfidence(.09,.09,.09)<.5);
-''')
-rt.write_text(s,encoding="utf-8")
-print("V6.2: unchanged V5 CUDA OFA bridge and single-plane interop; photometric GPU confidence, anchor-locked calibration and bounded object prediction.")
+assert "picture.SampleLevel(bilinear,suv,0)" in cs
+assert "directPrediction_[retainedPrediction_].Get()" in cs
+assert "real?0.:double(v130CacheAlpha)" in main
+assert "const bool prepare=!v130WarpEnabled_" not in main
+print("Native all-frame candidate: completed NVOFA-generated RGB retained, per-anchor calibration, real-source protected pixels. Neural model not linked.")
