@@ -1,7 +1,7 @@
-name: FG DirectLatency V6 Precision 320
+name: FG DirectLatency V7 Precision Plus 320
 on:
   push:
-    branches: [fg-directlatency-v6-precision]
+    branches: [fg-directlatency-v7-precision-plus]
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,6 +55,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Mouse frames patch failed" }
           python apply-external-mouse-only.py
           if ($LASTEXITCODE) { throw "External mouse-only patch failed" }
+          python apply-jf-precision-plus.py
+          if ($LASTEXITCODE) { throw "V7 Precision Plus patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -138,12 +140,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Bidirectional NvOFA confidence, single-pass unified reprojection, per-anchor calibration, original protection. Native matched raw flows; optional tensor refinement disabled. GPU runtime and latency unverified.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. V7 exact inverse camera-space residual, edge-aware confidence, bounded subpixel sampling. Unchanged V6.2 CUDA OFA bridge; single-direction 2x2 FAST. GPU runtime and latency unverified.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "DirectLatency V2: RAW transfer directly to retained real texture, no steady-state backbuffer-history copy or generated cache copy. Native RAW copy or identical 4:3 scaling path, original protection, independent OFA history and all fences retained. First-history initialization copy and rectangle restoration remain. Mask reader fence now tracks every selected flow. No live GPU latency or Independent Flip validation. Matching runtime DLLs required for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "V7 Precision Plus: build and shader tests plus deterministic inverse projection and bounded interpolation tests. Original CUDA bridge hash checked before and after V7 patch. Single-pass newest-real color reconstruction. No bidirectional OFA or native LateWarp. Live GPU startup, image quality and latency unverified. Matching runtime DLLs required for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-DirectLatency-V6-Precision-320-Compiled-Windows-x64
+          name: FG-DirectLatency-V7-Precision-Plus-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
