@@ -13,7 +13,7 @@ StructuredBuffer<float> rgbHead:register(t10);
 StructuredBuffer<float> semanticHead:register(t11);
 StructuredBuffer<float> filterHead:register(t12);
 StructuredBuffer<float> kernelParams:register(t13);
-StructuredBuffer<float> packed:register(t14);
+StructuredBuffer<float> packedFeature:register(t14);
 RWStructuredBuffer<float> outputFeature:register(u0);
 RWTexture2D<float4> outputImage:register(u1);
 SamplerState bilinear:register(s0);
@@ -35,8 +35,8 @@ float samplePacked(float2 uv,uint c){
  float2 q=uv*float2(aw,ah)-.5;
  int2 p=int2(floor(q));float2 f=frac(q);
  int2 a=clamp(p,int2(0,0),int2(aw-1,ah-1)),b=clamp(p+1,int2(0,0),int2(aw-1,ah-1));
- return lerp(lerp(packed[idx(a.x,a.y,c,aw,ah)],packed[idx(b.x,a.y,c,aw,ah)],f.x),
- lerp(packed[idx(a.x,b.y,c,aw,ah)],packed[idx(b.x,b.y,c,aw,ah)],f.x),f.y);
+ return lerp(lerp(packedFeature[idx(a.x,a.y,c,aw,ah)],packedFeature[idx(b.x,a.y,c,aw,ah)],f.x),
+ lerp(packedFeature[idx(a.x,b.y,c,aw,ah)],packedFeature[idx(b.x,b.y,c,aw,ah)],f.x),f.y);
 }
 // Exact PyTorch pixel_shuffle at analysis resolution; interpolate only
 // the learned residual and logits for native-resolution presentation.
