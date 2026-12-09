@@ -1394,8 +1394,10 @@ s=one(s,"    void* flowHandles_[kFlowSlots]{};",
 h.write_text(s,encoding="utf-8")
 cpath=root/"nvof_cuda_bridge.cpp"
 s=cpath.read_text(encoding="utf-8")
-s=one(s,"init.predDirection=NV_OF_PRED_DIRECTION_FORWARD;",
-    "init.predDirection=NV_OF_PRED_DIRECTION_BOTH;")
+# Use the proven V5 forward-only session configuration. Bidirectional
+# validation is obtained with two executions of that same CUDA session,
+# reversing the input/reference pair; this is not a backend fallback.
+assert s.count("init.predDirection=NV_OF_PRED_DIRECTION_FORWARD;")==1
 s=one(s,"            cudaOutputPitches_[i]=stride.strideInfo[0].strideXInBytes;",
     """            cudaOutputPitches_[i]=stride.strideInfo[0].strideXInBytes;
             auto rs=c.fn.nvOFCreateGPUBufferCuda(h,&output,NV_OF_CUDA_BUFFER_TYPE_CUDEVICEPTR,
@@ -1409,9 +1411,22 @@ s=one(s,"            cudaOutputPitches_[i]=stride.strideInfo[0].strideXInBytes;"
             reversePitches_[i]=rstride.strideInfo[0].strideXInBytes;""")
 s=one(s,"desc.Width=UINT64(flowW_)*flowH_*4;",
     "desc.Width=UINT64(flowW_)*flowH_*8; // forward SHORT2 plane followed by reverse SHORT2")
-s=one(s,"outParams.outputBuffer=static_cast<NvOFGPUBufferHandle>(flowHandles_[flowSlot]);",
-    """outParams.outputBuffer=static_cast<NvOFGPUBufferHandle>(flowHandles_[flowSlot]);
-        outParams.bwdOutputBuffer=static_cast<NvOFGPUBufferHandle>(reverseHandles_[flowSlot]);""")
+s=one(s,"        if(c.fn.nvOFExecute(static_cast<NvOFHandle>(session_),&inParams,&outParams)!=NV_OF_SUCCESS)break;",
+    """        const auto forwardStatus=c.fn.nvOFExecute(static_cast<NvOFHandle>(session_),&inParams,&outParams);
+        if(forwardStatus!=NV_OF_SUCCESS){if(log_)log_(L"V6.1 CUDA OFA forward execution failed.");break;}
+        // Both executions use the same session and ordered CUDA I/O
+        // streams, but distinct output buffers. Keep both input buffers
+        // pinned until BOTH calls have been enqueued. Temporal hints are
+        // disabled because the direction changes between calls.
+        if(!cudaDirectMotion_){
+            NV_OF_EXECUTE_INPUT_PARAMS reverseIn=inParams;
+            std::swap(reverseIn.inputFrame,reverseIn.referenceFrame);
+            reverseIn.disableTemporalHints=NV_OF_TRUE;
+            NV_OF_EXECUTE_OUTPUT_PARAMS reverseOut{};
+            reverseOut.outputBuffer=static_cast<NvOFGPUBufferHandle>(reverseHandles_[flowSlot]);
+            const auto reverseStatus=c.fn.nvOFExecute(static_cast<NvOFHandle>(session_),&reverseIn,&reverseOut);
+            if(reverseStatus!=NV_OF_SUCCESS){if(log_)log_(L"V6.1 CUDA OFA reverse execution failed.");break;}
+        }""")
 s=one(s,"} else if(c.refineFunction && grid_==2 && c.AdmitRefinement()) {",
     "} else if(false && c.refineFunction && grid_==2 && c.AdmitRefinement()) { // raw matched forward/reverse pair")
 # Both planes must be complete before the same final external fence is
@@ -1553,4 +1568,4 @@ s=one(s,"int main(){",r'''int main(){
  assert(jf::RoundTripConfidence(100,0,-80,0)==0.);
 ''')
 rt.write_text(s,encoding="utf-8")
-print("V6 Precision: real SDK bidirectional OFA, shared fenced forward+reverse planes, GPU round-trip confidence, camera-only uncertain regions, anchor-locked calibration. Raw matched flow replaces optional tensor refinement.")
+print("V6.1 Precision: V5 forward-only CUDA session, two ordered native OFA calls with reversed inputs, shared fenced forward+reverse planes, GPU round-trip confidence. No backend fallback.")
