@@ -80,8 +80,7 @@ b=s.index("                // Anchor pacing to the actual Present call",a)
 q=s[a:b]
 q=sub(q,"d.frameFence->GetCompletedValue()>=lastGpuDone && !newRealReady()) {",
         "d.frameFence->GetCompletedValue()>=lastGpuDone && (continuousAction||!newRealReady())) {")
-q=sub(q,"if(!newRealReady() && (continuousAction || !nearReal(finalNow.QuadPart))) {",
-        "if((continuousAction||!newRealReady()) && (continuousAction || !nearReal(finalNow.QuadPart))) {")
+q=sub(q,"if(!newRealReady() && ", "if((continuousAction||!newRealReady()) && ")
 q=sub(q,"                        d.extrapolator.SemanticSubmitted();",
         "                        d.extrapolator.SemanticSubmitted();\n                        if(continuousAction)++controlLaunched;")
 q=sub(q,"int slot=claimLatestMailbox(stagedSlot>=0?stagedSequence:lastSequence);",
