@@ -1,7 +1,7 @@
-name: FG Spacewarp camera-separated three engines
+name: FG Spacewarp direct mouse three engines
 on:
   push:
-    branches: [fg-spacewarp-camera-separated]
+    branches: [fg-spacewarp-mouse-direct]
   workflow_dispatch:
 permissions:
   contents: read
@@ -67,6 +67,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Motion selector patch failed" }
           python apply-jf-camera-separated.py
           if ($LASTEXITCODE) { throw "Camera separated reprojection patch failed" }
+          python apply-jf-mouse-direct.py
+          if ($LASTEXITCODE) { throw "Direct mouse extrapolation patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -149,7 +151,7 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Engine: $env:FG_BUILD_VARIANT. Motion extent selected by FG_MOTION_PERCENT (10-100). Native HUD/output, strict NvFBC CUDA PID capture, no automatic engine substitution. Optional camera-separated raw mouse reconstruction replaces NGX Frame Warp. No live GPU validation. Signed runtime DLLs may be required separately." | Set-Content package/BUILD-VERIFICATION.txt
+          "Engine: $env:FG_BUILD_VARIANT. Motion extent selected by FG_MOTION_PERCENT (10-100). Native HUD/output, strict NvFBC CUDA PID capture, no automatic engine substitution. Optional per-prediction raw mouse camera command in the existing ten-candidate extrapolation shader; no separate camera compositor. No live GPU validation. Signed runtime DLLs may be required separately." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
@@ -183,12 +185,12 @@ jobs:
           Close FG before switching. NVOFA defaults to 100%; DIS defaults to 35%.
           NvFBC CUDA PID is mandatory. No automatic capture or optical-flow engine fallback. Unsupported NVOFA input dimensions may fail explicitly.
           Original signed Streamline/NGX runtime DLLs may be supplied in this root folder; launcher copies missing files to selected engine folder.
-          Mouse-driven (Camera reprojection) is optional in the FG window. The final shader uses unwarped real pixels, removes historical camera flow and applies calibrated raw mouse rotation. Ordinary optical-flow output is retained during calibration or unmatched history; the existing speculative scheduling pass still runs. No nvngx_latewarp.dll is required by this camera path.
+          Mouse-driven extrapolation is optional in the FG window. The existing extrapolation shader removes estimated historical camera motion and applies the raw-mouse camera command at each prediction. No separate warp pass; ordinary extrapolation during calibration or unmatched history; real images remain unmodified. No nvngx_latewarp.dll required by this path.
           Native output and HUD protection remain independent of motion analysis resolution.
           Windows compilation and shader tests only; no live GPU verification.
           '@ | Set-Content bundle/START-HERE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Spacewarp-Camera-Separated-Windows-x64
+          name: FG-Spacewarp-Direct-Mouse-Windows-x64
           path: bundle/
           if-no-files-found: error
