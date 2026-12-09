@@ -1,0 +1,143 @@
+name: FG Hybrid AllFrame Windows x64
+on:
+  push:
+    branches: [fg-hybrid-allframe-native-candidate]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Compile native app and validate shaders and CPU tests
+        shell: powershell
+        run: |
+          Expand-Archive FG-RTX5060Ti-V133-Source.zip fg -Force
+          python apply-ultralite.py
+          if ($LASTEXITCODE) { throw "Base patch failed" }
+          python apply-justflow-half.py
+          if ($LASTEXITCODE) { throw "JustFlow patch failed" }
+          python apply-jf-original-assets.py
+          if ($LASTEXITCODE) { throw "Original assets failed" }
+          python apply-jf-original-protection.py
+          if ($LASTEXITCODE) { throw "Original protection patch failed" }
+          python apply-jf-original-center.py
+          if ($LASTEXITCODE) { throw "Native center patch failed" }
+          python apply-jf-adaptive-latewarp.py
+          if ($LASTEXITCODE) { throw "Adaptive LateWarp patch failed" }
+          python apply-jf-capture-first.py
+          if ($LASTEXITCODE) { throw "Capture-first patch failed" }
+          python apply-jf-stable-latewarp.py
+          if ($LASTEXITCODE) { throw "Stable LateWarp patch failed" }
+          python apply-jf-pure-fg.py
+          if ($LASTEXITCODE) { throw "Original compute FG patch failed" }
+          python apply-jf-native4-cache.py
+          if ($LASTEXITCODE) { throw "Native 4x4 cached protection patch failed" }
+          python apply-jf-hybrid-intel.py
+          if ($LASTEXITCODE) { throw "Hybrid Intel patch failed" }
+          python apply-jf-native2-tensor.py
+          if ($LASTEXITCODE) { throw "Native 2x2 Tensor patch failed" }
+          python apply-jf-final-ram.py
+          if ($LASTEXITCODE) { throw "Final RAM patch failed" }
+          python apply-jf-temporal-hud.py
+          if ($LASTEXITCODE) { throw "Temporal HUD patch failed" }
+          python apply-jf-fused-latency.py
+          if ($LASTEXITCODE) { throw "Fused latency patch failed" }
+          python apply-jf-clean-latewarp.py
+          if ($LASTEXITCODE) { throw "Clean LateWarp patch failed" }
+          python apply-jf-off-quality.py
+          if ($LASTEXITCODE) { throw "Off-quality LateWarp patch failed" }
+          python apply-jf-adaptive-quality.py
+          if ($LASTEXITCODE) { throw "Adaptive quality patch failed" }
+          python apply-jf-mouse-frames.py
+          if ($LASTEXITCODE) { throw "Mouse frames patch failed" }
+          python apply-external-mouse-only.py
+          if ($LASTEXITCODE) { throw "External mouse-only patch failed" }
+          $testPath = 'fg/tests/compile_shaders.cpp'
+          $test = Get-Content $testPath -Raw
+          $oldEntries = '{"VS","PSMask","PSWarp"}'
+          if (!$test.Contains($oldEntries)) { throw 'Unexpected shader validation manifest' }
+          $test = $test.Replace($oldEntries, '{"VS","PSNative"}')
+          Set-Content -Path $testPath -Value $test -Encoding UTF8
+          
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vs 'VC/Auxiliary/Build/vcvars64.bat'
+          Set-Location fg
+          $compile = @'
+          @echo off
+          call "%FG_VCVARS%" || exit /b 1
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File Build-V117.ps1 || exit /b 1
+          python tests/extract_shaders.py || exit /b 1
+          cl /nologo /EHsc tests/compile_shaders.cpp /Fe:shader-check.exe /link d3dcompiler.lib || exit /b 1
+          shader-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1
+          pacing-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_prediction.cpp /Fe:prediction-check.exe || exit /b 1
+          prediction-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_all_fps.cpp /Fe:all-fps-check.exe || exit /b 1
+          all-fps-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_gray_extent.cpp /Fe:gray-extent-check.exe || exit /b 1
+          gray-extent-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_final_ram.cpp /Fe:final-ram-check.exe || exit /b 1
+          final-ram-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_warp_bound.cpp /Fe:warp-bound-check.exe || exit /b 1
+          warp-bound-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_mouse_frames.cpp /Fe:mouse-frames-check.exe || exit /b 1
+          mouse-frames-check.exe || exit /b 1
+          
+          '@
+          $env:FG_VCVARS=$vcvars
+          Set-Content ci-build.cmd $compile -Encoding ASCII
+          cmd.exe /d /c ci-build.cmd
+          if ($LASTEXITCODE) { throw 'Windows compile or CPU checks failed' }
+          $ErrorActionPreference = 'Stop'
+          $source = Get-Content source/v130_protected_warp.h -Raw
+          $m = [regex]::Match($source, '(?s)R"V130\((.*?)\)V130"')
+          if (!$m.Success) { throw 'Missing compositor shader' }
+          [IO.File]::WriteAllText((Join-Path $PWD 'latewarp-composite.hlsl'), $m.Groups[1].Value)
+          $fxc = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Filter fxc.exe -Recurse | Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$fxc) { throw 'fxc missing' }
+          # fxc writes warnings to stderr; use its exit code for compilation failures.
+          $ErrorActionPreference = 'Continue'
+          & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
+          if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
+          if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
+          foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
+            & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
+            if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
+          }
+          & $fxc.FullName /nologo /T cs_5_0 /E Convert /Fo expand-protect-fused.cso justflow-original/expand-protect-fused.hlsl
+          if ($LASTEXITCODE) { throw 'Fused expansion and protection shader failed' }
+          & $fxc.FullName /nologo /T ps_5_0 /E PSDirect /Fo warp-direct-cached.cso justflow-original/warp-direct-cached.hlsl
+          if ($LASTEXITCODE) { throw "Direct cached presentation shader failed" }
+          $intel = Get-Content source/jf_intel_predict.h -Raw
+          $m = [regex]::Match($intel, '(?s)R"HLSL\((.*?)\)HLSL"')
+          if (!$m.Success) { throw 'Missing Intel shader' }
+          [IO.File]::WriteAllText((Join-Path $PWD 'intel-predict.hlsl'), $m.Groups[1].Value)
+          & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo intel-predict.cso intel-predict.hlsl
+          if ($LASTEXITCODE) { throw "Intel auxiliary prediction shader failed" }
+          
+          Set-Location ..
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
+          Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
+          Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
+          "Native all-frame candidate: retains NVOFA-generated RGB textures and applies mouse-driven reprojection to real and synthetic frames. Neural synthesis is NOT linked. Native NGX LateWarp is not used. CPU and shader tests run in this workflow. No live GPU or game validation." | Set-Content package/BUILD-VERIFICATION.txt
+          Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
+          
+          Compress-Archive package/* FG-Hybrid-AllFrame-Native-Candidate-Windows-x64.zip
+      - name: Upload Windows candidate ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: FG-Hybrid-AllFrame-Native-Candidate-Windows-x64
+          path: FG-Hybrid-AllFrame-Native-Candidate-Windows-x64.zip
+          if-no-files-found: error
