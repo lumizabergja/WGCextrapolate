@@ -1,0 +1,63 @@
+name: FlowScale standalone Windows x64
+on:
+  push:
+    branches: [flowscale-standalone-test]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Fetch pinned public source
+        shell: pwsh
+        run: |
+          git clone https://github.com/HELLSLAYER777/FlowScale.git upstream
+          if ($LASTEXITCODE) { throw 'Clone failed' }
+          git -C upstream checkout --detach 45f0275a4780d66e9c79eb40c6d85462d1721758
+          if ($LASTEXITCODE) { throw 'Checkout failed' }
+      - name: Fix upstream UI COM pointer conversions
+        shell: pwsh
+        run: |
+          $p = 'upstream/src/app/MainWindow.cpp'
+          $s = Get-Content $p -Raw
+          $s = $s -replace '\b(f(?:Title|Section|Label|Small|Tiny|Value|Button|Count)_)(?=\s*,)', '$1.Get()'
+          $s = $s -replace 'Brush\(pal::(Text|Border)\)(?!\.Get\()', 'Brush(pal::$1).Get()'
+          Set-Content $p $s -Encoding utf8
+          git -C upstream diff --check
+          if ($LASTEXITCODE) { throw 'Patch check failed' }
+          git -C upstream diff
+      - name: Configure standard build
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git vcpkg
+          if ($LASTEXITCODE) { throw 'vcpkg clone failed' }
+          git -C vcpkg checkout --detach 520c3b781ac2abf391887d286d569f74ae6bf752
+          if ($LASTEXITCODE) { throw 'vcpkg checkout failed' }
+          & ./vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE) { throw 'vcpkg bootstrap failed' }
+          $env:VCPKG_ROOT = (Resolve-Path vcpkg).Path
+          Set-Location upstream
+          cmake --preset windows-release
+          if ($LASTEXITCODE) { throw 'Configure failed' }
+      - name: Compile and test
+        shell: pwsh
+        working-directory: upstream
+        run: |
+          cmake --build --preset windows-release
+          if ($LASTEXITCODE) { throw 'Build failed' }
+          ctest --test-dir build -C Release --output-on-failure
+          if ($LASTEXITCODE) { throw 'Tests failed' }
+      - name: Collect package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item upstream/build/Release/FlowScale.exe,upstream/build/Release/shaders,upstream/build/Release/models dist -Recurse
+          Copy-Item upstream/LICENSE,upstream/THIRD_PARTY_NOTICES.md,upstream/README.md dist
+          Copy-Item upstream/build/Release/*.dll dist -ErrorAction SilentlyContinue
+          Get-FileHash dist/FlowScale.exe | Out-File dist/SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlowScale-Standard-Windows-x64
+          path: dist/
+          if-no-files-found: error
