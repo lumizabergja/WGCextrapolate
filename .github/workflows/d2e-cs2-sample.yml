@@ -1,14 +1,15 @@
-name: Train FG neural generator on D2E
+name: FG D2E calibrated 30k training
 on:
   push:
     branches: [fg-d2e-download-sample]
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   train:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 100
     env:
       HF_HUB_DISABLE_XET: "1"
       OMP_NUM_THREADS: "4"
@@ -19,13 +20,19 @@ jobs:
       - name: Install CPU training and dataset readers
         run: |
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
-          python -m pip install huggingface_hub mcap-owa-support owa-msgs numpy pillow av
+          python -m pip install huggingface_hub mcap-owa-support owa-msgs numpy pillow av opencv-python-headless
+      - uses: actions/download-artifact@v4
+        with:
+          name: D2E-FG-training-candidate
+          run-id: 48363024708
+          github-token: ${{ github.token }}
+          path: previous
       - name: Download paired recordings and train
         shell: bash
         run: |
           mkdir -p result
           python -u - <<'PY'
-          import json, hashlib, shutil, pathlib, numpy as np, torch
+          import json, hashlib, shutil, pathlib, numpy as np, torch, cv2, os
           from huggingface_hub import HfApi,hf_hub_download
           from mcap_owa.highlevel import OWAMcapReader
           from PIL import Image
@@ -37,16 +44,18 @@ jobs:
           info=api.dataset_info(repo,revision=rev,files_metadata=True)
           files={s.rfilename:s.size for s in info.siblings}
           stems=sorted([n[:-5] for n in files if n.startswith('Counter-Strike_2/') and n.endswith('.mcap') and n[:-5]+'.mkv' in files],key=lambda n:files[n+'.mkv'] or 10**12)
-          assert len(stems)>=3
+          assert len(stems)>=6
           first='Counter-Strike_2/recording_20250820_212408_Counter-Strike_2_ea30a554'
           stems=[first]+[s for s in stems if s!=first]
-          stems=stems[:3]
+          stems=stems[:min(12,len(stems))]
           print('Selected recordings',stems,flush=True)
           def ts(m):
               v=getattr(m,'timestamp',None)
               if v is None: v=getattr(m,'log_time',None)
               if v is None: v=m.message.log_time
               return int(v)
+          calibrations=[]
+          cv2.setNumThreads(1)
           def read(stem,limit):
               paths={}
               for ext,magic in [('.mcap',b'\x89MCAP0\r\n'),('.mkv',b'\x1a\x45\xdf\xa3')]:
@@ -74,19 +83,77 @@ jobs:
               f=np.stack(frames); t=np.asarray(times,np.int64); e=np.asarray(events,np.int64)
               dt=np.diff(t)/1e9
               cs=np.vstack([np.zeros((1,2),np.int64),np.cumsum(e[:,1:],axis=0)])
-              ids=np.searchsorted(e[:,0],t,side='right')
-              raw=np.diff(cs[ids],axis=0)
-              # Assumed calibration (sensitivity 1.5, 90 degree horizontal FOV).
-              # The recording player's actual sensitivity is unknown.
-              u=np.column_stack((np.tan(np.deg2rad(raw*.033))*np.array([48,32])/4,dt/.020)).astype(np.float32)
-              good=(dt>=.008)&(dt<=.025)&(np.abs(u[:,:2]).max(1)<=1)
-              i=np.flatnonzero(good);j=i+1;u=u[good];moving=np.flatnonzero(np.abs(u[:,:2]).max(1)>.025)
-              assert len(i)>200 and len(moving)>100,(stem,len(i),len(moving))
-              print('Real pairs',stem,len(i),'moving',len(moving),'median interval ms',np.median(dt)*1000,flush=True)
-              return f,i,j,u,moving
-          clips=[read(s,2400) for s in stems]
-          for n,(f,i,j,u,moving) in enumerate(clips):
-              np.savez_compressed('result/pairs-%d.npz'%n,frames=f,i=i,j=j,action=u,clip_id=np.array(stems[n]),moving=moving)
+              def counts(lag):
+                  ids=np.searchsorted(e[:,0],t+int(lag*1e6),side='right')
+                  return np.diff(cs[ids],axis=0)
+              # Estimate screen displacement from the central world region, never use it at inference.
+              # Fit timing/gain on a chronological prefix only; exclude that prefix from every split.
+              prefix=min(900,max(250,len(dt)//3))
+              shifts=[]; confidence=[]
+              h,w=32,72
+              win=cv2.createHanningWindow((w,h),cv2.CV_32F)
+              for k in range(prefix):
+                  aa=cv2.cvtColor(f[k,8:40,12:84],cv2.COLOR_RGB2GRAY).astype(np.float32)
+                  bb=cv2.cvtColor(f[k+1,8:40,12:84],cv2.COLOR_RGB2GRAY).astype(np.float32)
+                  if aa.std()<8 or bb.std()<8:
+                      shifts.append((0,0));confidence.append(0);continue
+                  v,q=cv2.phaseCorrelate(aa,bb,win)
+                  shifts.append(v);confidence.append(q)
+              z=np.asarray(shifts); q=np.asarray(confidence)
+              valid=(q>.25)&(np.abs(z).max(1)<14)&(dt[:prefix]>.008)&(dt[:prefix]<.026)
+              best=None
+              for lag in range(-80,81,5):
+                  raw=counts(lag)[:prefix].astype(float)
+                  gains=[];scores=[];nums=[]
+                  for axis in (0,1):
+                      x=raw[:,axis]; y=z[:,axis]
+                      mask=valid&(np.abs(x)>=2)&(np.abs(y)>.10)
+                      if mask.sum()<18:
+                          gains.append(0.);scores.append(0.);nums.append(int(mask.sum()));continue
+                      x=x[mask];y=y[mask]
+                      slope=float(np.median(y/x))
+                      if not np.isfinite(slope) or abs(slope)<.002 or abs(slope)>.5:
+                          slope=0.
+                      # Use robust sign agreement and improvement over a stationary prediction.
+                      score=float(1-np.median(np.abs(y-slope*x))/(np.median(np.abs(y))+1e-6))
+                      gains.append(slope);scores.append(score);nums.append(len(x))
+                  score=sum(max(0,v)*min(n/70,1) for v,n in zip(scores,nums))
+                  if best is None or score>best[0]:best=(score,lag,gains,scores,nums)
+              _,lag,gains,scores,nums=best
+              # Conservative calibration: reject poorly identified horizontal motion.
+              if scores[0]<.08 or nums[0]<18:
+                  raise ValueError(f'Unreliable horizontal calibration: {best}')
+              if scores[1]<.08 or nums[1]<18:gains[1]=gains[0]
+              raw=counts(lag)
+              u=np.column_stack((raw*np.array(gains)/4,dt/.020)).astype(np.float32)
+              # Keep large flicks rather than silently clipping them; discard only excessive displacement.
+              good=(dt>=.008)&(dt<=.025)&(np.abs(u[:,:2]).max(1)<=3)&(np.arange(len(dt))>=prefix+3)
+              i=np.flatnonzero(good);j=i+1;u=u[good]
+              moving=np.flatnonzero(np.abs(u[:,:2]).max(1)>.08)
+              fast=np.flatnonzero(np.abs(u[:,:2]).max(1)>.35)
+              assert len(i)>150 and len(moving)>50,(stem,len(i),len(moving))
+              oldraw=counts(0)
+              old=np.column_stack((np.tan(np.deg2rad(oldraw*.033))*np.array([48,32])/4,dt/.020)).astype(np.float32)[good]
+              cal=dict(clip=stem,lag_ms=lag,gain_px_per_count=gains,scores=scores,fit_pairs=nums,prefix=prefix,pairs=len(i),moving=len(moving),fast=len(fast))
+              calibrations.append(cal);print('CALIBRATION',json.dumps(cal),flush=True)
+              return f,i,j,u,moving,fast,old,stem
+          clips=[]
+          for stem in stems:
+              try:
+                  clips.append(read(stem,4200))
+              except Exception as exc:
+                  print('SKIPPED',stem,repr(exc),flush=True)
+          assert len(clips)>=4, 'Need four or more independently calibrated recordings'
+          # Preserve original third recording as test if it passed calibration.
+          old_test=stems[2]
+          test=[c for c in clips if c[-1]==old_test]
+          remaining=[c for c in clips if c[-1]!=old_test]
+          if not test:test=[remaining.pop(-1)]
+          val=[remaining.pop(-1)]
+          train=remaining
+          assert len(train)>=2
+          print('SPLITS',json.dumps({'train':[c[-1] for c in train],'validation':[c[-1] for c in val],'test':[c[-1] for c in test]}),flush=True)
+          P('result/calibration.json').write_text(json.dumps(calibrations,indent=2))
           class Generator(nn.Module):
               def __init__(self):
                   super().__init__()
@@ -98,44 +165,77 @@ jobs:
                   scale,bias=self.action(action).chunk(2,dim=1)
                   return (rgb+self.decode(cache*(1+scale[:,:,None,None])+bias[:,:,None,None])).clamp(0,1)
               def forward(self,rgb,action):return self.predict(rgb,self.observe(rgb),action)
-          def batch(pool,rng,moving=False,n=8):
-              x=[];y=[];a=[]
+          def batch(pool,rng,mode='all',n=8,flip=False):
+              x=[];y=[];a=[];o=[]
               for _ in range(n):
-                  f,i,j,u,m=pool[rng.integers(len(pool))]
-                  k=int(rng.choice(m)) if moving else int(rng.integers(len(i)))
-                  x.append(f[i[k]]);y.append(f[j[k]]);a.append(u[k])
+                  f,i,j,u,m,fast,old,stem=pool[rng.integers(len(pool))]
+                  inds=fast if mode=='fast' else m if mode=='moving' else np.arange(len(i))
+                  if not len(inds):inds=m
+                  k=int(rng.choice(inds))
+                  x.append(f[i[k]]);y.append(f[j[k]]);a.append(u[k]);o.append(old[k])
               def rgb(z):return torch.from_numpy(np.stack(z)).permute(0,3,1,2).float()/255
-              return rgb(x),torch.from_numpy(np.stack(a)),rgb(y)
+              x,y,u,old=rgb(x),rgb(y),torch.from_numpy(np.stack(a)),torch.from_numpy(np.stack(o))
+              if flip and rng.random()<.5:
+                  x=x.flip(3);y=y.flip(3);u[:,0]*=-1;old[:,0]*=-1
+              return x,u,y,old
+          def err(p,y):return (p-y).abs().mean((1,2,3))
           @torch.no_grad()
-          def evaluate(m):
+          def evaluate(m,pool,previous=None):
               rng=np.random.default_rng(91871);m.eval();out={}
-              for moving in (False,True):
+              for mode in ('all','moving','fast'):
                   z=[]
-                  for _ in range(32):
-                      x,u,y=batch(clips[2:],rng,moving)
+                  for _ in range(48):
+                      x,u,y,old=batch(pool,rng,mode)
                       p=m(x,u);q=m(x,torch.cat((-u[:,:2],u[:,2:]),1))
-                      z.append([float((p-y).abs().mean()),float((x-y).abs().mean()),float((q-y).abs().mean())])
-                  out['moving' if moving else 'all']=dict(zip(('mae','repeat','opposite'),np.mean(z,axis=0).tolist()))
+                      zero=m(x,torch.cat((torch.zeros_like(u[:,:2]),u[:,2:]),1))
+                      drift=m(x,torch.zeros_like(u))
+                      row=[float(err(p,y).mean()),float(err(x,y).mean()),float(err(q,y).mean()),float(err(zero,y).mean()),float(err(drift,x).mean()),float(err(p,q).mean())]
+                      if previous is not None:row.append(float(err(previous(x,old),y).mean()))
+                      z.append(row)
+                  keys=['mae','repeat','opposite','zero','zero_time_drift','command_difference']+(['prior_candidate'] if previous is not None else [])
+                  out[mode]=dict(zip(keys,np.mean(z,axis=0).tolist()))
               return out
           torch.set_num_threads(4);torch.manual_seed(501);rng=np.random.default_rng(501)
-          m=Generator();opt=torch.optim.AdamW(m.parameters(),lr=.0004)
-          # No v0.4 weights in this repository: independently trained candidate.
-          before=evaluate(m);best=float('inf');history=[]
-          for k in range(1200):
-              m.train();x,u,y=batch(clips[:2],rng,k%2==0)
-              p=m(x,u);loss=F.l1_loss(p,y)+sum(.15*F.l1_loss(torch.diff(p,dim=d),torch.diff(y,dim=d)) for d in (2,3))
-              opt.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(m.parameters(),1);opt.step()
-              if (k+1)%200==0:
-                  r=evaluate(m);print(k+1,json.dumps(r),flush=True);history.append({'step':k+1,'metrics':r})
-                  if r['all']['mae']<best:
-                      best=r['all']['mae'];torch.save(m.state_dict(),'result/candidate-weights.pt')
-                      P('result/best.json').write_text(json.dumps({'step':k+1,'metrics':r,'beats_repeat_and_reversed_on_moving':r['moving']['mae']<min(r['moving']['repeat'],r['moving']['opposite'])},indent=2))
-          P('result/training.json').write_text(json.dumps({'source':repo,'revision':rev,'license':'CC-BY-NC-4.0','train':stems[:2],'validation':stems[2:],'parameters':sum(p.numel() for p in m.parameters()),'initialization':'random, not v0.4','calibration':'assumed, unverified','before':before,'history':history},indent=2))
+          previous=Generator();previous.load_state_dict(torch.load('previous/candidate-weights.pt',map_location='cpu',weights_only=True));previous.eval()
+          m=Generator();m.load_state_dict(previous.state_dict());opt=torch.optim.AdamW(m.parameters(),lr=.0004)
+          # Screen-motion convention differs from the original raw sensitivity assumption.
+          # Relearn conditioning; the encoder/decoder remain warm started.
+          for layer in m.action:
+              if hasattr(layer,'reset_parameters'):layer.reset_parameters()
+          before=evaluate(m,val,previous);best=float('inf');history=[]
+          steps=30000
+          sched=torch.optim.lr_scheduler.CosineAnnealingLR(opt,steps,eta_min=.000025)
+          for k in range(steps):
+              m.train();x,u,y,_=batch(train,rng,('fast','moving','moving','all')[k%4],flip=True)
+              cache=m.observe(x)
+              p=m.predict(x,cache,u)
+              neg=torch.cat((-u[:,:2],u[:,2:]),1)
+              zero=torch.cat((torch.zeros_like(u[:,:2]),u[:,2:]),1)
+              q=m.predict(x,cache,neg);z=m.predict(x,cache,zero)
+              ident=m.predict(x,cache,torch.zeros_like(u))
+              e=err(p,y);active=(u[:,:2].abs().amax(1)>.08).float()
+              # Stop gradient on counterfactual errors to avoid improving the ranking by deliberately degrading them.
+              margin=torch.minimum(.003*torch.ones_like(e),.15*err(x,y))
+              rank=((F.relu(e-err(q,y).detach()+margin)+F.relu(e-err(z,y).detach()+margin))*active).mean()
+              loss=e.mean()+sum(.15*F.l1_loss(torch.diff(p,dim=d),torch.diff(y,dim=d)) for d in (2,3))+.25*rank+.25*F.l1_loss(ident,x)
+              opt.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(m.parameters(),1);opt.step();sched.step()
+              if (k+1)%1000==0:
+                  r=evaluate(m,val,previous);print('STEP',k+1,json.dumps(r),flush=True);history.append({'step':k+1,'metrics':r})
+                  score=.4*r['all']['mae']+.35*r['moving']['mae']+.25*r['fast']['mae']
+                  if score<best:
+                      best=score;torch.save(m.state_dict(),'result/candidate-weights.pt')
+                      P('result/best.json').write_text(json.dumps({'step':k+1,'validation':r},indent=2))
+                  P('result/history.json').write_text(json.dumps(history,indent=2))
+          m.load_state_dict(torch.load('result/candidate-weights.pt',map_location='cpu',weights_only=True))
+          final=evaluate(m,test,previous)
+          accepted=all(final[key]['mae']<min(final[key]['repeat'],final[key]['prior_candidate']) for key in ('all','moving','fast')) and all(final[key]['mae']<min(final[key]['opposite'],final[key]['zero']) for key in ('moving','fast'))
+          print('FINAL_TEST',json.dumps(final),'ACCEPTED',accepted,flush=True)
+          P('result/training.json').write_text(json.dumps({'source':repo,'revision':rev,'license':'CC-BY-NC-4.0','train':[c[-1] for c in train],'validation':[c[-1] for c in val],'test':[c[-1] for c in test],'parameters':sum(p.numel() for p in m.parameters()),'initialization':'prior real-data candidate, action MLP reset','calibration':'per-clip prefix, experimental','before':before,'history':history,'final_test':final,'accepted':accepted,'steps':steps},indent=2))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: D2E-FG-training-candidate
+          name: D2E-FG-calibrated-30k
           path: result/
           if-no-files-found: warn
           retention-days: 3
