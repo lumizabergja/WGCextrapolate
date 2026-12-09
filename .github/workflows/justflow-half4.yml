@@ -1,7 +1,7 @@
-name: FG Spacewarp software flow 35%
+name: FG Spacewarp three-engine selector
 on:
   push:
-    branches: [fg-spacewarp-dis35]
+    branches: [fg-spacewarp-engine-selector]
   workflow_dispatch:
 permissions:
   contents: read
@@ -9,6 +9,12 @@ jobs:
   build:
     runs-on: windows-2022
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [nvofa2, nvofa4, dis]
+    env:
+      FG_BUILD_VARIANT: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v4
       - name: Expand existing FG source and patch
@@ -53,8 +59,12 @@ jobs:
           if ($LASTEXITCODE) { throw "Adaptive quality patch failed" }
           python apply-spacewarp-multicandidate.py
           if ($LASTEXITCODE) { throw "Multi-candidate patch failed" }
-          python apply-jf-software-flow.py
-          if ($LASTEXITCODE) { throw "Software optical flow patch failed" }
+          if ($env:FG_BUILD_VARIANT -eq "dis") {
+            python apply-jf-software-flow.py
+            if ($LASTEXITCODE) { throw "Software optical flow patch failed" }
+          }
+          python apply-jf-motion-selector.py
+          if ($LASTEXITCODE) { throw "Motion selector patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -90,6 +100,8 @@ jobs:
           final-ram-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/jf_warp_bound.cpp /Fe:warp-bound-check.exe || exit /b 1
           warp-bound-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_motion_extent.cpp /Fe:motion-extent-check.exe || exit /b 1
+          motion-extent-check.exe || exit /b 1
       - name: Compile actual JustFlow protection compute shaders and LateWarp compositor
         shell: pwsh
         working-directory: fg
@@ -119,14 +131,16 @@ jobs:
           [IO.File]::WriteAllText((Join-Path $PWD 'intel-predict.hlsl'), $m.Groups[1].Value)
           & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo intel-predict.cso intel-predict.hlsl
           if ($LASTEXITCODE) { throw "Intel auxiliary prediction shader failed" }
-          $software = Get-Content source/jf_software_flow.h -Raw
-          $m = [regex]::Match($software, '(?s)R"SOFTFLOW\((.*?)\)SOFTFLOW"')
-          if (!$m.Success) { throw 'Missing software optical flow shader' }
-          [IO.File]::WriteAllText((Join-Path $PWD 'software-flow.hlsl'), $m.Groups[1].Value)
-          foreach ($entry in @('Down','Search','Densify','Median')) {
-            $flag = if ($entry -eq 'Down') { 'FLOW_OUTPUT=0' } else { 'FLOW_OUTPUT=1' }
-            & $fxc.FullName /nologo /T cs_5_0 /D $flag /E $entry /Fo "software-$entry.cso" software-flow.hlsl
-            if ($LASTEXITCODE) { throw "Software flow shader $entry failed" }
+          if ($env:FG_BUILD_VARIANT -eq 'dis') {
+            $software = Get-Content source/jf_software_flow.h -Raw
+            $m = [regex]::Match($software, '(?s)R"SOFTFLOW\((.*?)\)SOFTFLOW"')
+            if (!$m.Success) { throw 'Missing software optical flow shader' }
+            [IO.File]::WriteAllText((Join-Path $PWD 'software-flow.hlsl'), $m.Groups[1].Value)
+            foreach ($entry in @('Down','Search','Densify','Median')) {
+              $flag = if ($entry -eq 'Down') { 'FLOW_OUTPUT=0' } else { 'FLOW_OUTPUT=1' }
+              & $fxc.FullName /nologo /T cs_5_0 /D $flag /E $entry /Fo "software-$entry.cso" software-flow.hlsl
+              if ($LASTEXITCODE) { throw "Software flow shader $entry failed" }
+            }
           }
       - name: Package FG update
         shell: pwsh
@@ -135,10 +149,46 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Experimental software-only optical flow. Independent DIS-style 35% luma pyramid, four levels, sparse patch search and inverse-compositional refinement, photometric densification and median filter, ten-hypothesis future-frame gather. NVOFA probe, initialization and real-pair worker bypassed; no hardware-flow fallback. NvFBC CUDA capture and DX12 GPU history retained. Mouse-driven (LateWarp) checkbox defaults off. Existing HUD masks retained. No live GPU, NvFBC, NGX or in-game validation. Package requires original signed Streamline runtime when needed." | Set-Content package/BUILD-VERIFICATION.txt
+          "Engine: $env:FG_BUILD_VARIANT. Motion extent selected by FG_MOTION_PERCENT (10-100). Native HUD/output, strict NvFBC CUDA PID capture, no automatic engine substitution. Existing optional mouse LateWarp retained. No live GPU validation. Signed runtime DLLs may be required separately." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Spacewarp-DIS35-Windows-x64
+          name: engine-${{ matrix.engine }}
           path: package/
+          if-no-files-found: error
+  assemble:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: engine-*
+          path: stages
+      - name: Create unified package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force bundle/engines | Out-Null
+          foreach ($engine in @('nvofa2','nvofa4','dis')) {
+            $source = "stages/engine-$engine"
+            if (!(Test-Path "$source/FG.exe")) { throw "Missing engine $engine" }
+            Copy-Item $source "bundle/engines/$engine" -Recurse
+          }
+          $csc = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+          & $csc /nologo /target:winexe /platform:x64 /reference:System.Windows.Forms.dll /reference:System.Drawing.dll /out:bundle/FG-Selector.exe FG-Selector.cs
+          if ($LASTEXITCODE -or !(Test-Path bundle/FG-Selector.exe)) { throw 'Selector compile failed' }
+          @'
+          Start FG-Selector.exe, select one of three engines, select 10-100% actual motion analysis resolution, then Open FG.
+          Close FG before switching. NVOFA defaults to 100%; DIS defaults to 35%.
+          NvFBC CUDA PID is mandatory. No automatic capture or optical-flow engine fallback. Unsupported NVOFA input dimensions may fail explicitly.
+          Original signed Streamline/NGX runtime DLLs may be supplied in this root folder; launcher copies missing files to selected engine folder.
+          Mouse-driven (LateWarp) is optional in the existing FG window. No new camera-separated fused reconstruction is included in this build.
+          Native output and HUD protection remain independent of motion analysis resolution.
+          Windows compilation and shader tests only; no live GPU verification.
+          '@ | Set-Content bundle/START-HERE.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Spacewarp-Three-Engines-Windows-x64
+          path: bundle/
           if-no-files-found: error
