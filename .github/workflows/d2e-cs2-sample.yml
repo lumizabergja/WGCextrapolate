@@ -1,4 +1,4 @@
-name: Retrieve D2E CS2 sample
+name: Train FG neural generator on D2E
 on:
   push:
     branches: [fg-d2e-download-sample]
@@ -6,45 +6,136 @@ on:
 permissions:
   contents: read
 jobs:
-  sample:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+  train:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
     env:
       HF_HUB_DISABLE_XET: "1"
+      OMP_NUM_THREADS: "4"
     steps:
-      - name: Install downloader
-        run: python -m pip install huggingface_hub
-      - name: Download and verify paired data
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU training and dataset readers
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install huggingface_hub mcap-owa-support owa-msgs numpy pillow av
+      - name: Download paired recordings and train
         shell: bash
         run: |
-          mkdir -p sample
-          python - <<'PY'
-          from huggingface_hub import HfApi, hf_hub_download
-          from pathlib import Path
-          import hashlib, json, shutil
-          repo = "open-world-agents/D2E-480p"
-          stem = "Counter-Strike_2/recording_20250820_212408_Counter-Strike_2_ea30a554"
-          info = HfApi().dataset_info(repo)
-          rev = info.sha
-          rows = []
-          for ext,magic in [(".mcap",b"\x89MCAP0\r\n"),(".mkv",b"\x1a\x45\xdf\xa3")]:
-              name = stem + ext
-              src = Path(hf_hub_download(repo_id=repo, repo_type="dataset", revision=rev, filename=name))
-              dst = Path("sample") / src.name
-              shutil.copyfile(src,dst)
-              with dst.open("rb") as f:
-                  assert f.read(len(magic)) == magic, f"Invalid file signature: {name}"
-              rows.append(dict(path=name, bytes=dst.stat().st_size, sha256=hashlib.sha256(dst.read_bytes()).hexdigest()))
-          Path("sample/manifest.json").write_text(json.dumps(dict(source=repo,revision=rev,license="CC-BY-NC-4.0",authors="Choi et al., D2E: Scaling Vision-Action Pretraining on Desktop Data for Transfer to Embodied AI (2025)",files=rows),indent=2))
-          card=hf_hub_download(repo_id=repo,repo_type="dataset",revision=rev,filename="README.md")
-          shutil.copyfile(card,"sample/DATASET-README.md")
-          print(Path("sample/manifest.json").read_text())
+          mkdir -p result
+          python -u - <<'PY'
+          import json, hashlib, shutil, pathlib, numpy as np, torch
+          from huggingface_hub import HfApi,hf_hub_download
+          from mcap_owa.highlevel import OWAMcapReader
+          from PIL import Image
+          from torch import nn
+          from torch.nn import functional as F
+          P=pathlib.Path
+          repo='open-world-agents/D2E-480p'
+          api=HfApi(); rev='f075f7e25df6f6d385840a836f86bf92dfb877ff'
+          info=api.dataset_info(repo,revision=rev,files_metadata=True)
+          files={s.rfilename:s.size for s in info.siblings}
+          stems=sorted([n[:-5] for n in files if n.startswith('Counter-Strike_2/') and n.endswith('.mcap') and n[:-5]+'.mkv' in files],key=lambda n:files[n+'.mkv'] or 10**12)
+          assert len(stems)>=3
+          first='Counter-Strike_2/recording_20250820_212408_Counter-Strike_2_ea30a554'
+          stems=[first]+[s for s in stems if s!=first]
+          stems=stems[:3]
+          print('Selected recordings',stems,flush=True)
+          def ts(m):
+              v=getattr(m,'timestamp',None)
+              if v is None: v=getattr(m,'log_time',None)
+              if v is None: v=m.message.log_time
+              return int(v)
+          def read(stem,limit):
+              paths={}
+              for ext,magic in [('.mcap',b'\x89MCAP0\r\n'),('.mkv',b'\x1a\x45\xdf\xa3')]:
+                  p=P(hf_hub_download(repo_id=repo,repo_type='dataset',revision=rev,filename=stem+ext))
+                  with p.open('rb') as f: assert f.read(len(magic))==magic
+                  paths[ext]=p
+              p=paths['.mcap']
+              events=[]
+              with OWAMcapReader(p) as r:
+                  for m in r.iter_messages(topics=['mouse/raw']):
+                      d=m.decoded; events.append((ts(m),int(d.last_x),int(d.last_y)))
+              events.sort()
+              assert len(events)>100,stem
+              times=[];frames=[]
+              with OWAMcapReader(p) as r:
+                  for m in r.iter_messages(topics=['screen']):
+                      t=ts(m)
+                      if times and t<=times[-1]: continue
+                      d=m.decoded; d.resolve_relative_path(p)
+                      rgb=np.asarray(d.load_frame_array())
+                      assert rgb.ndim==3 and rgb.shape[-1] in (3,4)
+                      frames.append(np.asarray(Image.fromarray(rgb[:,:,:3]).resize((96,64),Image.Resampling.LANCZOS)))
+                      times.append(t)
+                      if len(times)>=limit:break
+              f=np.stack(frames); t=np.asarray(times,np.int64); e=np.asarray(events,np.int64)
+              dt=np.diff(t)/1e9
+              cs=np.vstack([np.zeros((1,2),np.int64),np.cumsum(e[:,1:],axis=0)])
+              ids=np.searchsorted(e[:,0],t,side='right')
+              raw=np.diff(cs[ids],axis=0)
+              # Assumed calibration (sensitivity 1.5, 90 degree horizontal FOV).
+              # The recording player's actual sensitivity is unknown.
+              u=np.column_stack((np.tan(np.deg2rad(raw*.033))*np.array([48,32])/4,dt/.020)).astype(np.float32)
+              good=(dt>=.008)&(dt<=.025)&(np.abs(u[:,:2]).max(1)<=1)
+              i=np.flatnonzero(good);j=i+1;u=u[good];moving=np.flatnonzero(np.abs(u[:,:2]).max(1)>.025)
+              assert len(i)>200 and len(moving)>100,(stem,len(i),len(moving))
+              print('Real pairs',stem,len(i),'moving',len(moving),'median interval ms',np.median(dt)*1000,flush=True)
+              return f,i,j,u,moving
+          clips=[read(s,2400) for s in stems]
+          for n,(f,i,j,u,moving) in enumerate(clips):
+              np.savez_compressed('result/pairs-%d.npz'%n,frames=f,i=i,j=j,action=u,clip_id=np.array(stems[n]),moving=moving)
+          class Generator(nn.Module):
+              def __init__(self):
+                  super().__init__()
+                  self.enc=nn.Sequential(nn.PixelUnshuffle(2),nn.Conv2d(12,24,3,padding=1),nn.SiLU(),nn.Conv2d(24,24,3,padding=1),nn.SiLU())
+                  self.action=nn.Sequential(nn.Linear(3,32),nn.SiLU(),nn.Linear(32,48))
+                  self.decode=nn.Sequential(nn.Conv2d(24,32,3,padding=1),nn.SiLU(),nn.Conv2d(32,24,3,padding=2,dilation=2),nn.SiLU(),nn.Conv2d(24,12,3,padding=1),nn.PixelShuffle(2))
+              def observe(self,rgb):return self.enc(rgb)
+              def predict(self,rgb,cache,action):
+                  scale,bias=self.action(action).chunk(2,dim=1)
+                  return (rgb+self.decode(cache*(1+scale[:,:,None,None])+bias[:,:,None,None])).clamp(0,1)
+              def forward(self,rgb,action):return self.predict(rgb,self.observe(rgb),action)
+          def batch(pool,rng,moving=False,n=8):
+              x=[];y=[];a=[]
+              for _ in range(n):
+                  f,i,j,u,m=pool[rng.integers(len(pool))]
+                  k=int(rng.choice(m)) if moving else int(rng.integers(len(i)))
+                  x.append(f[i[k]]);y.append(f[j[k]]);a.append(u[k])
+              def rgb(z):return torch.from_numpy(np.stack(z)).permute(0,3,1,2).float()/255
+              return rgb(x),torch.from_numpy(np.stack(a)),rgb(y)
+          @torch.no_grad()
+          def evaluate(m):
+              rng=np.random.default_rng(91871);m.eval();out={}
+              for moving in (False,True):
+                  z=[]
+                  for _ in range(32):
+                      x,u,y=batch(clips[2:],rng,moving)
+                      p=m(x,u);q=m(x,torch.cat((-u[:,:2],u[:,2:]),1))
+                      z.append([float((p-y).abs().mean()),float((x-y).abs().mean()),float((q-y).abs().mean())])
+                  out['moving' if moving else 'all']=dict(zip(('mae','repeat','opposite'),np.mean(z,axis=0).tolist()))
+              return out
+          torch.set_num_threads(4);torch.manual_seed(501);rng=np.random.default_rng(501)
+          m=Generator();opt=torch.optim.AdamW(m.parameters(),lr=.0004)
+          # No v0.4 weights in this repository: independently trained candidate.
+          before=evaluate(m);best=float('inf');history=[]
+          for k in range(1200):
+              m.train();x,u,y=batch(clips[:2],rng,k%2==0)
+              p=m(x,u);loss=F.l1_loss(p,y)+sum(.15*F.l1_loss(torch.diff(p,dim=d),torch.diff(y,dim=d)) for d in (2,3))
+              opt.zero_grad();loss.backward();torch.nn.utils.clip_grad_norm_(m.parameters(),1);opt.step()
+              if (k+1)%200==0:
+                  r=evaluate(m);print(k+1,json.dumps(r),flush=True);history.append({'step':k+1,'metrics':r})
+                  if r['all']['mae']<best:
+                      best=r['all']['mae'];torch.save(m.state_dict(),'result/candidate-weights.pt')
+                      P('result/best.json').write_text(json.dumps({'step':k+1,'metrics':r,'beats_repeat_and_reversed_on_moving':r['moving']['mae']<min(r['moving']['repeat'],r['moving']['opposite'])},indent=2))
+          P('result/training.json').write_text(json.dumps({'source':repo,'revision':rev,'license':'CC-BY-NC-4.0','train':stems[:2],'validation':stems[2:],'parameters':sum(p.numel() for p in m.parameters()),'initialization':'random, not v0.4','calibration':'assumed, unverified','before':before,'history':history},indent=2))
           PY
-          ffprobe -v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,codec_name -of json sample/*.mkv > sample/video-info.json
-          cat sample/video-info.json
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: D2E-CS2-paired-sample
-          path: sample/
-          if-no-files-found: error
+          name: D2E-FG-training-candidate
+          path: result/
+          if-no-files-found: warn
           retention-days: 3
