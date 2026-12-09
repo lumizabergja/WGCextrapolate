@@ -1,7 +1,7 @@
-name: FG MouseSemantic V2 Action continuous
+name: FG Continuous Control V3
 on:
   push:
-    branches: [fg-mouse-semantic-v2-action]
+    branches: [fg-continuous-control-v3]
   workflow_dispatch:
 permissions:
   contents: read
@@ -73,6 +73,8 @@ jobs:
           if ($LASTEXITCODE) { throw "MouseSemantic integration patch failed" }
           python apply-jf-mouse-semantic-v2-action.py
           if ($LASTEXITCODE) { throw "V2 Action integration patch failed" }
+          python apply-continuous-control-v3.py
+          if ($LASTEXITCODE) { throw 'V3 integration patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -123,7 +125,7 @@ jobs:
           if (!$fxc) { throw 'fxc missing' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
-          & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo mouse-semantic-v2-action.cso ../mouse-semantic-v2-action.hlsl
+          & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo continuous-control-v3.cso ../continuous-control-v3.hlsl
           if ($LASTEXITCODE) { throw 'MouseSemantic shader compile failed' }
           foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
@@ -163,18 +165,17 @@ jobs:
           cd /d "%~dp0"
           set FG_MOUSE_SEMANTIC=1
           set FG_MOTION_PERCENT=100
-          set FG_SEMANTIC_WIDTH=128
-          if not exist v2-action-weights.bin (
-            echo Missing v2-action-weights.bin. Copy the provided weights beside FG.exe.
+          if not exist v3-control-weights.bin (
+            echo Missing v3-control-weights.bin. Copy the provided weights beside FG.exe.
             pause
             exit /b 1
           )
           start "" FG.exe
           '@ | Set-Content package/Start-MouseSemantic.cmd -Encoding ascii
-          "Experimental V2 Action learned D3D12 decoder. Use Start-MouseSemantic.cmd and copy v2-action-weights.bin and signed runtime DLLs beside FG.exe. Native output; configurable 88-256 pixel analysis; synthetic checkpoint; no live NVIDIA GPU validation." | Set-Content package/BUILD-VERIFICATION.txt
+          "Experimental recurrent V3 learned D3D12 convolution decoder. Use Start-MouseSemantic.cmd and copy v3-control-weights.bin and signed runtime DLLs beside FG.exe. Native output with 64x48 neural analysis; synthetic checkpoint; no live NVIDIA GPU validation." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-MouseSemantic-V2-Action-Windows-x64
+          name: FG-Continuous-Control-V3-Windows-x64
           path: package/
           if-no-files-found: error
