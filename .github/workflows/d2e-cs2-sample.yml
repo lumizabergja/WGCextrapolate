@@ -1,0 +1,50 @@
+name: Retrieve D2E CS2 sample
+on:
+  push:
+    branches: [fg-d2e-download-sample]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HF_HUB_DISABLE_XET: "1"
+    steps:
+      - name: Install downloader
+        run: python -m pip install huggingface_hub
+      - name: Download and verify paired data
+        shell: bash
+        run: |
+          mkdir -p sample
+          python - <<'PY'
+          from huggingface_hub import HfApi, hf_hub_download
+          from pathlib import Path
+          import hashlib, json, shutil
+          repo = "open-world-agents/D2E-480p"
+          stem = "Counter-Strike_2/recording_20250820_212408_Counter-Strike_2_ea30a554"
+          info = HfApi().dataset_info(repo)
+          rev = info.sha
+          rows = []
+          for ext,magic in [(".mcap",b"\x89MCAP0\r\n"),(".mkv",b"\x1a\x45\xdf\xa3")]:
+              name = stem + ext
+              src = Path(hf_hub_download(repo_id=repo, repo_type="dataset", revision=rev, filename=name))
+              dst = Path("sample") / src.name
+              shutil.copyfile(src,dst)
+              with dst.open("rb") as f:
+                  assert f.read(len(magic)) == magic, f"Invalid file signature: {name}"
+              rows.append(dict(path=name, bytes=dst.stat().st_size, sha256=hashlib.sha256(dst.read_bytes()).hexdigest()))
+          Path("sample/manifest.json").write_text(json.dumps(dict(source=repo,revision=rev,license="CC-BY-NC-4.0",authors="Choi et al., D2E: Scaling Vision-Action Pretraining on Desktop Data for Transfer to Embodied AI (2025)",files=rows),indent=2))
+          card=hf_hub_download(repo_id=repo,repo_type="dataset",revision=rev,filename="README.md")
+          shutil.copyfile(card,"sample/DATASET-README.md")
+          print(Path("sample/manifest.json").read_text())
+          PY
+          ffprobe -v error -select_streams v:0 -show_entries stream=width,height,avg_frame_rate,codec_name -of json sample/*.mkv > sample/video-info.json
+          cat sample/video-info.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: D2E-CS2-paired-sample
+          path: sample/
+          if-no-files-found: error
+          retention-days: 3
