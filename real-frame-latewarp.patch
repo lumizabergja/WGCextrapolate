@@ -1,0 +1,604 @@
+diff --git a/FrameWarp.ini b/FrameWarp.ini
+index 147079c..630d5d6 100644
+--- a/FrameWarp.ini
++++ b/FrameWarp.ini
+@@ -1,4 +1,4 @@
+-; FG: fixed CUDA NvOFA 4x4 FAST; no Frame Warp or Dynamic Target.
++; FG uses native-size CUDA NvOFA 2x2 FAST. Select the multiplier and NVIDIA LateWarp in the app.
+ [Presentation]
+ ; Experimental V40 queue-depth A/B test. Keep 0 for the original V39
+ ; Streamline/DLSS-G scheduling. 1 or 2 enables a DXGI flip-discard swapchain
+@@ -218,7 +218,7 @@ v115_direct_color=1
+ ; 1 = aggressive queue, 0 = V115 Streamline pacing. Restart after changing.
+ ; Limits DXGI queue depth, not DLSS-G internal image latency.
+ v116_queue_depth=2
+-; Extrapolation-only: Off = native, 2x–6x = forward prediction. No interpolation mode.
++; Off presents real captures only. NVIDIA LateWarp can update the camera on each real capture.
+ ; V119: pure extrapolation, no mouse correction.
+ 
+ [Diagnostics]
+diff --git a/source/dlss_bridge.cpp b/source/dlss_bridge.cpp
+index 6384fd1..581d60f 100644
+--- a/source/dlss_bridge.cpp
++++ b/source/dlss_bridge.cpp
+@@ -339,7 +339,7 @@ void DlssExperiment::UAV(ID3D12Resource* r,DXGI_FORMAT fmt,UINT slot) {
+     D3D12_UNORDERED_ACCESS_VIEW_DESC d{};d.Format=fmt;d.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
+     auto h=heap->GetCPUDescriptorHandleForHeapStart();h.ptr+=slot*stride;device->CreateUnorderedAccessView(r,nullptr,&d,h);
+ }
+-void DlssExperiment::Init(ID3D12Device* dev,IDXGIAdapter1* adapter,ID3D12Resource* source0,ID3D12Resource* source1,ID3D12Resource* source2,UINT w,UINT h,bool, bool useFG,UINT multiplier,bool boost,UINT nvofGrid,UINT reflexMode,UINT dynamicTargetFps,bool needWarpConfidence,void* cudaContext,const uint64_t cudaRaw[3],UINT rawPitchBytes) {
++void DlssExperiment::Init(ID3D12Device* dev,IDXGIAdapter1* adapter,ID3D12Resource* source0,ID3D12Resource* source1,ID3D12Resource* source2,UINT w,UINT h,bool, bool useFG,UINT multiplier,bool boost,UINT nvofGrid,UINT reflexMode,UINT dynamicTargetFps,bool needWarpConfidence,void* cudaContext,const uint64_t cudaRaw[3],UINT rawPitchBytes,bool realWarpOnly) {
+     if (multiplier > 6) throw std::runtime_error("Select Off, 2x through 6x, or Dynamic.");
+     if (nvofGrid!=2) throw std::runtime_error("JustFlow FG requires native NvOFA 2x2 FAST.");
+     if(useFG || needWarpConfidence) throw std::runtime_error("FG supports custom extrapolation only.");
+@@ -447,7 +447,7 @@ void DlssExperiment::Init(ID3D12Device* dev,IDXGIAdapter1* adapter,ID3D12Resourc
+                 ". Set compact_cuda_motion=0 to select the V77 DX12 path; no silent fallback.");
+     }
+     cudaMotionTagged=false;
+-    if(multiplier!=1 && !fg && !warpInputsRequired) {
++    if((multiplier!=1 || realWarpOnly) && !fg && !warpInputsRequired) {
+         log(L"UltraLite: legacy motion/depth sets and resolve PSOs omitted.");
+         return;
+     }
+diff --git a/source/dlss_bridge.h b/source/dlss_bridge.h
+index 82bfd67..1b89dcc 100644
+--- a/source/dlss_bridge.h
++++ b/source/dlss_bridge.h
+@@ -48,7 +48,7 @@ public:
+     void NativeFactory(IDXGIFactory* proxy, Microsoft::WRL::ComPtr<IDXGIFactory>& native);
+     void BindDevice(ID3D12Device* d) {if(v132Runtime_)v124::Bind(d);else Check(setDevice(d),"slSetD3DDevice");}
+     void Init(ID3D12Device*,IDXGIAdapter1*,ID3D12Resource*,ID3D12Resource*,ID3D12Resource*,
+-              UINT,UINT,bool,bool,UINT,bool,UINT,UINT,UINT,bool,void*,const uint64_t[3],UINT);
++              UINT,UINT,bool,bool,UINT,bool,UINT,UINT,UINT,bool,void*,const uint64_t[3],UINT,bool realWarpOnly=false);
+     void InitializeFlatDepth(ID3D12CommandQueue* queue);
+     void SetDemandAwareFlow(bool enabled) { nvof.SetDemandAware(enabled); }
+     void SetEarlyRawRelease(bool enabled) { nvof.SetEarlyRawRelease(enabled); }
+diff --git a/source/main.cpp b/source/main.cpp
+index 0d70423..20dc9f7 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -71,6 +71,7 @@ constexpr UINT WM_APP_STATUS = WM_APP + 1;
+ constexpr UINT WM_APP_STOPPED = WM_APP + 2;
+ constexpr UINT WM_APP_OUTPUT_VISIBILITY = WM_APP + 3;
+ constexpr UINT WM_APP_NVFBC_CAPTURE_SLICE = WM_APP + 4;
++constexpr UINT WM_APP_REAL_WARP_CONFIRMED = WM_APP + 5;
+ constexpr UINT_PTR kFocusTimerId = 4;
+ constexpr DWORD WDA_EXCLUDEFROMCAPTURE_VALUE = 0x00000011;
+ constexpr UINT kFrameCount = 2;
+@@ -532,7 +533,7 @@ struct Dx12State {
+     bool independentColor{};
+     bool v115NativeTarget{};
+     bool v116QueueOwned{};
+-    bool v117Extrapolate{};
++    bool useMotionPresenter{};
+     V117Extrapolator extrapolator;
+     V130ProtectedWarp v130Warp;
+     HANDLE v117Timer{};
+@@ -812,6 +813,7 @@ private:
+     bool closeRequested_{};
+     bool engineMode_{};
+     HWND engineTarget_{};
++    HWND parentControl_{};
+     UINT engineMultiplierIndex_{};
+     UINT engineDynamicTarget_{};
+     std::wstring engineStopEventName_;
+@@ -897,6 +899,8 @@ int App::Run(HINSTANCE instance, const wchar_t* arguments) {
+            !targetValue || multiplierIndex>6 || dynamicTarget>1000 || (dynamicTarget>0 && dynamicTarget<30) ||
+            (multiplierIndex!=6 && dynamicTarget!=0) || warp>1 || grid!=2)
+             return 2;
++        uintptr_t parentValue = 0;
++        if (args >> parentValue) parentControl_ = reinterpret_cast<HWND>(parentValue);
+         engineMode_=true;
+         engineTarget_=reinterpret_cast<HWND>(static_cast<uintptr_t>(targetValue));
+         engineMultiplierIndex_=multiplierIndex;
+@@ -1404,7 +1408,8 @@ bool App::StartEngineProcess(HWND target, UINT multiplierIndex) {
+     if(!std::filesystem::exists(engineExe)){CloseHandle(engineStopEvent_);engineStopEvent_=nullptr;SetWindowTextW(status_,L"Presenter executable missing. Extract the entire ZIP.");return false;}
+     std::wstring command=L"\""+engineExe.wstring()+L"\" --fgfw-engine "+
+         std::to_wstring(static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(target)))+L" "+
+-        std::to_wstring(multiplierIndex)+L" "+std::to_wstring(dynamicTargetFps_)+L" "+std::to_wstring(v130WarpEnabled_?1:0)+L" 2 "+engineStopEventName_;
++        std::to_wstring(multiplierIndex)+L" "+std::to_wstring(dynamicTargetFps_)+L" "+std::to_wstring(v130WarpEnabled_?1:0)+L" 2 "+engineStopEventName_+
++        L" "+std::to_wstring(reinterpret_cast<uintptr_t>(control_));
+     STARTUPINFOW startup{};startup.cb=sizeof(startup);
+     PROCESS_INFORMATION process{};
+     const auto engineDir=engineExe.parent_path().wstring();
+@@ -1431,7 +1436,8 @@ bool App::StartEngineProcess(HWND target, UINT multiplierIndex) {
+ 
+ 
+     EnableWindow(GetDlgItem(control_, IDC_STOP), TRUE);
+-    SetWindowTextW(status_,L"");
++    SetWindowTextW(status_, multiplierIndex == 0 && v130WarpEnabled_
++        ? L"Waiting for the first warped real frame. Turn the camera in game." : L"");
+     return true;
+ }
+ 
+@@ -2103,7 +2109,7 @@ bool App::CreateSwapchain(HWND presenter, bool lowLatency, Dx12State& d, bool re
+ }
+ 
+ bool App::InitStaticTransferLists(Dx12State& d) {
+-    if(d.v117Extrapolate) {
++    if(d.useMotionPresenter) {
+         if(!d.useDirectRawColor && !d.useDirectRawScale)return false;
+         HR(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&d.staticTransferAllocator)),"V120 static real allocator");
+         for(UINT sourceSlot=0;sourceSlot<kCaptureSlots;++sourceSlot)for(UINT frame=0;frame<kFrameCount;++frame) {
+@@ -3486,7 +3492,9 @@ void App::Worker(HWND target, HWND outputWindow) {
+     } restoreOfa{gSharedDx12Ofa};
+     CaptureState c;
+     Dx12State d;
+-    d.v117Extrapolate=multiplier_!=1; // Off is native-only; all other modes predict forward.
++    const v133::PresentationMode mode{multiplier_, v130WarpEnabled_};
++    d.useMotionPresenter = mode.UsesMotionPresenter();
++    const bool realWarpOnly = mode.RealWarpOnly();
+     HANDLE mailboxEvent = nullptr;
+     std::thread captureProducer;
+     std::thread motionScheduler;
+@@ -3607,11 +3615,11 @@ void App::Worker(HWND target, HWND outputWindow) {
+             (width!=UINT(output.right)||height!=UINT(output.bottom));
+         const UINT fgWidth=d.nativeSizePresent?width:UINT(output.right);
+         const UINT fgHeight=d.nativeSizePresent?height:UINT(output.bottom);
+-        gDLSS.SetCompactMotionInputs(gCompactMotionInputs && FastFgPath() && multiplier_!=1);
++        gDLSS.SetCompactMotionInputs(gCompactMotionInputs && FastFgPath() && d.useMotionPresenter);
+         // The default native DX12 capture resources have already been
+         // created; they are valid also as the color path's D3D12 textures.
+         // Select direct CUDA only after a real allocation/capacity probe.
+-        if(gV102DirectOfa && !frameWarpEnabled_ && multiplier_!=1) {
++        if(gV102DirectOfa && !frameWarpEnabled_ && d.useMotionPresenter) {
+             std::wstring why;
+             const UINT pitch=nvfbcEarly.BufferWidth()*4u;
+             const UINT64 bytes=nvfbcEarly.MaxBufferSize();
+@@ -3646,14 +3654,14 @@ void App::Worker(HWND target, HWND outputWindow) {
+         gDLSS.SetSharedDx12Ofa(gSharedDx12Ofa);
+         gDLSS.SetV91MotionOptimizations(gV91CompactDirect,gV91WarpCache);
+         gDLSS.SetV92MotionBundles(gV92MotionBundles);
+-        gDLSS.SetCudaMotionTexture(!d.v117Extrapolate && !gSharedDx12Ofa && gCompactCudaMotion && gCompactMotionInputs &&
++        gDLSS.SetCudaMotionTexture(!d.useMotionPresenter && !gSharedDx12Ofa && gCompactCudaMotion && gCompactMotionInputs &&
+             FastFgPath() && multiplier_!=1);
+         if(d.nativeSizePresent) gLog.Write(L"V65 EXPERIMENT: native capture-sized FG swapchain with DXGI stretch; hardware scanout scaling is not guaranteed.");
+         const uint64_t cudaRawPointers[3]={nvfbcEarly.SlotPointer(0),nvfbcEarly.SlotPointer(1),nvfbcEarly.SlotPointer(2)};
+         gDLSS.SetHighCudaPriority(gV114HighCudaPriority && !frameWarpEnabled_);
+         gDLSS.Init(d.device.Get(),c.adapter.Get(),d.sharedTextures[0].Get(),d.sharedTextures[1].Get(),d.sharedTextures[2].Get(),
+                    fgWidth,fgHeight,false,false,multiplier_,true,nvofGrid_,reflexTiming_,dynamicTargetFps_, // never enable DLSS-G
+-                   false,nvfbcEarly.CudaContext(),cudaRawPointers,nvfbcEarly.BufferWidth()*4u);
++                   false,nvfbcEarly.CudaContext(),cudaRawPointers,nvfbcEarly.BufferWidth()*4u,realWarpOnly);
+         if(d.directOfaInput) {
+             // Revalidate the exact live allocations; never rely on the probe
+             // allocation's size or pointer. A failure is a readable error.
+@@ -3701,12 +3709,12 @@ void App::Worker(HWND target, HWND outputWindow) {
+             throw std::runtime_error("V68 CUDA cache fence initialization failed; disable cuda_cache_fence for V67 event-query behavior.");
+         gDLSS.SetImplicitFlowRead(!gSharedDx12Ofa && FastFgPath() && gImplicitFlowRead);
+         gDLSS.SetBlockMotionResolve(FastFgPath() && gBlockMotionResolve);
+-        if(!d.v117Extrapolate)gDLSS.InitializeFlatDepth(d.preprocessQueue.Get());
++        if(!d.useMotionPresenter)gDLSS.InitializeFlatDepth(d.preprocessQueue.Get());
+         if(gDLSS.MotionAnalysisWidth()!=jf::GrayW(width) || gDLSS.MotionAnalysisHeight()!=jf::GrayH(height))
+             throw std::runtime_error("JustFlow: unexpected grayscale input extent; no fallback.");
+         // Request ownership at creation, not by stealing Streamline's internal waitable.
+-        d.v116QueueOwned=d.v117Extrapolate || (!frameWarpEnabled_ && multiplier_==6 && gV115NativeTarget && gV116QueueDepth!=0);
+-        d.v116QueueDepth=d.v117Extrapolate?1u:(d.v116QueueOwned?gV116QueueDepth:0);
++        d.v116QueueOwned=d.useMotionPresenter || (!frameWarpEnabled_ && multiplier_==6 && gV115NativeTarget && gV116QueueDepth!=0);
++        d.v116QueueDepth=d.useMotionPresenter?1u:(d.v116QueueOwned?gV116QueueDepth:0);
+         if(v132Native_)v124::Enable();
+         if(!CreateSwapchain(outputWindow,lowLatency_,d,false)) throw std::runtime_error("Swapchain creation failed.");
+         if(!frameWarpEnabled_) {
+@@ -3826,9 +3834,9 @@ void App::Worker(HWND target, HWND outputWindow) {
+         }
+         if(d.independentCudaHistory && !c.dedicatedHistory)
+             throw std::runtime_error("V107 strict CUDA history pool not activated; no fallback.");
+-        d.v115NativeTarget=!d.v117Extrapolate && gV115NativeTarget && !frameWarpEnabled_ && multiplier_==6 &&
++        d.v115NativeTarget=!d.useMotionPresenter && gV115NativeTarget && !frameWarpEnabled_ && multiplier_==6 &&
+             d.independentCudaHistory && c.dedicatedHistory;
+-        d.independentColor=!d.v117Extrapolate && gV114IndependentColor && !frameWarpEnabled_ && multiplier_!=1 &&
++        d.independentColor=!d.useMotionPresenter && gV114IndependentColor && !frameWarpEnabled_ && multiplier_!=1 &&
+             !(d.v115NativeTarget && gV115DirectColor) &&
+             d.independentCudaHistory && c.dedicatedHistory && d.useDirectRawColor && sameSize &&
+             gDLSS.UsesCudaMotionTexture() && !d.latewarp.Ready();
+@@ -3889,7 +3897,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+         c.recycleGpuEvent=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+         if(!c.recycleEvent||!c.recycleGpuEvent)throw std::runtime_error("V67 capture recycle events unavailable.");
+ 
+-        if(!d.v117Extrapolate && gV99EventMotion && ((gSharedDx12Ofa && d.independentRawRecycle && gSharedDx12CaptureFirst) ||
++        if(!d.useMotionPresenter && gV99EventMotion && ((gSharedDx12Ofa && d.independentRawRecycle && gSharedDx12CaptureFirst) ||
+            (d.independentCudaHistory && gV108CudaScheduler)) &&
+            gPublishBeforeFlow && gDemandAwareFlow && FastFgPath() &&
+            gDLSS.HardwareMotionAvailable()) {
+@@ -4188,7 +4196,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                         for(UINT i=0;i<kCaptureSlots;++i) if(c.mailboxes[i].state.load(std::memory_order_acquire)==CaptureState::kReady && recyclableNow(i)) {
+                             auto seq=c.mailboxes[i].sequence.load(std::memory_order_acquire); if(seq<oldest){oldest=seq;candidate=int(i);}
+                         }
+-                        if(candidate>=0){ LONG expected=CaptureState::kReady; if(c.mailboxes[candidate].state.compare_exchange_strong(expected,CaptureState::kWriting,std::memory_order_acq_rel,std::memory_order_acquire)) {if(!d.v117Extrapolate)gDLSS.DiscardPreparedMotion(oldest);sourceSlot=candidate;producerDropped.fetch_add(1,std::memory_order_relaxed);} }
++                        if(candidate>=0){ LONG expected=CaptureState::kReady; if(c.mailboxes[candidate].state.compare_exchange_strong(expected,CaptureState::kWriting,std::memory_order_acq_rel,std::memory_order_acquire)) {if(!d.useMotionPresenter)gDLSS.DiscardPreparedMotion(oldest);sourceSlot=candidate;producerDropped.fetch_add(1,std::memory_order_relaxed);} }
+                     }
+                     if(sourceSlot>=0) {
+                         const UINT slot=UINT(sourceSlot);
+@@ -4303,7 +4311,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                         else Sleep(5);
+                         continue;
+                     }
+-                    if(!d.v117Extrapolate)retryNewestMotion();
++                    if(!d.useMotionPresenter)retryNewestMotion();
+                     // Do not stop capture merely because the native queue
+                     // is busy. We will never submit another native copy
+                     // behind an unfinished deferred copy.
+@@ -4385,10 +4393,10 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     const UINT slot=UINT(sourceSlot);
+                     c.mailboxes[slot].rawIndex=rawIndex;
+                     // SubmitCuda primes both exact input generations on demand.
+-                    if(!d.v117Extrapolate && !gSharedDx12Ofa && (!FastFgPath() || !gDemandAwareFlow) &&
++                    if(!d.useMotionPresenter && !gSharedDx12Ofa && (!FastFgPath() || !gDemandAwareFlow) &&
+                        !gDLSS.PrimeRawMotion(slot,d.cudaReadyFence.Get(),cudaReady))
+                         throw std::runtime_error("V52 native CUDA NvOFA input-cache enqueue failed; no fallback.");
+-                    if(!d.v117Extrapolate && d.independentCudaHistory && !gV109CaptureFirst && gV108CudaLookahead && FastFgPath() && gDemandAwareFlow &&
++                    if(!d.useMotionPresenter && d.independentCudaHistory && !gV109CaptureFirst && gV108CudaLookahead && FastFgPath() && gDemandAwareFlow &&
+                        !c.renderDemand.load(std::memory_order_acquire) && !c.exactPairSequence.load(std::memory_order_acquire)) {
+                         // The WRITING mailbox pins the generation. Never wait
+                         // for a busy OFA input or the exact consumer's lock.
+@@ -4406,7 +4414,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     const bool directCudaColor=!gSharedDx12Ofa && (d.useDirectRawColor||d.useDirectRawScale);
+                     const UINT64 ready=directCudaColor?cudaReady:c.nextCaptureValue++;
+                     auto prepareProducerMotion=[&]() -> int {
+-                        if(d.v117Extrapolate)return -1;
++                        if(d.useMotionPresenter)return -1;
+                         // V88: do not compete with a waiting/active presenter
+                         // for the exact-pair submission. It owns required work.
+                         const bool gateOptional=sharedCaptureFirst || (d.directOfaInput && gV103DirectAdmission);
+@@ -4496,7 +4504,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                                 gDLSS.ProducerPrepareMotion(slot,UINT(reference),publishedSequence,
+                                     d.captureFence.Get(),ready,d.captureFence.Get(),c.HistoryReady(reference));
+                         }
+-                    } else if(!d.v117Extrapolate && !publishFirst && gSpeculativeFlowCorrection) {
++                    } else if(!d.useMotionPresenter && !publishFirst && gSpeculativeFlowCorrection) {
+                     std::lock_guard historyLock(c.historyMutex);
+                     const int updatedHistory=c.historySlot.load(std::memory_order_acquire);
+                     if(gSpeculativeFlowCorrection && updatedHistory>=0 && !publishFirst && c.ValidHistoryReference(updatedHistory) &&
+@@ -4597,7 +4605,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     c.mailboxes[i].state.load(std::memory_order_acquire)==CaptureState::kReady &&
+                     c.mailboxes[i].sequence.load(std::memory_order_acquire)>bestSequence) { newer=true;break; }
+                 if(newer&&attempt==0&&!requireColorReady) {
+-                    if(!d.v117Extrapolate)gDLSS.DiscardPreparedMotion(bestSequence);
++                    if(!d.useMotionPresenter)gDLSS.DiscardPreparedMotion(bestSequence);
+                     c.mailboxes[best].state.store(CaptureState::kFree,std::memory_order_release); c.NotifyRecycle();
+                     producerDropped.fetch_add(1,std::memory_order_relaxed);
+                     continue;
+@@ -4616,7 +4624,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                             c.mailboxes[i].state.store(CaptureState::kReady,std::memory_order_release);
+                             continue;
+                         }
+-                        if(!d.v117Extrapolate)gDLSS.DiscardPreparedMotion(acquiredSequence);
++                        if(!d.useMotionPresenter)gDLSS.DiscardPreparedMotion(acquiredSequence);
+                         c.mailboxes[i].state.store(CaptureState::kFree,std::memory_order_release); c.NotifyRecycle();
+                         producerDropped.fetch_add(1,std::memory_order_relaxed);
+                     }
+@@ -4626,16 +4634,16 @@ void App::Worker(HWND target, HWND outputWindow) {
+             return -1;
+         };
+ 
+-        // V117 owns every output frame; NVIDIA's interpolator is OFF. The
+-        // original V116 path is unchanged when the experimental mode is off.
+-        if(d.v117Extrapolate) {
++        // Real-only LateWarp and extrapolation share the capture and motion history.
++        if(d.useMotionPresenter) {
+             if(!d.independentCudaHistory || !c.dedicatedHistory || gSharedDx12Ofa ||
+                !(d.useDirectRawColor||d.useDirectRawScale) || !d.presentWaitable)
+                 throw std::runtime_error("V120 requires native CUDA RAW + independent NvOFA history + DXGI waitable swapchain.");
+             d.extrapolator.Init(d.device.Get(),d.rootSignature.Get(),d.sourceWidth,d.sourceHeight,gDLSS.CompactFlowResource(0),gDLSS.CompactFlowWidth(),gDLSS.CompactFlowHeight(),v130WarpEnabled_);
+             if(v130WarpEnabled_){
+                 d.v130Warp.Init(d.device.Get(),d.backBuffers[0].Get(),true,d.queue.Get(),d.extrapolator.Flow(0),d.extrapolator.Flow(1),d.extrapolator.Hud(0),d.extrapolator.Hud(1));
+-                gLog.Write(L"JustFlow native NGX LateWarp ON: real and generated images; estimated residual camera pose.");
++                gLog.Write(realWarpOnly ? L"NVIDIA LateWarp on real captures only." :
++                           L"NVIDIA LateWarp on real and generated frames.");
+             }
+             if(v132Native_)v124::InitializePlanes(d.device.Get(),d.queue.Get(),d.width,d.height,
+                 gDLSS.CompactFlowWidth(),gDLSS.CompactFlowHeight(),kFrameCount,UINT(1000.f*float(d.sourceWidth)/d.sourceHeight));
+@@ -4655,30 +4663,32 @@ void App::Worker(HWND target, HWND outputWindow) {
+                 d.extrapolator.SaveMotion(d.device.Get(),l.Get(),col,flow,gDLSS.CompactFlowResource(flow),prior!=0);
+                 HR(l->Close(),"V121 compact close");
+             }
+-            // Offscreen generation never queues a wait on the real-frame queue.
+-            D3D12_COMMAND_QUEUE_DESC sq{};sq.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+-            HR(d.device->CreateCommandQueue(&sq,IID_PPV_ARGS(&d.v129SpecQueue)),"V129 speculative queue");
+-            HR(d.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&d.v129SpecFence)),"V129 speculative fence");
+-            D3D12_HEAP_PROPERTIES sh{};sh.Type=D3D12_HEAP_TYPE_DEFAULT;sh.CreationNodeMask=sh.VisibleNodeMask=1;
+-            auto sd=d.backBuffers[0]->GetDesc();sd.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+-            HR(d.device->CreateCommittedResource(&sh,D3D12_HEAP_FLAG_NONE,&sd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&d.v129Surface)),"V129 speculative surface");
+-            D3D12_DESCRIPTOR_HEAP_DESC sr{};sr.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;sr.NumDescriptors=1;
+-            HR(d.device->CreateDescriptorHeap(&sr,IID_PPV_ARGS(&d.v129RtvHeap)),"V129 speculative RTV");
+-            const auto specRtv=d.v129RtvHeap->GetCPUDescriptorHandleForHeapStart();
+-            d.device->CreateRenderTargetView(d.v129Surface.Get(),nullptr,specRtv);
+-            HR(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&d.v129SpecAllocator)),"V129 speculative allocator");
+-            HR(d.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,d.v129SpecAllocator.Get(),nullptr,IID_PPV_ARGS(&d.v129SpecList)),"V129 speculative list");
+-            HR(d.v129SpecList->Close(),"V129 initial close");
+-            HR(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&d.v129CopyAllocator)),"V129 static copy allocator");
+-            for(UINT i=0;i<kFrameCount;++i) {
+-                auto& l=d.v129CopyLists[i];auto* back=d.backBuffers[i].Get();
+-                HR(d.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,d.v129CopyAllocator.Get(),nullptr,IID_PPV_ARGS(&l)),"V129 static copy list");
+-                Transition(l.Get(),d.v129Surface.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
+-                Transition(l.Get(),back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
+-                l->CopyResource(back,d.v129Surface.Get());
+-                Transition(l.Get(),back,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
+-                Transition(l.Get(),d.v129Surface.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
+-                HR(l->Close(),"V129 static copy close");
++            if (mode.GeneratesFrames()) {
++                // Offscreen generation never queues a wait on the real-frame queue.
++                D3D12_COMMAND_QUEUE_DESC sq{};sq.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
++                HR(d.device->CreateCommandQueue(&sq,IID_PPV_ARGS(&d.v129SpecQueue)),"V129 speculative queue");
++                HR(d.device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(&d.v129SpecFence)),"V129 speculative fence");
++                D3D12_HEAP_PROPERTIES sh{};sh.Type=D3D12_HEAP_TYPE_DEFAULT;sh.CreationNodeMask=sh.VisibleNodeMask=1;
++                auto sd=d.backBuffers[0]->GetDesc();sd.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++                HR(d.device->CreateCommittedResource(&sh,D3D12_HEAP_FLAG_NONE,&sd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&d.v129Surface)),"V129 speculative surface");
++                D3D12_DESCRIPTOR_HEAP_DESC sr{};sr.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;sr.NumDescriptors=1;
++                HR(d.device->CreateDescriptorHeap(&sr,IID_PPV_ARGS(&d.v129RtvHeap)),"V129 speculative RTV");
++                const auto specRtv=d.v129RtvHeap->GetCPUDescriptorHandleForHeapStart();
++                d.device->CreateRenderTargetView(d.v129Surface.Get(),nullptr,specRtv);
++                HR(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&d.v129SpecAllocator)),"V129 speculative allocator");
++                HR(d.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,d.v129SpecAllocator.Get(),nullptr,IID_PPV_ARGS(&d.v129SpecList)),"V129 speculative list");
++                HR(d.v129SpecList->Close(),"V129 initial close");
++                HR(d.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,IID_PPV_ARGS(&d.v129CopyAllocator)),"V129 static copy allocator");
++                for(UINT i=0;i<kFrameCount;++i) {
++                    auto& l=d.v129CopyLists[i];auto* back=d.backBuffers[i].Get();
++                    HR(d.device->CreateCommandList(0,D3D12_COMMAND_LIST_TYPE_DIRECT,d.v129CopyAllocator.Get(),nullptr,IID_PPV_ARGS(&l)),"V129 static copy list");
++                    Transition(l.Get(),d.v129Surface.Get(),D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_SOURCE);
++                    Transition(l.Get(),back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
++                    l->CopyResource(back,d.v129Surface.Get());
++                    Transition(l.Get(),back,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PRESENT);
++                    Transition(l.Get(),d.v129Surface.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON);
++                    HR(l->Close(),"V129 static copy close");
++                }
+             }
+             const auto freq=d.qpcFrequency.QuadPart;
+             if(freq<=0)throw std::runtime_error("V120 QPC unavailable.");
+@@ -4690,7 +4700,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                mode.dmDisplayFrequency>=30 && mode.dmDisplayFrequency<=1000)refresh=mode.dmDisplayFrequency;
+             const LONGLONG displayStep=std::max<LONGLONG>(1,(freq+refresh-1)/refresh);
+             UINT64 gpuFrequency=0;
+-            if(SUCCEEDED(d.v129SpecQueue->GetTimestampFrequency(&gpuFrequency)) && gpuFrequency) {
++            if(d.v129SpecQueue && SUCCEEDED(d.v129SpecQueue->GetTimestampFrequency(&gpuFrequency)) && gpuFrequency) {
+                 D3D12_QUERY_HEAP_DESC qd{};qd.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP;qd.Count=2*kAllocatorCount;
+                 D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_READBACK;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+                 D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=UINT64(qd.Count)*sizeof(UINT64);
+@@ -4764,12 +4774,14 @@ void App::Worker(HWND target, HWND outputWindow) {
+             uint64_t lastSequence=0;
+             bool haveReal=false,flowPending=false,flowResolved=false,priorFlow=false,credit=false;
+             UINT64 lastGpuDone=0,historyReady[2]{},historyReadDone[2]{},motionReady[2]{};
++            UINT64 firstRealWarpFence = 0;
++            bool realWarpReported = false;
+             UINT64 specDone=0,specCopyDone=0;uint64_t specSequence=0;UINT specOrdinal=0;
+             LONGLONG specStart=0,specLatency=freq/2000,warpBudget=0;
+             float v130SpecAlpha=0.0f,v130CacheAlpha=0.0f,v130HistoryX=0.0f,v130HistoryY=0.0f;
+             LONGLONG v130Anchor=0,v130Previous=0;
+             float jfCacheResidualX=0.f,jfCacheResidualY=0.f;
+-            jf::IntelPredict intelPredict(v130WarpEnabled_);
++            jf::IntelPredict intelPredict(mode.AllowsCachedWarp());
+             jf::MotionHistory ramHistory;
+             UINT64 intelGeneration[2]{};
+             float intelScale[2]{1.f,1.f};
+@@ -4784,8 +4796,8 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     if(!motionReady[i] || jfObserved[i]==motionReady[i] || d.v120HistoryFence->GetCompletedValue()<motionReady[i])continue;
+                     jfObserved[i]=motionReady[i];
+                     float vectors[1152];
+-                    jfValid[i]=jfT0[i]>0 && jfT1[i]>jfT0[i] && d.extrapolator.Median(i,jfMedianX[i],jfMedianY[i],vectors);
+-                    if(jfValid[i]){
++                    jfValid[i]=jfT0[i]>0 && jfT1[i]>jfT0[i] && d.extrapolator.Median(i,jfMedianX[i],jfMedianY[i],realWarpOnly ? nullptr : vectors);
++                    if(jfValid[i] && !realWarpOnly){
+                         ramHistory.Add(jfT0[i],jfT1[i],jfMedianX[i],jfMedianY[i]);
+                         intelPredict.Submit(jfT0[i],jfT1[i],vectors);
+                     }
+@@ -4987,6 +4999,12 @@ void App::Worker(HWND target, HWND outputWindow) {
+                 if(captureFailed.load(std::memory_order_acquire))
+                     throw std::runtime_error("V120 capture failed: "+captureFailureMessage);
+                 collectMotion();jfPoll();
++                if (firstRealWarpFence && !realWarpReported) {
++                    const auto completed = d.frameFence->GetCompletedValue();
++                    if (completed != UINT64_MAX && completed >= firstRealWarpFence)
++                        realWarpReported = PostMessageW(parentControl_, WM_APP_REAL_WARP_CONFIRMED,
++                                                       GetCurrentProcessId(), 0) != FALSE;
++                }
+                 if(paused_ || !TargetForeground() || !foregroundActive_.load(std::memory_order_acquire) || IsIconic(target)) {
+                     if(haveReal || stagedSlot>=0 || jobState.load(std::memory_order_acquire)!=0 || heldSlot>=0) {
+                         if(stagedSlot>=0){stagedSlot=-1;stagedSequence=0;newestAdmitted.store(0,std::memory_order_release);}
+@@ -5005,7 +5023,8 @@ void App::Worker(HWND target, HWND outputWindow) {
+                 LARGE_INTEGER now{};QueryPerformanceCounter(&now);
+                 // V128: claim only when the worker is idle. Never wait on optical flow for a real frame.
+                 // Staged RAW remains pinned across credit waits; a newer capture can replace it at admission.
+-                if(!credit && stagedSlot<0 && heldSlot<0 && jobState.load(std::memory_order_acquire)==0 && newRealReady()) {
++                if(!credit && stagedSlot<0 && heldSlot<0 && !(realWarpOnly && flowPending) &&
++                   jobState.load(std::memory_order_acquire)==0 && newRealReady()) {
+                     const int candidate=claimLatestMailbox(lastSequence);
+                     if(candidate>=0) {
+                         auto& m=c.mailboxes[candidate];
+@@ -5028,8 +5047,8 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     pollGpuCost();
+                     dispatchHeld();
+                 }
+-                if(!realReady && flowPending && !gDLSS.MotionWouldBlockNow() && gDLSS.HasHardwareMotion()) {
+-                    if(!newRealReady()) {
++                if((realWarpOnly || !realReady) && flowPending && !gDLSS.MotionWouldBlockNow() && gDLSS.HasHardwareMotion()) {
++                    if(realWarpOnly || !newRealReady()) {
+                         const UINT flow=gDLSS.CompactActiveFlowSlot();
+                         protectHistory();
+                         if(historyReadDone[color] && d.frameFence->GetCompletedValue()<historyReadDone[color])
+@@ -5043,6 +5062,20 @@ void App::Worker(HWND target, HWND outputWindow) {
+                         flowPending=false;flowResolved=true;
+                     }
+                 }
++                if (!mode.CanPresent(realReady)) {
++                    // A motion completion may wake calibration, but it cannot authorize a Present.
++                    ComPtr<ID3D12Fence> progress;
++                    UINT64 value = 0;
++                    const auto historyValue = std::max(motionReady[0], motionReady[1]);
++                    if (d.v120HistoryFence->GetCompletedValue() < historyValue) {
++                        progress = d.v120HistoryFence;
++                        value = historyValue;
++                    } else if (flowPending && jobState.load(std::memory_order_acquire) != 1) {
++                        gDLSS.SpeculationProgress(progress, value);
++                    }
++                    waitProgress(nullptr, progress.Get(), value, 8);
++                    continue;
++                }
+                 // V129: launch one prediction just ahead of its deadline, never a backlog.
+                 const auto lead=std::min(displayStep/2,std::max({freq/5000,gpuCost+freq/10000,specLatency}));
+                 // V133: mouse refresh follows the output cadence, independently of FG count.
+@@ -5052,14 +5085,14 @@ void App::Worker(HWND target, HWND outputWindow) {
+                 }
+                 if(v130WarpEnabled_)warpBudget=std::min(displayStep,
+                     d.v130Warp.PollCost(d.frameFence->GetCompletedValue(),freq));
+-                const auto warpDeadline=(!v130WarpEnabled_ || !haveReal || !d.v130Warp.HasCache())?nextWarp:
++                const auto warpDeadline=(!mode.AllowsCachedWarp() || !haveReal || !d.v130Warp.HasCache())?nextWarp:
+                     ((!flowResolved || synthetic>=generatedLimit) && d.frameFence->GetCompletedValue()>=lastGpuDone && d.v129SpecFence->GetCompletedValue()>=specDone
+                     ?std::max(nextWarp,realGuardEnd(now.QuadPart+warpBudget)):std::max(nextWarp,now.QuadPart+minStep));
+                 if(!realReady && haveReal && synthetic<generatedLimit && now.QuadPart-nextSynthetic>=step) {
+                     const auto missed=std::min<LONGLONG>((now.QuadPart-nextSynthetic)/step,generatedLimit-synthetic);
+                     synthetic+=UINT(missed);nextSynthetic+=missed*step;specSequence=0;
+                 }
+-                const bool warpDue=v130WarpEnabled_ && haveReal && d.v130Warp.HasCache() && now.QuadPart>=warpDeadline;
++                const bool warpDue=mode.AllowsCachedWarp() && haveReal && d.v130Warp.HasCache() && now.QuadPart>=warpDeadline;
+                 const bool due=haveReal && synthetic<generatedLimit && now.QuadPart>=nextSynthetic;
+                 const bool prepare=haveReal && synthetic<generatedLimit && now.QuadPart>=nextSynthetic-lead;
+                 const bool currentSpec=specSequence==lastSequence && specOrdinal==synthetic && specDone;
+@@ -5174,8 +5207,9 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     stagedSlot=-1;stagedSequence=0;
+                 }
+                 const bool real=slot>=0;
++                if (!mode.CanPresent(real)) continue;
+                 QueryPerformanceCounter(&now);
+-                const bool asyncDue=v130WarpEnabled_&&haveReal&&d.v130Warp.HasCache()&&now.QuadPart>=warpDeadline;
++                const bool asyncDue=mode.AllowsCachedWarp()&&haveReal&&d.v130Warp.HasCache()&&now.QuadPart>=warpDeadline;
+                 if(!real && (!haveReal || (!asyncDue&&synthetic>=generatedLimit) || (!asyncDue&&now.QuadPart<nextSynthetic)))continue;
+                 if(!real && !asyncDue) {
+                     if(now.QuadPart>=nextSynthetic+step)continue;
+@@ -5249,6 +5283,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                     specSequence=0;
+                     // The independent draw is already complete; copy reads only its surface.
+                 }
++                bool evaluatedWarp = false;
+                 // V130: sample real input after selecting the newest completed image.
+                 // Never wait on the speculative fence and never feed warped output into history.
+                 if(v130WarpEnabled_) {
+@@ -5290,7 +5325,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                         wp.dx=wp.dy=0;wp.realDx=v130CacheAlpha*hx;wp.realDy=v130CacheAlpha*hy;
+                     }
+                     const UINT64 warpDone=d.nextAllocatorFenceValue++;
+-                    d.v130Warp.Submit(d.queue.Get(),d.frameFence.Get(),warpDone,d.backBuffers[frame].Get(),d.cachedBackbufferRtvs[frame],!reuseWarp,real,wp,(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,
++                    evaluatedWarp = d.v130Warp.Submit(d.queue.Get(),d.frameFence.Get(),warpDone,d.backBuffers[frame].Get(),d.cachedBackbufferRtvs[frame],!reuseWarp,real,wp,(!real&&!reuseWarp)?d.v129Surface.Get():nullptr,jfFlow>=0?jfObserved[jfFlow]:0,
+                         jfFlow>=0 && jfHudTime[jfFlow]==latestTime && jfT1[jfFlow]==latestTime &&
+                         jfWeightGeneration[jfFlow]==motionReady[jfFlow] &&
+                         d.v120HistoryFence->GetCompletedValue()>=motionReady[jfFlow]);
+@@ -5321,7 +5356,11 @@ void App::Worker(HWND target, HWND outputWindow) {
+                 const UINT sync=d.allowTearing?0u:1u;
+                 const UINT flags=d.allowTearing?DXGI_PRESENT_ALLOW_TEARING:0u;
+                 if(v132Native_)v124::Stage(L"NVIDIA Streamline Present");
+-                HR(d.swapchain->Present(sync,flags),"V120 Present");credit=false;
++                const HRESULT presentResult = d.swapchain->Present(sync, flags);
++                HR(presentResult,"V120 Present");
++                credit=false;
++                if (realWarpOnly && real && evaluatedWarp && presentResult == S_OK && parentControl_ && !firstRealWarpFence)
++                    firstRealWarpFence = lastGpuDone;
+                 if(v132Native_)v124::PresentEnd();
+                 // V133: real pixels and the late camera reach Present before auxiliary
+                 // color-history submission. RAW stays pinned until its release fence is published.
+@@ -5376,7 +5415,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+                 }
+                 // Rewarping the cache neither spends a generated frame nor invalidates a
+                 // pending prediction. Never catch up with a burst of stale warp deadlines.
+-                if(v130WarpEnabled_)nextWarp=v133::NextWarp(submitTime,minStep);
++                if(mode.AllowsCachedWarp())nextWarp=v133::NextWarp(submitTime,minStep);
+             }
+             stagedSlot=-1;stagedSequence=0;newestAdmitted.store(0,std::memory_order_release);
+             motionWorker.request_stop();SetEvent(d.v122JobEvent);motionWorker.join();
+@@ -5386,7 +5425,7 @@ void App::Worker(HWND target, HWND outputWindow) {
+         uint64_t lastCapturedReport=0,lastDroppedReport=0;
+         uint64_t lastNativeCount=0;
+         unsigned presented=0;bool renderSuspended=false;
+-        while(!d.v117Extrapolate && !stop_&&IsWindow(target)&&IsWindow(outputWindow)) {
++        while(!d.useMotionPresenter && !stop_&&IsWindow(target)&&IsWindow(outputWindow)) {
+             HWND foreground=GetForegroundWindow();
+             bool active=foregroundActive_.load(std::memory_order_acquire) &&
+                 (foreground==target||foreground==outputWindow||GetAncestor(foreground,GA_ROOT)==target);
+@@ -6129,6 +6168,10 @@ LRESULT App::OnControlMessage(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+             }
+         }
+         return 0;
++    case WM_APP_REAL_WARP_CONFIRMED:
++        if (engineProcess_ && running_ && !stop_ && wp == GetProcessId(engineProcess_))
++            SetWindowTextW(status_, L"LateWarp confirmed on a real frame. Extrapolation Off.");
++        return 0;
+     case WM_APP_STATUS: {
+         auto* text = reinterpret_cast<std::wstring*>(lp);
+         SetWindowTextW(status_, text->c_str()); delete text; return 0;
+diff --git a/source/v130_protected_warp.h b/source/v130_protected_warp.h
+index 036daf3..f4aac73 100644
+--- a/source/v130_protected_warp.h
++++ b/source/v130_protected_warp.h
+@@ -218,7 +218,7 @@ float4 PSSanitize(V i):SV_Target{
+     bool Available(UINT64 completed) const {for(auto v:busy_)if(v<=completed)return true;return false;}
+     UINT64 Oldest() const {UINT64 v=busy_[0];for(auto n:busy_)v=std::min(v,n);return v;}
+     // Input sampled immediately before this call. No wait on the FG queue.
+-    void Submit(ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 signal,ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE target,bool fresh,bool real,Params p,ID3D12Resource* generatedSource,UINT64 maskGeneration,bool temporalHudReady){
++    bool Submit(ID3D12CommandQueue* queue,ID3D12Fence* fence,UINT64 signal,ID3D12Resource* back,D3D12_CPU_DESCRIPTOR_HANDLE target,bool fresh,bool real,Params p,ID3D12Resource* generatedSource,UINT64 maskGeneration,bool temporalHudReady){
+         const auto completed=fence->GetCompletedValue();UINT slot=Ring;
+         for(UINT n=0;n<Ring;++n){UINT i=(next_+n)%Ring;if(busy_[i]<=completed){slot=i;break;}}
+         if(slot==Ring)throw std::runtime_error("V130 compositor allocator unavailable");next_=(slot+1)%Ring;
+@@ -252,7 +252,8 @@ float4 PSSanitize(V i):SV_Target{
+         p.keyB=float(jf::centerFeather);
+         auto* input=cacheIsReal_?real_[index_].Get():cache_.Get();
+         // JustFlow bypasses NGX until its learned model has reliable movement.
+-        if(p.dx==0.f && p.dy==0.f) {
++        const bool evaluate = p.dx!=0.f || p.dy!=0.f;
++        if(!evaluate) {
+             if(!real){
+                 Barrier(l,input,Read,D3D12_RESOURCE_STATE_COPY_SOURCE);
+                 Barrier(l,back,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
+@@ -347,5 +348,6 @@ float4 PSSanitize(V i):SV_Target{
+         }
+         costPending_[slot]=measure;
+         HR(l->Close(),"V130 final close");ID3D12CommandList* commands[]={l};queue->ExecuteCommandLists(1,commands);HR(queue->Signal(fence,signal),"V130 final fence");busy_[slot]=signal;
++        return evaluate;
+     }
+ };
+diff --git a/source/v133_pacing.h b/source/v133_pacing.h
+index ec3a78b..1aa0881 100644
+--- a/source/v133_pacing.h
++++ b/source/v133_pacing.h
+@@ -3,6 +3,16 @@
+ #include <cstdint>
+ namespace v133 {
+ using Tick=std::int64_t;
++
++struct PresentationMode {
++    unsigned multiplier; // 0 is Dynamic, 1 is Off.
++    bool lateWarp;
++    constexpr bool GeneratesFrames() const { return multiplier != 1; }
++    constexpr bool UsesMotionPresenter() const { return GeneratesFrames() || lateWarp; }
++    constexpr bool RealWarpOnly() const { return !GeneratesFrames() && lateWarp; }
++    constexpr bool AllowsCachedWarp() const { return GeneratesFrames() && lateWarp; }
++    constexpr bool CanPresent(bool freshCapture) const { return freshCapture || GeneratesFrames(); }
++};
+ inline Tick DynamicGeneratedLimit(Tick realPeriod,Tick outputPeriod,Tick frequency) {
+     if(realPeriod<=0 || outputPeriod<=0 || frequency<=0)return 0;
+     // No 30 FPS floor or fixed multiplier. Count only deadlines strictly
+diff --git a/tests/v133_pacing.cpp b/tests/v133_pacing.cpp
+index c99e29f..0ff79a6 100644
+--- a/tests/v133_pacing.cpp
++++ b/tests/v133_pacing.cpp
+@@ -2,6 +2,25 @@
+ #include <cassert>
+ #include <iostream>
+ int main(){
++    // Cover every multiplier the UI can send, with both checkbox states.
++    for (unsigned multiplier = 0; multiplier <= 6; ++multiplier) {
++        for (bool warp : {false, true}) {
++            const v133::PresentationMode mode{multiplier, warp};
++            assert(mode.RealWarpOnly() == (multiplier == 1 && warp));
++            assert(mode.UsesMotionPresenter() == (multiplier != 1 || warp));
++            assert(mode.AllowsCachedWarp() == (multiplier != 1 && warp));
++            assert(mode.CanPresent(true));
++            assert(mode.CanPresent(false) == (multiplier != 1));
++        }
++    }
++    // Capture at 64 Hz on a 320 Hz display: four empty refresh slots per capture.
++    const v133::PresentationMode realOnly{1, true};
++    unsigned presents = 0;
++    for (unsigned slot = 0; slot < 320; ++slot)
++        presents += realOnly.CanPresent(slot % 5 == 0);
++    assert(presents == 64);
++    std::cout << "Real-only LateWarp admission: PASS\n";
++
+     // 30 FPS x2: prediction remains at 16.67 ms; camera refresh is 240 Hz.
+     const v133::Tick period=4167,prediction=16667;
+     auto warp=v133::NextWarp(0,period);
