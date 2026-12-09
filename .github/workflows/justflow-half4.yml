@@ -1,14 +1,15 @@
-name: FG Continuous Control V3.1 fix
+name: FG D2E native presenter trial
 on:
   push:
-    branches: [fg-continuous-control-v3-fix]
+    branches: [fg-d2e-native-presenter-trial]
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -17,6 +18,22 @@ jobs:
       FG_BUILD_VARIANT: ${{ matrix.engine }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v4
+        with:
+          name: D2E-FG-training-candidate
+          run-id: 48363024708
+          github-token: ${{ github.token }}
+          path: d2e
+      - name: Export actual trained model weights
+        shell: pwsh
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          if ($LASTEXITCODE) { throw 'CPU checkpoint reader install failed' }
+          python export-d2e-native.py d2e/candidate-weights.pt d2e-native-weights.bin
+          if ($LASTEXITCODE) { throw 'D2E checkpoint export failed' }
       - name: Expand existing FG source and patch
         shell: pwsh
         run: |
@@ -77,6 +94,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'V3 integration patch failed' }
           python apply-continuous-control-v3-fix.py
           if ($LASTEXITCODE) { throw 'V3.1 fix patch failed' }
+          python apply-d2e-native-presenter.py
+          if ($LASTEXITCODE) { throw 'D2E integration patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -127,7 +146,7 @@ jobs:
           if (!$fxc) { throw 'fxc missing' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
-          & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo continuous-control-v3.cso ../continuous-control-v3.hlsl
+          & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo d2e-native-presenter.cso ../d2e-native-presenter.hlsl
           if ($LASTEXITCODE) { throw 'MouseSemantic shader compile failed' }
           foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
@@ -162,23 +181,37 @@ jobs:
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
           "Engine: $env:FG_BUILD_VARIANT. Motion extent selected by FG_MOTION_PERCENT (10-100). Native HUD/output, strict NvFBC CUDA PID capture, no automatic engine substitution. Optional per-prediction raw mouse camera command in the existing ten-candidate extrapolation shader; no separate camera compositor. No live GPU validation. Signed runtime DLLs may be required separately." | Set-Content package/BUILD-VERIFICATION.txt
+          Copy-Item d2e-native-weights.bin,export-d2e-native.py,d2e/candidate-weights.pt,d2e/best.json,d2e/training.json package
           @'
           @echo off
           cd /d "%~dp0"
           set FG_MOUSE_SEMANTIC=1
           set FG_MOTION_PERCENT=100
           set FG_CONTROL_STATS=1
-          if not exist v3-control-weights.bin (
-            echo Missing v3-control-weights.bin. Copy the provided weights beside FG.exe.
+          if not exist d2e-native-weights.bin (
+            echo Missing d2e-native-weights.bin.
             pause
             exit /b 1
           )
           start "" FG.exe
-          '@ | Set-Content package/Start-MouseSemantic.cmd -Encoding ascii
-          "Experimental V3.1 recurrent learned decoder with sparse kernels, GPU-local weights and Present stats. Use Start-MouseSemantic.cmd and copy v3-control-weights.bin and signed runtime DLLs beside FG.exe. Native output with 64x48 neural analysis; synthetic checkpoint; no live NVIDIA GPU validation." | Set-Content package/BUILD-VERIFICATION.txt
+          '@ | Set-Content package/Start-D2E-Neural.cmd -Encoding ascii
+          @'
+          Experimental original FG presenter with actual 26,020 parameter D2E checkpoint.
+          Start-D2E-Neural.cmd enables neural mode. Select your game, enable Mouse-driven extrapolation, set dynamic 320 target.
+          Start FG.exe normally for the original non-neural path.
+          D2E decoder uses latest real frame, 96x64 encoder, raw mouse counts (assumed sensitivity 1.5, training convention), learned RGB residual and native-size composition.
+          No motion vectors enter the neural decoder. Original NVOFA initialization, real-pair scheduling and protection pipeline are still required.
+          FP32 D3D12 compute reference, not TensorRT or validated sub-1ms. No native-resolution model or learned HUD mask.
+          Prior real-data checkpoint did not beat frame repetition on held-out gameplay.
+          Existing signed NVIDIA runtime DLLs may be needed from your working package; do not replace system drivers.
+          FG-Control-Stats.txt reports successful Present calls, not scanout or input-to-photon latency.
+          No automatic training in this binary. Separate validated learner can export accepted checkpoint while FG is closed:
+          python export-d2e-native.py path-to-accepted-weights.pt d2e-native-weights.bin
+          No live NVIDIA GPU validation in CI.
+          '@ | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Continuous-Control-V3.1-Windows-x64
+          name: FG-D2E-Native-Presenter-Trial-Windows-x64
           path: package/
           if-no-files-found: error
