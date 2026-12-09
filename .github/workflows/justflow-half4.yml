@@ -1,7 +1,7 @@
-name: FG Spacewarp three-engine selector
+name: FG Spacewarp camera-separated three engines
 on:
   push:
-    branches: [fg-spacewarp-engine-selector]
+    branches: [fg-spacewarp-camera-separated]
   workflow_dispatch:
 permissions:
   contents: read
@@ -65,6 +65,8 @@ jobs:
           }
           python apply-jf-motion-selector.py
           if ($LASTEXITCODE) { throw "Motion selector patch failed" }
+          python apply-jf-camera-separated.py
+          if ($LASTEXITCODE) { throw "Camera separated reprojection patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -115,8 +117,6 @@ jobs:
           if (!$fxc) { throw 'fxc missing' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSNative /Fo latewarp-composite.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
-          & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
-          if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
           foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
             if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
@@ -149,7 +149,7 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "Engine: $env:FG_BUILD_VARIANT. Motion extent selected by FG_MOTION_PERCENT (10-100). Native HUD/output, strict NvFBC CUDA PID capture, no automatic engine substitution. Existing optional mouse LateWarp retained. No live GPU validation. Signed runtime DLLs may be required separately." | Set-Content package/BUILD-VERIFICATION.txt
+          "Engine: $env:FG_BUILD_VARIANT. Motion extent selected by FG_MOTION_PERCENT (10-100). Native HUD/output, strict NvFBC CUDA PID capture, no automatic engine substitution. Optional camera-separated raw mouse reconstruction replaces NGX Frame Warp. No live GPU validation. Signed runtime DLLs may be required separately." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
@@ -183,12 +183,12 @@ jobs:
           Close FG before switching. NVOFA defaults to 100%; DIS defaults to 35%.
           NvFBC CUDA PID is mandatory. No automatic capture or optical-flow engine fallback. Unsupported NVOFA input dimensions may fail explicitly.
           Original signed Streamline/NGX runtime DLLs may be supplied in this root folder; launcher copies missing files to selected engine folder.
-          Mouse-driven (LateWarp) is optional in the existing FG window. No new camera-separated fused reconstruction is included in this build.
+          Mouse-driven (Camera reprojection) is optional in the FG window. The final shader uses unwarped real pixels, removes historical camera flow and applies calibrated raw mouse rotation. Ordinary optical-flow output is retained during calibration or unmatched history; the existing speculative scheduling pass still runs. No nvngx_latewarp.dll is required by this camera path.
           Native output and HUD protection remain independent of motion analysis resolution.
           Windows compilation and shader tests only; no live GPU verification.
           '@ | Set-Content bundle/START-HERE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Spacewarp-Three-Engines-Windows-x64
+          name: FG-Spacewarp-Camera-Separated-Windows-x64
           path: bundle/
           if-no-files-found: error
