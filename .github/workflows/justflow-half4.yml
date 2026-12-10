@@ -1,7 +1,7 @@
-name: FG DirectLatency V1 Native NGX Frame Warp 320
+name: FG V1 NGX Geometric Depth 320
 on:
   push:
-    branches: [fg-directlatency-v1-native-ngx-framewarp]
+    branches: [fg-directlatency-v1-ngx-geometric-depth]
   workflow_dispatch:
 permissions:
   contents: read
@@ -57,6 +57,8 @@ jobs:
           if ($LASTEXITCODE) { throw "External mouse-only patch failed" }
           python apply-native-ngx-framewarp.py
           if ($LASTEXITCODE) { throw 'Native NGX integration patch failed' }
+          python apply-ngx-geometric-depth.py
+          if ($LASTEXITCODE) { throw 'Geometric depth patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -120,7 +122,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
-          foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
+          foreach ($name in @('geometric-depth','geometric-motion','gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
             if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
           }
@@ -140,12 +142,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Experimental native NGX Frame Warp; requires compatible nvngx_latewarp.dll from authorized SDK. Synthetic depth and motion, not game-native data. No custom warp fallback. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Experimental native NGX Frame Warp; requires compatible nvngx_latewarp.dll from authorized SDK. Relative lateral-parallax depth with unknown-depth fallback; external optical flow; not engine-native geometry. No custom warp fallback. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; native NGX output selected on mouse movement, original V1 otherwise; existing NVOFA, pacing, masks and real capture. Runtime availability and GPU evaluation unverified. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; native NGX output selected on mouse movement, original V1 otherwise; existing NVOFA, pacing and real capture. Geometric relative depth and center 25% stationary protection; GPU quality unverified. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-DirectLatency-V1-Native-NGX-FrameWarp-320-Compiled-Windows-x64
+          name: FG-V1-NGX-Geometric-Depth-320-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
