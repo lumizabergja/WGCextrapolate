@@ -32,12 +32,14 @@ def mouse(s):
 bool MousePairMotion(LONGLONG t0,LONGLONG t1,float& sx,float& sy){
     std::lock_guard<std::mutex> lk(mu);
     sx=sy=0;
-    if(t0<=0||t1<=t0||t1-t0>QpcFreq()*.25||(!fit[0].ok&&!fit[1].ok)||!used)return false;
+    if(t0<=0||t1<=t0||t1-t0>QpcFreq()*.25||(!fit[0].ok&&!fit[1].ok))return false;
+    const auto view=ring.Snapshot();
+    if(view.begin==view.end)return false;
     const auto lag=LONGLONG(delay_ms*QpcFreq()/1000.);
     const auto a=t0-lag,b=t1-lag;
-    const auto& oldest=ring[(head+kRing-used)%kRing];
-    if(a<oldest.t)return false;
-    double c[2][2];Sum(a,b,c);
+    Sample oldest{};
+    if(!ring.Read(view.begin,oldest)||a<oldest.t)return false;
+    double c[2][2];if(!Sum(a,b,c,view))return false;
     for(int k=0;k<2;++k){
         if(!fit[k].ok&&(c[k][0]!=0||c[k][1]!=0))return false;
         if(fit[k].ok){sx+=float(fit[k].gx*c[k][0]);sy+=float(fit[k].gy*c[k][1]);}
