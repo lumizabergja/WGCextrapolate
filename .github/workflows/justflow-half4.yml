@@ -1,7 +1,7 @@
-name: FG Native2 FINALS V5 AI geometry
+name: FG Native2 FINALS V6 GPU depth
 on:
   push:
-    branches: [fg-native2-finals-v5-ai-geometry]
+    branches: [fg-native2-finals-v6-gpu-depth]
   workflow_dispatch:
 permissions:
   contents: read
@@ -65,6 +65,8 @@ jobs:
           if ($LASTEXITCODE) { throw "V4 independent camera patch failed" }
           python apply-finals-v5-depth.py
           if ($LASTEXITCODE) { throw "V5 depth patch failed" }
+          python apply-finals-v6-gpu-depth.py
+          if ($LASTEXITCODE) { throw "V6 GPU depth patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -89,6 +91,14 @@ jobs:
         shell: pwsh
         run: |
           ./prepare-v5-depth.ps1
+          $dmlHeader = Get-ChildItem ai-nuget -Recurse -File -Filter DirectML.h | Select-Object -First 1
+          if (!$dmlHeader) {
+            nuget.exe install Microsoft.AI.DirectML -Version 1.15.4 -OutputDirectory ai-nuget -NonInteractive
+            if ($LASTEXITCODE) { throw "DirectML headers restore failed" }
+            $dmlHeader = Get-ChildItem ai-nuget -Recurse -File -Filter DirectML.h | Select-Object -First 1
+          }
+          if (!$dmlHeader) { throw "DirectML header missing" }
+          Copy-Item ($dmlHeader.Directory.FullName + "\*.h") fg/ai-runtime/include -Force
           python -m pip install --disable-pip-version-check --only-binary=:all: onnx==1.19.1 onnxruntime==1.23.2
           if ($LASTEXITCODE) { throw "Model verification dependencies failed" }
           python prepare-v5-depth.py
@@ -159,10 +169,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          Copy-Item fg/ai-runtime/*.dll,fg/ai-runtime/ai-depth.onnx,FINALS-V5-DEPTH.md package
+          Copy-Item fg/ai-runtime/*.dll,fg/ai-runtime/ai-depth.onnx,FINALS-V5-DEPTH.md,FINALS-V6-GPU-DEPTH.md package
 
           @(
-            "FG Native2 FINALS V5 AI geometry"
+            "FG Native2 FINALS V6 GPU depth"
             "Source commit $env:GITHUB_SHA. GitHub Actions run $env:GITHUB_RUN_ID."
             "Both freshly captured and newly extrapolated frames are eligible for native NGX Frame Warp. Generated frames require their matching completed flow; no cached-only extra presentations. Calibrated pairwise raw mouse camera estimate, prior real registration matrices, late input admission even for initial zero movement. Original motion field and protection unchanged. Original protection and FG retained."
             "Configurable default CS2 4:3 projection (73.74 degrees vertical), cumulative calibrated capture orientation, late-latched mouse correction before NGX evaluation. Original FG and protection retained. No actual game camera/depth buffers; estimated geometry and experimental runtime. No live GPU test."
@@ -171,6 +181,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-Finals-V5-AIGeometry-Windows-x64
+          name: FG-Native2-Finals-V6-GPUDepth-Windows-x64
           path: package/
           if-no-files-found: error
