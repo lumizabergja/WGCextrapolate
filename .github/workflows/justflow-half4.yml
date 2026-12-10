@@ -1,7 +1,7 @@
-name: FG Native 2x2 real-frame LateWarp
+name: FG Native2 FINALS-style protected Frame Warp
 on:
   push:
-    branches: [fg-native2-real-frame-latewarp]
+    branches: [fg-native2-finals-realwarp-protected]
   workflow_dispatch:
 permissions:
   contents: read
@@ -53,6 +53,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Adaptive quality patch failed" }
           git -c core.autocrlf=true apply --ignore-space-change --directory=fg real-frame-latewarp.patch
           if ($LASTEXITCODE) { throw "Real-frame LateWarp patch failed" }
+          python apply-finals-protected.py
+          if ($LASTEXITCODE) { throw "FINALS-style protected Frame Warp patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -89,6 +91,8 @@ jobs:
           shader-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/v133_pacing.cpp /Fe:pacing-check.exe || exit /b 1
           pacing-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_finals_pose.cpp /Fe:finals-pose-check.exe || exit /b 1
+          finals-pose-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/jf_prediction.cpp /Fe:prediction-check.exe || exit /b 1
           prediction-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/jf_all_fps.cpp /Fe:all-fps-check.exe || exit /b 1
@@ -114,7 +118,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
-          foreach ($name in @('gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
+          foreach ($name in @('finals-motion','finals-depth','gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
             if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
           }
@@ -146,6 +150,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-RealFrame-LateWarp-Windows-x64
+          name: FG-Native2-Finals-Protected-FrameWarp-Windows-x64
           path: package/
           if-no-files-found: error
