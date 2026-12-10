@@ -1,7 +1,7 @@
-name: FG DirectLatency V1 No Camera 320
+name: FG DirectLatency V1 Interactive Math 320
 on:
   push:
-    branches: [fg-directlatency-v1-no-camera]
+    branches: [fg-directlatency-v1-interactive-math]
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,6 +55,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Mouse frames patch failed" }
           python apply-external-mouse-only.py
           if ($LASTEXITCODE) { throw "External mouse-only patch failed" }
+          python apply-interactive-math.py
+          if ($LASTEXITCODE) { throw 'Interactive math patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -138,12 +140,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Camera reprojection disabled; V1 native optical-flow prediction only. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Input-conditioned mathematical FG; no separate camera warp; MouseFrames enabled. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; identity final draw with unchanged fence-owned CBV; camera pose calculation disabled; existing NVOFA, pacing, masks and real capture. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; identity final draw with unchanged fence-owned CBV; mouse-driven exact perspective calculation within generated-frame shader; identity final draw; existing NVOFA, pacing, masks and real capture. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-DirectLatency-V1-No-Camera-320-Compiled-Windows-x64
+          name: FG-DirectLatency-V1-Interactive-Math-320-Windows-x64
           path: package/
           if-no-files-found: error
