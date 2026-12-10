@@ -1,7 +1,7 @@
 name: FG V1 Shared Motion Protection Optional Frame Warp
 on:
   push:
-    branches: [fg-v1-1x1-shared-protection-optional-reflex2]
+    branches: [fg-v1-1x1-ghost-rejection]
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,6 +63,8 @@ jobs:
           if ($LASTEXITCODE) { throw '1x1 motion-only patch failed' }
           python apply-shared-motion-protection.py
           if ($LASTEXITCODE) { throw 'Shared protection patch failed' }
+          python apply-ghost-rejection.py
+          if ($LASTEXITCODE) { throw 'Ghost rejection patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -152,6 +154,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Shared-Motion-Optional-FrameWarp-Compiled-Windows-x64
+          name: FG-V1-1x1-Ghost-Rejection-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
