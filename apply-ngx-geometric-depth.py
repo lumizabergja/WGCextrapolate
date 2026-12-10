@@ -62,17 +62,32 @@ s=one(s,"return flowIndex<1.5?maskCurrent.Load(int3(p,0)):maskOther.Load(int3(p,
     int2 q=clamp(int2((float2(p)+.5)*pixel*float2(mw,mh)),int2(0,0),int2(mw-1,mh-1));
     return flowIndex<1.5?maskCurrent.Load(int3(q,0)):maskOther.Load(int3(q,0));''')
 p.write_text(s,encoding="utf-8")
-# Stationary protection anywhere; central half-width x half-height (25%
-# area) gets a more permissive threshold. Existing temporal HUD stays on.
+# Full-screen stationary protection. Compare motion magnitude to the
+# median of eight surrounding samples. If the entire neighborhood is
+# stationary, use the frame median as the reference instead.
+# Do not add a fixed center area or a minimum pixel threshold.
 for p in [root/"jf_original.h",assets/"nowarp.hlsl"]:
     s=p.read_text(encoding="utf-8")
-    old="if (gg > 1 && dot(mv[q], g) < 0.5 * gg) hold = 1;"
-    new="""float2 uv=(float2(q)+.5)/float2(ww,wh);
-            bool center=all(abs(uv-.5)<=.25);
-            float threshold=max(.5,min(center?3.:1.5,.25*sqrt(gg)));
-            if(gg>1 && length(mv[q])<=threshold)hold=1;"""
-    s=one(s,old,new)
+    a=s.index(" // Preserve the original camera-relative rule")
+    b=s.index(" dst[id.xy]=hold;",a)
+    s=s[:a]+r''' // 10% relative-motion threshold across the entire screen.
+ float samples[8];
+ const int2 offsets[8]={int2(-24,0),int2(24,0),int2(0,-24),int2(0,24),
+                       int2(-17,-17),int2(17,-17),int2(-17,17),int2(17,17)};
+ [unroll] for(int k=0;k<8;++k)
+   samples[k]=length(mv.Load(int3(clamp(p+offsets[k],int2(0,0),limit),0)));
+ [unroll] for(int i=0;i<7;++i){
+   [unroll] for(int j=i+1;j<8;++j){
+      float lo=min(samples[i],samples[j]),hi=max(samples[i],samples[j]);
+      samples[i]=lo;samples[j]=hi;
+   }
+ }
+ const float local=.5*(samples[3]+samples[4]);
+ const float reference=local>1.?local:sqrt(gg);
+ const float speed=length(mv.Load(int3(p,0)));
+ const float hold=(reference>1. && speed<=.10*reference)?1.:0.;
+'''+s[b:]
     p.write_text(s,encoding="utf-8")
 for p,d in hashes.items():
     assert hashlib.sha256(p.read_bytes()).digest()==d,"Changed V1 engine "+str(p)
-print("Geometric depth and stationary center-25-percent protection added. Relative scale and private NGX motion convention remain unvalidated.")
+print("Geometric depth and full-screen 10-percent relative-motion protection added. Relative scale and private NGX motion convention remain unvalidated.")
