@@ -1,7 +1,7 @@
 name: FG Native2 FINALS V6 GPU depth
 on:
   push:
-    branches: [fg-native2-finals-v6-gpu-depth]
+    branches: [fg-native2-finals-v6-gpu-depth-build]
   workflow_dispatch:
 permissions:
   contents: read
@@ -148,7 +148,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
-          foreach ($name in @('finals-motion','finals-depth','gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
+          foreach ($name in @('v6-prepShader','v6-postShader','finals-motion','finals-depth','gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
             if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
           }
