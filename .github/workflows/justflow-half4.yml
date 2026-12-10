@@ -1,7 +1,7 @@
-name: FG Native2 FINALS-style protected Frame Warp
+name: FG Native2 FINALS real-only native output
 on:
   push:
-    branches: [fg-native2-finals-realwarp-protected]
+    branches: [fg-native2-finals-real-only-native-output]
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,6 +55,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Real-frame LateWarp patch failed" }
           python apply-finals-protected.py
           if ($LASTEXITCODE) { throw "FINALS-style protected Frame Warp patch failed" }
+          python apply-finals-real-only.py
+          if ($LASTEXITCODE) { throw "Real-only native output patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -141,15 +143,15 @@ jobs:
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
 
           @(
-            "FG Native 2x2 real-frame LateWarp"
+            "FG Native2 FINALS-inspired real-frame-only native output"
             "Source commit $env:GITHUB_SHA. GitHub Actions run $env:GITHUB_RUN_ID."
-            "Off with NVIDIA LateWarp enabled uses fresh real captures only. The NGX compositor shares the calibrated mouse and NvOFA history path used by the fixed and dynamic modes."
+            "NVIDIA LateWarp runs only on fresh captured frames in every multiplier mode; generated frames are never evaluated by NGX or rewarped from the cache. The existing temporal protection and FG engine are retained. Protected pixels use exact real-frame loads; unprotected pixels use native NGX output without analytic blending. Depth and camera are estimates; experimental NGX path, not engine integration."
             "The UI confirms the first nonzero real-frame warp after NGX evaluation, a successful Present and GPU fence completion."
             "Windows x64 build, compiled shaders, Blackwell PTX assembly, presenter mode tests and CPU checks passed before packaging. Live GPU, scanout and latency require testing on the target PC."
           ) | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-Finals-Protected-FrameWarp-Windows-x64
+          name: FG-Native2-Finals-RealOnly-NativeOutput-Windows-x64
           path: package/
           if-no-files-found: error
