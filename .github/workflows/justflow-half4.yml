@@ -1,7 +1,7 @@
-name: FG V1 Generated Frame Context
+name: FG V1 FINALS-style Frame Warp
 on:
   push:
-    branches: [fg-v1-generated-frame-context]
+    branches: [fg-v1-finals-style-framewarp]
   workflow_dispatch:
 permissions:
   contents: read
@@ -113,6 +113,8 @@ jobs:
           final-ram-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/jf_warp_bound.cpp /Fe:warp-bound-check.exe || exit /b 1
           warp-bound-check.exe || exit /b 1
+          cl /nologo /std:c++20 /EHsc tests/jf_frame_pose.cpp /Fe:frame-pose-check.exe || exit /b 1
+          frame-pose-check.exe || exit /b 1
           cl /nologo /std:c++20 /EHsc tests/jf_mouse_frames.cpp /Fe:mouse-frames-check.exe || exit /b 1
           mouse-frames-check.exe || exit /b 1
       - name: Compile actual JustFlow protection compute shaders and LateWarp compositor
@@ -156,6 +158,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Generated-Frame-Context-Compiled-Windows-x64
+          name: FG-V1-Finals-Style-FrameWarp-Compiled-Windows-x64
           path: package/
           if-no-files-found: error

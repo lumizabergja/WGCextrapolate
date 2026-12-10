@@ -160,3 +160,116 @@ def compositor(s):
     return s
 edit("v130_protected_warp.h",compositor)
 print("Per-selected-image full-resolution protection, advected backward velocity, relative depth and Ghost Rejection aligned source mapping; no color shader changes; no Frame Warp compute while OFF.")
+
+
+# THE FINALS-inspired late-latched pose contract. The actual external
+# source camera is estimated from the same optical-flow prediction fraction.
+# This does not claim access to the game engine's camera or depth.
+pose=r'''#pragma once
+#include <cmath>
+#include <algorithm>
+namespace jf {
+inline void FrameView(float* m,float yaw,float pitch){
+ const float cy=std::cos(yaw),sy=std::sin(yaw),cp=std::cos(pitch),sp=std::sin(pitch);
+ const float v[16]={cy,sy*sp,sy*cp,0,0,cp,-sp,0,-sy,cy*sp,cy*cp,0,0,0,0,1};
+ for(unsigned i=0;i<16;++i)m[i]=v[i];
+}
+inline void FramePose(float* source,float* target,float anchorYaw,float anchorPitch,float lateYaw,float latePitch){
+ float residual[16];
+ FrameView(source,anchorYaw,anchorPitch);FrameView(residual,lateYaw,latePitch);
+ for(unsigned i=0;i<4;++i)for(unsigned j=0;j<4;++j){
+  float v=0;for(unsigned k=0;k<4;++k)v+=source[4*i+k]*residual[4*k+j];
+  target[4*i+j]=v;
+ }
+}
+}
+'''
+(root/"jf_frame_pose.h").write_text(pose,encoding="utf-8")
+
+# Real images never inherit a generated frame's fraction. Allow the bounded
+# predictor to describe horizons > one real interval, rather than silently
+# disabling late input on these images. The existing pixel-angle cap remains.
+def mouse_residual(s):
+    return one(s,"alpha<0||alpha>1||cap<0","alpha<0||alpha>32||cap<0")
+edit("jf_direct_camera.h",mouse_residual)
+def main_pose(s):
+    return one(s,"double(v130CacheAlpha),tx,ty,float(d.width),float(d.height),",
+               "real?0.:double(v130CacheAlpha),tx,ty,float(d.width),float(d.height),")
+edit("main.cpp",main_pose)
+
+# The registration pass must describe the unwarped source, not the latest
+# mouse pose. The warp pass receives a composed late target. Preserve the
+# existing runtime's private registration ABI; offer NVIDIA's typed public
+# sample path explicitly when the matching SDK has actually been supplied.
+def native_pose(s):
+    s=one(s,'#include "nvsdk_ngx.h"', '''#include "nvsdk_ngx.h"
+#include "jf_frame_pose.h"
+#if defined(FG_USE_OFFICIAL_FRAMEWARP)
+#if !__has_include("nvsdk_ngx_helpers_latewarp.h")
+#error FG_USE_OFFICIAL_FRAMEWARP requires matching authorized NVIDIA Frame Warp SDK headers and libraries.
+#endif
+#include "nvsdk_ngx_helpers_latewarp.h"
+#endif''')
+    s=one(s,'        params_->Set("Latewarp.Output.Width",w);params_->Set("Latewarp.Output.Height",h);\n        const auto result=NVSDK_NGX_D3D12_CreateFeature(l.Get(),NVSDK_NGX_Feature_Reserved15,params_,&feature_);',
+'''#if defined(FG_USE_OFFICIAL_FRAMEWARP)
+        NVSDK_NGX_Latewarp_Create_Params create{};
+        create.InOutputWidth=w;create.InOutputHeight=h;
+        const auto result=NGX_D3D12_CREATE_LATEWARP_EXT(l.Get(),&feature_,params_,&create);
+#else
+        params_->Set("Latewarp.Output.Width",w);params_->Set("Latewarp.Output.Height",h);
+        const auto result=NVSDK_NGX_D3D12_CreateFeature(l.Get(),NVSDK_NGX_Feature_Reserved15,params_,&feature_);
+#endif''')
+    s=one(s,"float yaw,float pitch,float tx,float ty){",
+          "float yaw,float pitch,float tx,float ty,float anchorYaw=0.f,float anchorPitch=0.f){")
+    s=one(s,"memcpy(proj_,projection,sizeof(projection));View(source_,0,0);View(target_,yaw,pitch);",
+          "memcpy(proj_,projection,sizeof(projection));jf::FramePose(source_,target_,anchorYaw,anchorPitch,yaw,pitch);")
+    a=s.index("        auto* p=params_;",s.index("    void Evaluate("))
+    b=s.index("\n    }\n    void Shutdown",a)
+    direct=s[a:b]
+    direct=one(direct,"if(!registered_||registeredColor_!=color||registeredMask_!=mask){eval(1);Uav(l,output_.Get());registered_=true;registeredColor_=color;registeredMask_=mask;}",
+'''if(!registered_||registeredColor_!=color||registeredMask_!=mask){
+            p->Set("Latewarp.WorldToViewMatrix",static_cast<void*>(source_));
+            eval(1);Uav(l,output_.Get());registered_=true;registeredColor_=color;registeredMask_=mask;
+        }
+        p->Set("Latewarp.WorldToViewMatrix",static_cast<void*>(target_));''')
+    typed=r'''        NVSDK_NGX_D3D12_Latewarp_Eval_Params eval{};
+        eval.InBackbuffer=color;
+        eval.InHudlessColor=color;
+        eval.InUIColorAlpha=ui_.Get();
+        eval.InDepth=depth_.Get();
+        eval.InMotionVectors=motion_.Get();
+        eval.OutColor=output_.Get();
+        eval.InNoWarpMask=mask;
+        eval.FrameID=++frameId_;
+        eval.WorldToViewMatrix=target_;
+        eval.ViewToClipMatrix=proj_;
+        eval.PrevRenderedWorldToViewMatrix=source_;
+        eval.PrevRenderedViewToClipMatrix=proj_;
+        Check(NGX_D3D12_EVALUATE_LATEWARP_EXT(l,feature_,params_,&eval),"official EvaluateLatewarp");
+        Uav(l,output_.Get());'''
+    return s[:a]+"#if defined(FG_USE_OFFICIAL_FRAMEWARP)\n"+typed+"\n#else\n"+direct+"\n#endif"+s[b:]
+edit("justflow-native-latewarp.h",native_pose)
+def compositor_pose(s):
+    # Re-register any newly generated context; the registered color/pose
+    # must not be assumed valid merely because a GPU resource address repeats.
+    # Repeated mouse-only refreshes keep the same image and source pose.
+    s=one(s,"            if(cacheIsReal_)depthAlpha=0.f;",
+          "            if(cacheIsReal_)depthAlpha=0.f;")
+    s=one(s,"native_.Evaluate(l,input,mask,p.dx,p.dy,p.tanX,p.tanY);",
+          "native_.Evaluate(l,input,mask,p.dx,p.dy,p.tanX,p.tanY,priorYaw*depthAlpha,priorPitch*depthAlpha);")
+    return s
+edit("v130_protected_warp.h",compositor_pose)
+Path("fg/tests/jf_frame_pose.cpp").write_text(r'''#include "../source/jf_frame_pose.h"
+#include <cassert>
+#include <cmath>
+int main(){
+ float a[16],b[16],c[16];
+ jf::FramePose(a,b,0,0,.2f,-.1f);jf::FrameView(c,.2f,-.1f);
+ for(int i=0;i<16;++i)assert(std::abs(b[i]-c[i])<1e-6f);
+ jf::FramePose(a,b,.3f,.1f,0,0);
+ for(int i=0;i<16;++i)assert(std::abs(a[i]-b[i])<1e-6f);
+ jf::FramePose(a,b,.3f,0,.2f,0);jf::FrameView(c,.5f,0);
+ for(int i=0;i<16;++i)assert(std::abs(b[i]-c[i])<1e-6f);
+}
+''',encoding="utf-8")
+print("Frame Warp source/target pose separation, extended bounded prediction fraction, and opt-in official typed SDK adapter.")
