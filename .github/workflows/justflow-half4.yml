@@ -1,7 +1,7 @@
-name: FG V1 NGX 1x1 Motion Only 10%
+name: FG V1 Shared Motion Protection Optional Frame Warp
 on:
   push:
-    branches: [fg-v1-ngx-geometric-1x1-motion-only]
+    branches: [fg-v1-1x1-shared-protection-optional-reflex2]
   workflow_dispatch:
 permissions:
   contents: read
@@ -61,6 +61,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Geometric depth patch failed' }
           python apply-1x1-motion-only.py
           if ($LASTEXITCODE) { throw '1x1 motion-only patch failed' }
+          python apply-shared-motion-protection.py
+          if ($LASTEXITCODE) { throw 'Shared protection patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -144,12 +146,12 @@ jobs:
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
-          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Experimental native NGX Frame Warp; requires compatible nvngx_latewarp.dll from authorized SDK. Relative lateral-parallax depth with unknown-depth fallback; external optical flow; not engine-native geometry. No custom warp fallback. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
+          'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Optional experimental native NGX Frame Warp checkbox, default OFF; shared 0-10% motion protection remains active in extrapolation. Relative lateral-parallax depth with unknown-depth fallback; external optical flow; not engine-native geometry. No custom warp fallback. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; native NGX output selected on mouse movement, original V1 otherwise; native 1x1 FAST NVOFA, pacing and real capture. Geometric relative depth and full-screen exact-zero or 10% relative-motion protection, no dedicated HUD/viewmodel masks; GPU quality unverified. Real-frame history copies remain; rectangle restoration disabled. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; native NGX output selected on mouse movement, original V1 otherwise; native 1x1 FAST NVOFA, pacing and real capture. Geometric relative depth and one per-pair full-screen exact-zero or 10% relative-motion mask, reused for both stages; optional native Frame Warp, no dedicated HUD/viewmodel masks; GPU quality unverified. Real-frame history copies remain; rectangle restoration disabled. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-NGX-1x1-MotionOnly-10Percent-Compiled-Windows-x64
+          name: FG-V1-Shared-Motion-Optional-FrameWarp-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
