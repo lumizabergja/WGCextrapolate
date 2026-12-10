@@ -1,7 +1,7 @@
-name: FG V1 NGX Geometric Depth 320 - Static 10%
+name: FG V1 NGX 1x1 Motion Only 10%
 on:
   push:
-    branches: [fg-directlatency-v1-ngx-geometric-depth]
+    branches: [fg-v1-ngx-geometric-1x1-motion-only]
   workflow_dispatch:
 permissions:
   contents: read
@@ -59,6 +59,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Native NGX integration patch failed' }
           python apply-ngx-geometric-depth.py
           if ($LASTEXITCODE) { throw 'Geometric depth patch failed' }
+          python apply-1x1-motion-only.py
+          if ($LASTEXITCODE) { throw '1x1 motion-only patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -144,10 +146,10 @@ jobs:
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           'Extract the full package with the five matching NVIDIA runtime DLLs beside FG.exe. Dynamic 320 FPS. Direct alternating prediction textures and reusable draw bundles when supported. Experimental native NGX Frame Warp; requires compatible nvngx_latewarp.dll from authorized SDK. Relative lateral-parallax depth with unknown-depth fallback; external optical flow; not engine-native geometry. No custom warp fallback. No measured mouse-to-photon latency.' | Set-Content package/START-HERE.txt
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; native NGX output selected on mouse movement, original V1 otherwise; existing NVOFA, pacing and real capture. Geometric relative depth and full-screen 10% relative-motion protection; GPU quality unverified. Real-frame history copies and rectangle restoration remain. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
+          "DirectLatency: no generated-frame cache copy; alternating full-resolution prediction surfaces with retained source ownership and existing GPU fences; immutable draw bundles when creation succeeds; native NGX output selected on mouse movement, original V1 otherwise; native 1x1 FAST NVOFA, pacing and real capture. Geometric relative depth and full-screen exact-zero or 10% relative-motion protection, no dedicated HUD/viewmodel masks; GPU quality unverified. Real-frame history copies remain; rectangle restoration disabled. No live GPU latency or Independent Flip validation. Matching runtime DLLs must be added for full package." | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-NGX-Geometric-Depth-320-Compiled-Windows-x64
+          name: FG-V1-NGX-1x1-MotionOnly-10Percent-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
