@@ -1,7 +1,7 @@
-name: FG V1 Shared Motion Protection Optional Frame Warp
+name: FG V1 Generated Frame Context
 on:
   push:
-    branches: [fg-v1-1x1-ghost-rejection]
+    branches: [fg-v1-generated-frame-context]
   workflow_dispatch:
 permissions:
   contents: read
@@ -65,6 +65,8 @@ jobs:
           if ($LASTEXITCODE) { throw 'Shared protection patch failed' }
           python apply-ghost-rejection.py
           if ($LASTEXITCODE) { throw 'Ghost rejection patch failed' }
+          python apply-generated-frame-context.py
+          if ($LASTEXITCODE) { throw 'Generated-frame context patch failed' }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -154,6 +156,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-1x1-Ghost-Rejection-Compiled-Windows-x64
+          name: FG-V1-Generated-Frame-Context-Compiled-Windows-x64
           path: package/
           if-no-files-found: error
