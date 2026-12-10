@@ -1,7 +1,7 @@
-name: FG Native2 FINALS V12 temporal geometry
+name: FG Native2 FINALS V13 V7 enhanced protection
 on:
   push:
-    branches: [fg-native2-finals-v12-temporal-geometry]
+    branches: [fg-native2-finals-v13-v7-enhanced]
   workflow_dispatch:
 permissions:
   contents: read
@@ -79,6 +79,8 @@ jobs:
           if ($LASTEXITCODE) { throw "V11 historical reconstruction patch failed" }
           python apply-finals-v12-temporal.py
           if ($LASTEXITCODE) { throw "V12 temporal geometry patch failed" }
+          python apply-finals-v13-v7.py
+          if ($LASTEXITCODE) { throw "V13 V7 enhanced patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -160,7 +162,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'LateWarp compositor compile failed' }
           & $fxc.FullName /nologo /T ps_5_0 /E PSSanitize /Fo latewarp-world-only.cso latewarp-composite.hlsl
           if ($LASTEXITCODE) { throw 'LateWarp world-only input shader compile failed' }
-          foreach ($name in @('v6-prepShader','v6-postShader','v10-depth-protection','finals-motion','finals-depth','gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
+          foreach ($name in @('v6-prepShader','v6-postShader','v10-depth-protection','v13-additive-protection','finals-motion','finals-depth','gray','expand','mvgrid','nowarp','warp','warp-native-center')) {
             & $fxc.FullName /nologo /T cs_5_0 /E CSMain /Fo "$name.cso" "justflow-original/$name.hlsl"
             if ($LASTEXITCODE) { throw "Original JustFlow $name shader failed" }
           }
@@ -181,10 +183,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          Copy-Item fg/ai-runtime/*.dll,fg/ai-runtime/ai-depth.onnx,FINALS-V5-DEPTH.md,FINALS-V6-GPU-DEPTH.md,FINALS-V7-EVENT-GEOMETRY.md,FINALS-V8-NATIVE-PROTECTION.md,FINALS-V9-NATIVE-QUALITY.md,FINALS-V10-UNIFIED-GEOMETRY.md,FINALS-V11-HISTORICAL-RECONSTRUCTION.md,FINALS-V12-TEMPORAL-GEOMETRY.md package
+          Copy-Item fg/ai-runtime/*.dll,fg/ai-runtime/ai-depth.onnx,FINALS-V5-DEPTH.md,FINALS-V6-GPU-DEPTH.md,FINALS-V7-EVENT-GEOMETRY.md,FINALS-V8-NATIVE-PROTECTION.md,FINALS-V9-NATIVE-QUALITY.md,FINALS-V10-UNIFIED-GEOMETRY.md,FINALS-V11-HISTORICAL-RECONSTRUCTION.md,FINALS-V12-TEMPORAL-GEOMETRY.md,FINALS-V13-V7-ENHANCED.md package
 
           @(
-            "FG Native2 FINALS V12 temporal geometry"
+            "FG Native2 FINALS V13 V7 enhanced protection"
             "Source commit $env:GITHUB_SHA. GitHub Actions run $env:GITHUB_RUN_ID."
             "Both freshly captured and newly extrapolated frames are eligible for native NGX Frame Warp. Generated frames require their matching completed flow; no cached-only extra presentations. Calibrated pairwise raw mouse camera estimate, prior real registration matrices, late input admission even for initial zero movement. Original motion field and protection unchanged. Original protection and FG retained."
             "Configurable default CS2 4:3 projection (73.74 degrees vertical), cumulative calibrated capture orientation, late-latched mouse correction before NGX evaluation. Original FG and protection retained. No actual game camera/depth buffers; estimated geometry and experimental runtime. No live GPU test."
@@ -193,6 +195,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-Finals-V12-TemporalGeometry-Windows-x64
+          name: FG-Native2-Finals-V13-V7Enhanced-Windows-x64
           path: package/
           if-no-files-found: error
