@@ -1,7 +1,7 @@
-name: FG Native2 FINALS V2 accurate camera
+name: FG Native2 FINALS V3 all-frame warp
 on:
   push:
-    branches: [fg-native2-finals-v2-accurate-camera]
+    branches: [fg-native2-finals-v3-all-frame-warp]
   workflow_dispatch:
 permissions:
   contents: read
@@ -59,6 +59,8 @@ jobs:
           if ($LASTEXITCODE) { throw "Real-only native output patch failed" }
           python apply-finals-v2-camera.py
           if ($LASTEXITCODE) { throw "V2 camera patch failed" }
+          python apply-finals-v3-all-frames.py
+          if ($LASTEXITCODE) { throw "V3 all-frame warp patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -147,15 +149,15 @@ jobs:
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
 
           @(
-            "FG Native2 FINALS V2 accurate camera, real-frame-only"
+            "FG Native2 FINALS V3 all-frame warp"
             "Source commit $env:GITHUB_SHA. GitHub Actions run $env:GITHUB_RUN_ID."
-            "NVIDIA LateWarp runs only on fresh captured frames in every multiplier mode; generated frames are never evaluated by NGX or rewarped from the cache. The existing temporal protection and FG engine are retained. Protected pixels use exact real-frame loads; unprotected pixels use native NGX output without analytic blending. Depth and camera are estimates; experimental NGX path, not engine integration."
+            "Both freshly captured and newly extrapolated frames are eligible for native NGX Frame Warp. Generated frames require their matching completed flow; no cached-only extra presentations. Corrected source pose and residual mouse input account for estimated camera flow already in the prediction. Original protection and FG retained."
             "Configurable default CS2 4:3 projection (73.74 degrees vertical), cumulative calibrated capture orientation, late-latched mouse correction before NGX evaluation. Original FG and protection retained. No actual game camera/depth buffers; estimated geometry and experimental runtime. No live GPU test."
             "Windows x64 build, compiled shaders, Blackwell PTX assembly, presenter mode tests and CPU checks passed before packaging. Live GPU, scanout and latency require testing on the target PC."
           ) | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-Finals-V2-AccurateCamera-Windows-x64
+          name: FG-Native2-Finals-V3-AllFrameWarp-Windows-x64
           path: package/
           if-no-files-found: error
