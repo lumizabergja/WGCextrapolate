@@ -129,7 +129,7 @@ edit("main.cpp",main)
 
 def compositor(s):
     s=one(s,"ID3D12Resource* hud0,ID3D12Resource* hud1) {","ID3D12Resource* hud0,ID3D12Resource* hud1,ID3D12Resource* gray0,ID3D12Resource* gray1) {")
-    s=one(s,"maskW_=(workW_+3)/4;maskH_=(workH_+3)/4;","maskW_=workW_;maskH_=workH_;")
+    s=one(s,"maskW_=w_;maskH_=h_; // full-output-resolution no-warp mask","maskW_=workW_;maskH_=workH_; // native flow extent")
     s=one(s,"geoDepthPass_.Init(dev,jf::geoDepth,9,2);","geoDepthPass_.Init(dev,jf::geoDepth,9,2,4);")
     s=one(s,"geoMotionPass_.Init(dev,jf::geoMotion,9,2);","geoMotionPass_.Init(dev,jf::geoMotion,9,2,4);")
     s=one(s,"geoDepthPass_.Bind(dev,i,i?flow1:flow0,native_.Depth());","geoDepthPass_.Bind(dev,i,i?flow1:flow0,native_.Depth(),i?hud1:hud0,i?gray1:gray0,i?gray0:gray1);")
