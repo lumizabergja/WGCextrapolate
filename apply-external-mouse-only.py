@@ -795,3 +795,45 @@ s=one(s,"int main(){",r'''int main(){
 ''')
 rt.write_text(s,encoding="utf-8")
 print("DirectLatency: two immutable prediction SRV/RTV sets, no generated-frame cache copy, optional recorded draw bundles, post-recording pose latch and original protection/fences.")
+
+
+# V1 No Camera: preserve the original DirectLatency scheduler, native
+# NVOFA engine, tensor admission, mask/protection pipeline, resource
+# ownership, alternating prediction surfaces and presentation bundles.
+# Do NOT switch v130WarpEnabled_ off: that selects a different FG path.
+# Instead disable only the camera pose evaluation and final spatial warp.
+import hashlib
+unchanged=[root/"nvof_bridge.h",root/"nvof_cuda_bridge.cpp",
+           root/"v117_extrapolation.h",root/"dlss_bridge.h"]
+digests={q:hashlib.sha256(q.read_bytes()).digest() for q in unchanged}
+main=p.read_text(encoding="utf-8")
+a=main.index("                    auto latchInput=[&](V130ProtectedWarp::Params& params){")
+b=main.index("\n                    };",a)+len("\n                    };")
+main=main[:a]+r'''                    auto latchInput=[&](V130ProtectedWarp::Params& params){
+                        // No input-dependent camera adjustment. Preserve
+                        // the original zero-pose direct presentation.
+                        params.dx=0.f;params.dy=0.f;
+                        doWarp=false;
+                    };'''+main[b:]
+main=one(main,"External analytic reprojection: read-only mouse; real and extrapolated images; no NGX LateWarp.",
+    "DirectLatency V1: optical-flow extrapolation only; camera reprojection disabled; original presenter.")
+p.write_text(main,encoding="utf-8")
+cs=comp.read_text(encoding="utf-8")
+a=cs.index("float4 PSNative(V i):SV_Target{")
+b=cs.index("float4 PSSanitize",a)
+assert "const float4 base=picture.Load(int3(p,0));" in cs[a:b]
+assert "[branch] if(all(delta==0.0))return base;" in cs[a:b]
+cs=cs[:a]+r'''float4 PSNative(V i):SV_Target{
+    // Always present the selected real or extrapolated source unchanged.
+    // The original V1 zero-pose branch already used this exact Load.
+    // Existing separate rectangle restoration and original FG masks remain.
+    return picture.Load(int3(int2(i.p.xy),0));
+}
+'''+cs[b:]
+comp.write_text(cs,encoding="utf-8")
+assert "static constexpr bool v130WarpEnabled_=true;" in main
+assert "jf::DirectCamera camera{}; // pure world prediction" in main
+assert "params.dx=0.f;params.dy=0.f;" in main
+for q,digest in digests.items():
+    assert hashlib.sha256(q.read_bytes()).digest()==digest, "Unexpected V1 engine change: "+str(q)
+print("DirectLatency V1 No Camera: identity final presentation, no camera latch calculation; original optical-flow engine, scheduling, masks and resources unchanged.")
