@@ -1,7 +1,7 @@
-name: FG Native2 FINALS V4 independent camera
+name: FG Native2 FINALS V5 AI geometry
 on:
   push:
-    branches: [fg-native2-finals-v4-independent-camera]
+    branches: [fg-native2-finals-v5-ai-geometry]
   workflow_dispatch:
 permissions:
   contents: read
@@ -63,6 +63,8 @@ jobs:
           if ($LASTEXITCODE) { throw "V3 all-frame warp patch failed" }
           python apply-finals-v4-camera.py
           if ($LASTEXITCODE) { throw "V4 independent camera patch failed" }
+          python apply-finals-v5-depth.py
+          if ($LASTEXITCODE) { throw "V5 depth patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -83,6 +85,14 @@ jobs:
           if (!$ptxas) { throw 'CUDA assembler not found' }
           & $ptxas.FullName -arch=sm_120 fg/source/jf_tensor_refine.ptx -o fg/jf-tensor-refine.cubin
           if ($LASTEXITCODE) { throw 'Tensor Core PTX validation failed' }
+      - name: Restore and verify AI depth runtime and model
+        shell: pwsh
+        run: |
+          ./prepare-v5-depth.ps1
+          python -m pip install --disable-pip-version-check --only-binary=:all: onnx==1.19.1 onnxruntime==1.23.2
+          if ($LASTEXITCODE) { throw "Model verification dependencies failed" }
+          python prepare-v5-depth.py
+          if ($LASTEXITCODE) { throw "Model verification failed" }
       - name: Compile existing FG application
         shell: powershell
         working-directory: fg
@@ -149,9 +159,10 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
+          Copy-Item fg/ai-runtime/*.dll,fg/ai-runtime/ai-depth.onnx,FINALS-V5-DEPTH.md package
 
           @(
-            "FG Native2 FINALS V4 independent camera"
+            "FG Native2 FINALS V5 AI geometry"
             "Source commit $env:GITHUB_SHA. GitHub Actions run $env:GITHUB_RUN_ID."
             "Both freshly captured and newly extrapolated frames are eligible for native NGX Frame Warp. Generated frames require their matching completed flow; no cached-only extra presentations. Calibrated pairwise raw mouse camera estimate, prior real registration matrices, late input admission even for initial zero movement. Original motion field and protection unchanged. Original protection and FG retained."
             "Configurable default CS2 4:3 projection (73.74 degrees vertical), cumulative calibrated capture orientation, late-latched mouse correction before NGX evaluation. Original FG and protection retained. No actual game camera/depth buffers; estimated geometry and experimental runtime. No live GPU test."
@@ -160,6 +171,6 @@ jobs:
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-Finals-V4-IndependentCamera-Windows-x64
+          name: FG-Native2-Finals-V5-AIGeometry-Windows-x64
           path: package/
           if-no-files-found: error
