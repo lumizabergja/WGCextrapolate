@@ -78,7 +78,7 @@ struct Pump {
     }
 };
 
-std::atomic<bool> stop{};
+std::atomic<bool> stop{},readyToShow{};
 std::atomic<int> realRate{},generatedRate{};
 std::string failure;
 constexpr UINT finished=WM_APP+1;
@@ -101,11 +101,13 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
             src.release(flow.stream);
             display.present(src,false);
             ++real;
+            // Submit flow before CUDA waits for the real frame draw to retire.
+            if(pace.interval>0) flow.estimate();
             // Keep the new pointer for CUDA predictions and future capture.
             cap.color[current]=src.map(flow.stream);
-            if(pace.interval>0) flow.estimate();
         };
         showReal();
+        readyToShow=true;
         pump.start();
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         pace.deadline=clockSec()+pace.step;
@@ -206,6 +208,7 @@ void toggle(HWND ui){
         MessageBoxW(ui,L"Overlay creation failed",L"FG",MB_OK);
         return;
     }
+    readyToShow=false;
     stop=false;
     failure.clear();
     realRate=generatedRate=0;
@@ -242,6 +245,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         return 0;
     case WM_HOTKEY: toggle(w);return 0;
     case WM_TIMER:{
+        if(!readyToShow){SetWindowTextW(stats,L"Starting capture and CUDA...");return 0;}
         follow();
         auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" generated FPS submitted";
         SetWindowTextW(stats,s.c_str());
@@ -269,6 +273,10 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     if(!wcscmp(args,L"--test")){
         try{compile("vs","vs_5_0");compile("ps","ps_5_0");return 0;}
         catch(const std::exception& ex){std::ofstream("shader-error.txt")<<ex.what();return 1;}
+    }
+    if(!LoadLibraryExW(L"nvcuda.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32)){
+        MessageBoxW(nullptr,L"NVIDIA CUDA driver missing.",L"FG",MB_ICONERROR);
+        return 1;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};

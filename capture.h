@@ -2,11 +2,8 @@
 // NvFBC ABI and PID session parameters retained from the original FG backend.
 namespace {
 using NvU32=unsigned long; 
-constexpr int NVFBC_SUCCESS=0;
 constexpr NvU32 NVFBC_SHARED_CUDA=0x1007u;
 constexpr NvU32 NVFBC_TOCUDA_ARGB=0u;
-constexpr NvU32 NVFBC_TOCUDA_NOFLAGS=0u;
-constexpr NvU32 NVFBC_TOCUDA_NOWAIT=1u;
 constexpr NvU32 kCompat[4]={0xaef57ac5u,0x401d1a39u,0x1b856bbeu,0x9ed0cebau};
 constexpr NvU32 Ver(size_t s,NvU32 r){return static_cast<NvU32>(s)|(r<<16)|(0x70u<<24);}
 struct Status { NvU32 v; NvU32 possible:1,capturing:1,can:1,multi:1,diff:1,classify:1,resbits:26; NvU32 sdk,adapter; void* priv; NvU32 privSize; NvU32 res[59]; void* ptr[31]; };

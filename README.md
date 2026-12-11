@@ -1,0 +1,34 @@
+# FG Dynamic for Windows x64
+
+Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
+Select its window, enter a target (default 320 FPS) and press Start.
+F8 toggles capture when the hotkey is available. Keep the game in front.
+Stop before changing resolution. If a grab stalls on a paused game,
+return to the game and resume rendering so the capture call can finish.
+
+The driver must supply NvFBC64.dll, nvcuda.dll and nvofapi64.dll and permit
+NvFBC CUDA PID capture. No CUDA toolkit or separate runtime is required to run.
+A protected or unavailable session stops the app. There is no capture fallback.
+
+## Pipeline
+
+Three interop buffers hold the producer, latest pending capture and display
+source. The producer replaces stale pending captures. CUDA converts each
+accepted frame at source resolution to an NVOFA grayscale input. After the
+first pair, NVOFA produces current-to-previous 4x4 FAST vectors without cost
+output. CUDA samples the current frame using those vectors at each target tick.
+A long source gap resets prediction. No CPU frame transfers or explicit
+full-frame memcpy. D3D11 samples shared buffers in a fullscreen draw, with
+DXGI scaling to the game client area. Driver-internal transfers are unmeasured.
+
+The counters show submitted frames, not physical refreshes or input latency.
+The first pair warms up flow. Very rapid motion, newly exposed surfaces and
+moving HUD edges can distort. Extrapolation does not update game simulation.
+
+## Build
+
+Use an x64 Visual Studio 2022 developer prompt with Windows SDK, CUDA 12.9,
+Python 3 and Git. Run build.cmd. This fetches optical flow headers, compiles
+embedded PTX, checks Blackwell assembly, runs CPU pacing tests and compiles
+the presenter shaders. For the portable CPU kernel test use a C++20 compiler
+on kernel_test.cpp. No live game or GPU benchmark is included.
