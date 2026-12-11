@@ -1,0 +1,288 @@
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_6.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+#include <cuda.h>
+#include <cudaD3D11.h>
+#include <atomic>
+#include <chrono>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <fstream>
+#include "pacing.h"
+
+void check(CUresult r){
+    if(r==CUDA_SUCCESS) return;
+    const char* name=nullptr;
+    cuGetErrorName(r,&name);
+    throw std::runtime_error(name?name:"CUDA failure");
+}
+#include "capture.h"
+#include "flow.h"
+#include "display.h"
+
+double clockSec(){
+    using namespace std::chrono;
+    return duration<double>(steady_clock::now().time_since_epoch()).count();
+}
+struct Event {
+    HANDLE h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    Event(){if(!h) throw std::runtime_error("Event creation failed");}
+    ~Event(){CloseHandle(h);}
+};
+
+// Single producer. Only the published slot may be claimed by the renderer.
+// The producer owns a spare and may replace an unclaimed frame without queuing.
+struct Pump {
+    Capture& cap;
+    double stamp[3]{};
+    std::atomic<int> mailbox{2};
+    std::atomic<bool> done{},failed{};
+    std::string error;
+    Event wake;
+    std::thread worker;
+    CUevent reusable[3]{};
+    explicit Pump(Capture& c):cap(c){}
+    void start(){
+        for(auto& e:reusable) check(cuEventCreate(&e,CU_EVENT_DISABLE_TIMING|CU_EVENT_BLOCKING_SYNC));
+        worker=std::thread([this]{
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+            bool pushed=false;
+            try{
+                check(cuCtxPushCurrent(cap.ctx));
+                pushed=true;
+                int slot=1;
+                while(!done){
+                    check(cuEventSynchronize(reusable[slot]));
+                    cap.grab(slot);
+                    stamp[slot]=clockSec();
+                    slot=mailbox.exchange(slot|4)&3;
+                    SetEvent(wake.h);
+                }
+            }catch(const std::exception& ex){
+                error=ex.what();
+                failed=true;
+                SetEvent(wake.h);
+            }
+            if(pushed){CUcontext old;cuCtxPopCurrent(&old);}
+        });
+    }
+    ~Pump(){
+        done=true;
+        if(worker.joinable()) worker.join();
+        for(auto e:reusable) if(e) cuEventDestroy(e);
+    }
+};
+
+std::atomic<bool> stop{};
+std::atomic<int> realRate{},generatedRate{};
+std::string failure;
+constexpr UINT finished=WM_APP+1;
+void run(HWND ui,HWND overlay,DWORD pid,int target){
+    try{
+        Capture cap;
+        cap.open(pid);
+        Display display;
+        display.init(cap);
+        Flow flow;
+        flow.init(cap);
+        display.attach(overlay,cap);
+        Pump pump(cap);
+        Pacing pace(target);
+        int current=0,output=0,real=0,generated=0;
+        double lastReport=clockSec();
+        auto showReal=[&]{
+            auto& src=display.raw[current];
+            flow.convert(src.ptr);
+            src.release(flow.stream);
+            display.present(src,false);
+            ++real;
+            // Keep the new pointer for CUDA predictions and future capture.
+            cap.color[current]=src.map(flow.stream);
+            if(pace.interval>0) flow.estimate();
+        };
+        showReal();
+        pump.start();
+        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        pace.deadline=clockSec()+pace.step;
+        HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+        struct Close {HANDLE h;~Close(){if(h) CloseHandle(h);}} closer{timer};
+        bool admitted=false;
+        while(!stop){
+            if(pump.failed) throw std::runtime_error(pump.error);
+            double now=clockSec();
+            if(now-lastReport>=1){
+                realRate=int(real/(now-lastReport)+.5);
+                generatedRate=int(generated/(now-lastReport)+.5);
+                real=generated=0;
+                lastReport=now;
+            }
+            double left=pace.deadline-now;
+            if(left>0){
+                if(timer && left>.00025){
+                    LARGE_INTEGER due{};
+                    due.QuadPart=-LONGLONG((left-.00012)*1e7);
+                    if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer,20);
+                }else YieldProcessor();
+                continue;
+            }
+            if(!(pump.mailbox.load()&4)&&!pace.fraction(now)){
+                WaitForSingleObject(pump.wake.h,10);
+                continue;
+            }
+            if(!admitted){
+                DWORD rc=WaitForSingleObject(display.available,10);
+                if(rc==WAIT_TIMEOUT) continue;
+                if(rc!=WAIT_OBJECT_0) throw std::runtime_error("DXGI wait failed");
+                admitted=true;
+            }
+            now=clockSec();
+            if(pump.mailbox.load()&4){
+                check(cuEventRecord(pump.reusable[current],flow.stream));
+                current=pump.mailbox.exchange(current)&3;
+                pace.accept(pump.stamp[current]);
+                showReal();
+            }else if(float amount=pace.fraction(now)){
+                auto& dst=display.synthetic[output^=1];
+                flow.generate(cap.color[current],dst.map(flow.stream),amount);
+                dst.release(flow.stream);
+                display.present(dst,true);
+                ++generated;
+            }else continue;
+            admitted=false;
+            pace.advance(now);
+        }
+    }catch(const std::exception& ex){failure=ex.what();}
+    PostMessageW(ui,finished,0,0);
+}
+
+HWND picker,fps,button,stats,overlay,game;
+std::thread render;
+bool closing=false;
+void refresh(){
+    SendMessageW(picker,CB_RESETCONTENT,0,0);
+    EnumWindows([](HWND w,LPARAM)->BOOL{
+        wchar_t name[256]{};
+        DWORD id=0;
+        GetWindowThreadProcessId(w,&id);
+        if(id==GetCurrentProcessId()||!IsWindowVisible(w)||!GetWindowTextW(w,name,256)) return TRUE;
+        std::wstring title=std::wstring(name)+L"  ["+std::to_wstring(id)+L"]";
+        auto i=SendMessageW(picker,CB_ADDSTRING,0,(LPARAM)title.c_str());
+        SendMessageW(picker,CB_SETITEMDATA,i,(LPARAM)w);
+        return TRUE;
+    },0);
+    SendMessageW(picker,CB_SETCURSEL,0,0);
+}
+void follow(){
+    RECT r{};
+    if(!IsWindow(game)){stop=true;return;}
+    if(IsIconic(game)||GetForegroundWindow()!=game||!GetClientRect(game,&r)){
+        ShowWindow(overlay,SW_HIDE);
+        return;
+    }
+    POINT p{};
+    ClientToScreen(game,&p);
+    SetWindowPos(overlay,HWND_TOPMOST,p.x,p.y,r.right,r.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+}
+void toggle(HWND ui){
+    if(render.joinable()){stop=true;return;}
+    auto i=SendMessageW(picker,CB_GETCURSEL,0,0);
+    game=(HWND)SendMessageW(picker,CB_GETITEMDATA,i,0);
+    DWORD pid=0;
+    GetWindowThreadProcessId(game,&pid);
+    UINT target=GetDlgItemInt(ui,11,nullptr,FALSE);
+    if(!pid||target<30||target>1000){
+        MessageBoxW(ui,L"Select a window and enter 30 to 1000 FPS.",L"FG",MB_OK);
+        return;
+    }
+    overlay=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_LAYERED,
+        L"STATIC",L"",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    if(!overlay||!SetLayeredWindowAttributes(overlay,0,255,LWA_ALPHA)){
+        if(overlay) DestroyWindow(overlay);
+        MessageBoxW(ui,L"Overlay creation failed",L"FG",MB_OK);
+        return;
+    }
+    stop=false;
+    failure.clear();
+    realRate=generatedRate=0;
+    EnableWindow(picker,FALSE);
+    EnableWindow(fps,FALSE);
+    EnableWindow(GetDlgItem(ui,12),FALSE);
+    SetWindowTextW(button,L"Stop");
+    ShowWindow(game,IsIconic(game)?SW_RESTORE:SW_SHOW);
+    SetForegroundWindow(game);
+    SetTimer(ui,1,100,nullptr);
+    render=std::thread(run,ui,overlay,pid,target);
+}
+LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
+    switch(m){
+    case WM_CREATE:{
+        auto add=[&](const wchar_t* type,const wchar_t* label,DWORD style,int x,int y,int width,int height,int id){
+            HWND child=CreateWindowW(type,label,WS_VISIBLE|WS_CHILD|style,x,y,width,height,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);
+            SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
+            return child;
+        };
+        add(L"STATIC",L"NvFBC PID   /   CUDA   /   NVOFA 4 x 4 FAST",0,16,15,360,20,0);
+        picker=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,42,300,340,10);
+        add(L"BUTTON",L"Refresh",0,325,40,76,25,12);
+        add(L"STATIC",L"Dynamic target FPS",0,16,88,123,24,0);
+        fps=add(L"EDIT",L"320",ES_NUMBER|WS_BORDER|ES_CENTER,146,84,70,24,11);
+        button=add(L"BUTTON",L"Start",0,249,78,152,34,13);
+        stats=add(L"STATIC",L"Ready",0,16,131,390,24,0);
+        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,159,370,22,0);
+        refresh();
+        return 0;}
+    case WM_COMMAND:
+        if(LOWORD(a)==12) refresh();
+        if(LOWORD(a)==13) toggle(w);
+        return 0;
+    case WM_HOTKEY: toggle(w);return 0;
+    case WM_TIMER:{
+        follow();
+        auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" generated FPS submitted";
+        SetWindowTextW(stats,s.c_str());
+        return 0;}
+    case finished:
+        KillTimer(w,1);
+        render.join();
+        DestroyWindow(overlay);
+        EnableWindow(picker,TRUE);
+        EnableWindow(fps,TRUE);
+        EnableWindow(GetDlgItem(w,12),TRUE);
+        SetWindowTextW(button,L"Start");
+        if(closing) DestroyWindow(w);
+        else if(!failure.empty()) MessageBoxA(w,failure.c_str(),"FG stopped",MB_ICONERROR);
+        return 0;
+    case WM_CLOSE:
+        if(render.joinable()){closing=true;stop=true;}
+        else DestroyWindow(w);
+        return 0;
+    case WM_DESTROY: PostQuitMessage(0);return 0;
+    }
+    return DefWindowProcW(w,m,a,b);
+}
+int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
+    if(!wcscmp(args,L"--test")){
+        try{compile("vs","vs_5_0");compile("ps","ps_5_0");return 0;}
+        catch(const std::exception& ex){std::ofstream("shader-error.txt")<<ex.what();return 1;}
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc=windowProc;
+    wc.hInstance=instance;
+    wc.lpszClassName=L"FGDynamic";
+    wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
+    wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
+    RegisterClassW(&wc);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,235,nullptr,nullptr,instance,nullptr);
+    if(!ui) return 1;
+    ShowWindow(ui,show);
+    MSG msg;
+    while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
+    return 0;
+}
