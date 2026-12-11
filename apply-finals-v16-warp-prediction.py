@@ -88,8 +88,8 @@ def compositor(s):
           "bool worldReady_{};UINT64 maskGeneration_[2]{};LONGLONG nativeAnchorTime_=0;")
     s=one(s,"void ResetHistory(){haveCache_=haveReal_=cacheIsReal_=false;",
           "void ResetHistory(){nativeAnchorTime_=0;haveCache_=haveReal_=cacheIsReal_=false;")
-    s=one(s,"maskGeneration_[flowIndex]=maskGeneration;\n                    native_.Invalidate();",
-          "maskGeneration_[flowIndex]=maskGeneration;\n                    worldReady_=false;native_.Invalidate();")
+    s=one(s,"maskGeneration_[flowIndex]=maskGeneration;maskHudValid_[flowIndex]=temporalHudReady;\n                    native_.Invalidate();",
+          "maskGeneration_[flowIndex]=maskGeneration;maskHudValid_[flowIndex]=temporalHudReady;\n                    worldReady_=false;native_.Invalidate();")
     # Only first eligible evaluation for each real anchor advances native
     # history, including an anchor first warped on a later refresh.
     s=one(s,"native_.Evaluate(l,ngxColor,mask,p.dx,p.dy,p.tanX,p.tanY,anchorX,anchorY,true);",
