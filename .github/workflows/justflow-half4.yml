@@ -1,7 +1,7 @@
-name: FG Native2 FINALS V15 real only flat
+name: FG Native2 FINALS V16 native warp prediction
 on:
   push:
-    branches: [fg-native2-finals-v15-real-only-flat]
+    branches: [fg-native2-finals-v16-native-warp-prediction]
   workflow_dispatch:
 permissions:
   contents: read
@@ -85,6 +85,8 @@ jobs:
           if ($LASTEXITCODE) { throw "V14 flat depth patch failed" }
           python apply-finals-v15-real-only.py
           if ($LASTEXITCODE) { throw "V15 real-only patch failed" }
+          python apply-finals-v16-warp-prediction.py
+          if ($LASTEXITCODE) { throw "V16 warp prediction patch failed" }
           $testPath = 'fg/tests/compile_shaders.cpp'
           $test = Get-Content $testPath -Raw
           $oldEntries = '{"VS","PSMask","PSWarp"}'
@@ -173,18 +175,18 @@ jobs:
           New-Item -ItemType Directory -Force package,package/D3D12 | Out-Null
           Copy-Item fg/bin/FG.exe,fg/FrameWarp.ini,fg/Measure-PresentMode.ps1,JUSTFLOW-LICENSE.txt package
           Copy-Item fg/DirectXAgility/build/native/bin/x64/D3D12Core.dll package/D3D12
-          Copy-Item FINALS-V15-REAL-ONLY-FLAT.md package
+          Copy-Item FINALS-V16-NATIVE-WARP-PREDICTION.md package
 
           @(
-            "FG Native2 FINALS V15 real only flat"
+            "FG Native2 FINALS V16 native warp prediction"
             "Source commit $env:GITHUB_SHA. GitHub Actions run $env:GITHUB_RUN_ID."
-            "Native LateWarp on fresh real captures only, independent raw-input accumulation, late pose latch, no cached-only presents. Generated color is untouched by LateWarp. Constant .9995 depth and V7-based protection; no AI model or runtime."
+            "Native LateWarp on fresh real captures and cached real-image refreshes when Dynamic or a multiplier is selected. Old optical-flow color extrapolator disabled. Flat depth, V7 protection, continuous input, no AI depth imports. Experimental GPU path; no live GPU test."
             "CS2 4:3 projection and calibrated camera estimates, not actual game engine camera data. Experimental NGX runtime; not an official THE FINALS integration."
             "Windows x64 build, compiled shaders, Blackwell PTX assembly, presenter mode tests and CPU checks passed before packaging. Live GPU, scanout and latency require testing on the target PC."
           ) | Set-Content package/BUILD-VERIFICATION.txt
           Get-FileHash package/FG.exe | Out-String | Set-Content package/SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Native2-Finals-V15-RealOnlyFlat-Windows-x64
+          name: FG-Native2-Finals-V16-NativeWarpPrediction-Windows-x64
           path: package/
           if-no-files-found: error
