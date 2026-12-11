@@ -43,6 +43,10 @@ static com_ptr<ID3DBlob> compile(const char* entry,const char* profile){com_ptr<
 struct alignas(16) Config {UINT w,h,grid,hud;float factor,strength,pad[2];};
 struct Texture {com_ptr<ID3D11Texture2D> tex;com_ptr<ID3D11ShaderResourceView> srv;};
 int wmain(int argc,wchar_t** argv){
+ if(argc==2 && std::wstring(argv[1])==L"--self-test") {
+  try { compile("Flow","cs_5_0"); compile("VS","vs_5_0"); compile("PS","ps_5_0"); std::cout<<"HLSL compute, vertex and pixel shader compilation PASS\n"; return 0; }
+  catch(const winrt::hresult_error& e) { std::cerr<<winrt::to_string(e.message())<<"\n"; return 1; }
+ }
  std::ofstream log("FG-League-Stats.csv",std::ios::trunc);
  log<<"seconds,capture_fps,present_submit_fps,prediction_submits,average_capture_age_ms,enabled,hud\n";
  try{
@@ -62,7 +66,7 @@ int wmain(int argc,wchar_t** argv){
   auto sz=item.Size();if(sz.Width<=0||sz.Height<=0)throw std::runtime_error("Invalid capture size.");UINT width=sz.Width,height=sz.Height;
   RECT rect=bounds(game);if(rect.right-rect.left!=int(width)||rect.bottom-rect.top!=int(height))throw std::runtime_error("Use borderless mode; captured size must equal game client size.");
   auto pool=Direct3D11CaptureFramePool::CreateFreeThreaded(rtdev,DirectXPixelFormat::B8G8R8A8UIntNormalized,2,sz);auto session=pool.CreateCaptureSession(item);session.IsCursorCaptureEnabled(false);
-  WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"FGLeagueV1";wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);if(!RegisterClassW(&wc))throw std::runtime_error("Window class registration failed.");
+  WNDCLASSW wc{};wc.lpfnWndProc=wndproc;wc.hInstance=GetModuleHandleW(nullptr);wc.lpszClassName=L"FGLeagueV1";wc.hCursor=LoadCursorW(nullptr,MAKEINTRESOURCEW(32512));if(!RegisterClassW(&wc))throw std::runtime_error("Window class registration failed.");
   DWORD ex=WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE|WS_EX_TOPMOST;if(!preview)ex|=WS_EX_LAYERED|WS_EX_TRANSPARENT;
   HWND win=CreateWindowExW(ex,wc.lpszClassName,L"FG League",WS_POPUP,preview?rect.left+30:rect.left,preview?rect.top+30:rect.top,preview?int(width/2):int(width),preview?int(height/2):int(height),nullptr,nullptr,wc.hInstance,nullptr);if(!win)throw std::runtime_error("Presenter window creation failed.");
   if(!preview && !SetLayeredWindowAttributes(win,0,255,LWA_ALPHA))throw std::runtime_error("Click-through window setup failed.");

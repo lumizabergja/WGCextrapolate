@@ -9,9 +9,11 @@ if not defined VCToolsInstallDir (
   call "%VS%\VC\Auxiliary\Build\vcvars64.bat"
   if errorlevel 1 exit /b 1
 )
-cl /nologo /std:c++20 /EHsc /O2 /MT /DNDEBUG /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" main.cpp /Fe:FG-League.exe /link d3d11.lib dxgi.lib d3dcompiler.lib dcomp.lib dwmapi.lib windowsapp.lib user32.lib ole32.lib
+cl /nologo /std:c++20 /EHsc /O2 /MT /DNDEBUG /DUNICODE /D_UNICODE /I"%WindowsSdkDir%Include\%WindowsSDKVersion%cppwinrt" main.cpp /Fe:FG-League.exe /link d3d11.lib dxgi.lib d3dcompiler.lib dcomp.lib dwmapi.lib windowsapp.lib user32.lib ole32.lib
 if errorlevel 1 exit /b 1
 cl /nologo /std:c++20 /EHsc /O2 /MT /UNDEBUG policy_test.cpp /Fe:PolicyTest.exe
 if errorlevel 1 exit /b 1
 PolicyTest.exe
+if errorlevel 1 exit /b 1
+FG-League.exe --self-test
 if errorlevel 1 exit /b 1
