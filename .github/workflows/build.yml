@@ -1,7 +1,7 @@
-name: FG Global V12
+name: FG Global V13
 on:
   push:
-    branches: [fg-global-v12]
+    branches: [fg-global-v13-reflex]
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,6 +10,11 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/nvapi
+          ref: 51e5aae4bc40c3ccd3fb7d4dfd94256e7bfc496e
+          path: nvapi
       - uses: ilammy/msvc-dev-cmd@v1
       - name: Install NVIDIA compiler and headers
         shell: pwsh
@@ -30,7 +35,7 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Global-V12-Windows-x64
+          name: FG-Global-V13-Windows-x64
           path: |
             FG.exe
             README.md

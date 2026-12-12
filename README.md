@@ -1,4 +1,8 @@
-# FG Global V12 | Windows x64
+# FG Global V13 | Windows x64
+
+## Native Reflex + Boost (always on)
+
+Official NVIDIA NVAPI SDK linked into FG. On Start, FG requests low latency and Boost on its own DX11 device with no NVAPI FPS cap. One Sleep call is made per admitted output frame before choosing or producing the output; cancelled predictions reuse admission. Markers describe FG preparation, draw and Present, not game input or simulation. Marker optimization disabled because the game timeline is unavailable. No UI toggle. Initialization, SetSleepMode or Sleep failures stop FG explicitly; marker failures are logged. Reflex-Status.txt records driver status and sleep duration on Stop. Driver overrides can prevent effective low-latency mode. Boost request is not a clock measurement. Reflex does not control the captured game. Driver sleep may affect pacing; compare to V12. Source builds require the pinned official NVAPI SDK in nvapi/ or NVAPI_PATH. CI cannot verify live Reflex.
 
 ## Run
 

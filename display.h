@@ -66,6 +66,7 @@ ComPtr<ID3DBlob> compile(const char* name,const char* model){
 struct Display {
     ComPtr<ID3D11Device> dev;
     ComPtr<ID3D11DeviceContext> dc;
+    Reflex reflex;
     ComPtr<IDXGIFactory2> factory;
     ComPtr<IDXGISwapChain2> swap;
     ComPtr<ID3D11RenderTargetView> target;
@@ -140,16 +141,24 @@ struct Display {
         dc->VSSetShader(vs.Get(),nullptr,0);
         dc->PSSetShader(ps.Get(),nullptr,0);
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        reflex.start(dev.Get());
     }
     void present(Buffer& b,bool generated,double* submit=nullptr){
+        reflex.mark(SIMULATION_END);
+        reflex.mark(RENDERSUBMIT_START);
         dc->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
         dc->PSSetConstantBuffers(0,1,constants[generated].GetAddressOf());
         dc->PSSetShaderResources(0,1,b.view.GetAddressOf());
         dc->Draw(3,0);
         ID3D11ShaderResourceView* empty=nullptr;
         dc->PSSetShaderResources(0,1,&empty);
+        reflex.mark(RENDERSUBMIT_END);
+        reflex.mark(PRESENT_START);
         if(submit)*submit=clockSec();
-        hr(swap->Present(0,flags));
+        auto result=swap->Present(0,flags);
+        reflex.mark(PRESENT_END);
+        hr(result);
+        reflex.afterPresent();
     }
     ~Display(){
         if(dc) dc->ClearState();

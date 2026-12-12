@@ -30,6 +30,7 @@ void check(CUresult r){
 #include <cwchar>
 
 double clockSec();
+#include "reflex.h"
 #include "display.h"
 
 double clockSec(){
@@ -154,6 +155,9 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 return false;
             }
             if(rc!=WAIT_OBJECT_0)throw std::runtime_error("DXGI wait failed");
+            // Cancelled predictions retain their admission; never sleep twice.
+            if(stop)return false;
+            display.reflex.begin();
             admitted=true;
             return true;
         };
@@ -404,7 +408,7 @@ void toggle(HWND ui){
     readyToShow=false;
     stop=false;
     failure.clear();
-    runSettings=L"FG Global V12 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
+    runSettings=L"FG Global V13 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
         L" | HUD "+(IsDlgButtonChecked(ui,18)==BST_CHECKED?L"on":L"off")+
         L" | Local "+((mode<=2&&IsDlgButtonChecked(ui,14)==BST_CHECKED)?L"on":L"off");
     if(mode==5)runSettings+=L" | HFOV "+std::to_wstring(fov);
@@ -559,7 +563,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V12",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V13",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,462,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
