@@ -2,11 +2,12 @@
 #include "ptx.h"
 struct Global {
     CUmodule module{};
-    CUfunction gray{},score{},choose{},warp{};
+    CUfunction gray{},score{},choose{},warp{},classify{},feather{};
     CUstream stream{},remap{};
     CUevent mapped{};
-    CUdeviceptr planes[3]{},cost{},shift{};
+    CUdeviceptr planes[3]{},cost{},shift{},history{},mask{};
     int w{},h{},stride{},valid{},local{};
+    bool protect=true;
     int profile=1;
     float fx=0,fy=0;
     void init(const Capture& src,int mode,int fov){
@@ -24,6 +25,12 @@ struct Global {
         check(cuModuleGetFunction(&score,module,"score"));
         check(cuModuleGetFunction(&choose,module,"choose"));
         check(cuModuleGetFunction(&warp,module,"predict"));
+        if(protect){
+            check(cuModuleGetFunction(&classify,module,"classify"));
+            check(cuModuleGetFunction(&feather,module,"feather"));
+            check(cuMemAlloc(&history,size_t(w)*h));
+            check(cuMemAlloc(&mask,size_t(w)*h));
+        }
         for(auto& p:planes) check(cuMemAlloc(&p,size_t(w)*h));
         check(cuMemAlloc(&cost,4225*sizeof(int)));
         check(cuMemAlloc(&shift,5*sizeof(int)));
@@ -39,11 +46,18 @@ struct Global {
         check(cuLaunchKernel(score,4225,1,1,256,1,1,0,stream,args,nullptr));
         void* pick[]={&cost,&shift};
         check(cuLaunchKernel(choose,1,1,1,256,1,1,0,stream,pick,nullptr));
+        if(protect){
+            int reset=valid==0;
+            void* classifyArgs[]={&planes[0],&planes[1],&history,&w,&h,&shift,&fx,&fy,&reset};
+            launch(classify,classifyArgs);
+            void* featherArgs[]={&history,&mask,&w,&h};
+            launch(feather,featherArgs);
+        }
         valid=std::min(2,valid+1);
     }
-    void generate(CUdeviceptr color,CUdeviceptr dest,float fraction,int mx,int my){
+    void generate(CUdeviceptr color,CUdeviceptr dest,float fraction){
         int use=local&&valid>=2&&profile<=2;
-        void* args[]={&color,&stride,&dest,&w,&h,&fraction,&shift,&planes[0],&planes[1],&planes[2],&use,&mx,&my,&profile,&fx,&fy};
+        void* args[]={&color,&stride,&dest,&w,&h,&fraction,&shift,&planes[0],&planes[1],&planes[2],&use,&mask,&fx,&fy};
         launch(warp,args);
     }
     void launch(CUfunction fn,void** args){
@@ -53,6 +67,8 @@ struct Global {
         if(remap) cuStreamSynchronize(remap);
         if(stream) cuStreamSynchronize(stream);
         for(auto p:planes) if(p) cuMemFree(p);
+        if(mask)cuMemFree(mask);
+        if(history)cuMemFree(history);
         if(cost) cuMemFree(cost);
         if(shift) cuMemFree(shift);
         if(module) cuModuleUnload(module);

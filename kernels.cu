@@ -70,30 +70,61 @@ extern "C" __global__ void choose(const int* costs,int* shift){
     if(!i) selectShift(costs,ids[0],shift);
 }
 #endif
-__device__ bool hud(int x,int y,int w,int h,int profile=2){
-    if(profile==1)return false;
-    if(profile>=3){
-        int radius=max(5,h/90);
-        if(abs(x-w/2)<=radius&&abs(y-h/2)<=radius) return true;
-        if(profile==5) return false;
-        return (x<w/5&&y<h/3)||(y<h/10&&x>w/4&&x<3*w/4)||
-               (x>3*w/4&&y<h/4)||(y>h*9/10);
+// Compare a fixed screen sample to the one predicted by the camera.
+// Each thread owns its history byte. A second pass reads only completed history.
+extern "C" __global__ void classify(const Gray* cur,const Gray* prev,Gray* history,
+    int w,int h,const int* shift,float fx,float fy,int reset){
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w||y>=h)return;
+    int i=y*w+x;
+    int last=reset?0:history[i];
+    if(!shift[4]){history[i]=0;return;}
+    int fixedErr=abs(int(cur[i])-prev[i]);
+    if(!shift[0]&&!shift[1]){
+        history[i]=fixedErr<=5?last:max(0,last-96);
+        return;
     }
-    return (y>=h*78/100 && (x<w/5 || x>=w*4/5)) ||
-           (y>=h*85/100 && x>=w/4 && x<w*3/4) ||
-           (y<h/16 && x>=w*3/4);
+    float sx,sy;
+    sourceXY(float(x),float(y),w,h,float(shift[0]),float(shift[1]),fx,fy,sx,sy);
+    if(sx<0||sy<0||sx>w-1||sy>h-1){
+        history[i]=fixedErr<=4?last:0;
+        return;
+    }
+    int j=int(sy+.5f)*w+int(sx+.5f);
+    int movingErr=abs(int(cur[i])-prev[j]);
+    int advantage=movingErr-fixedErr;
+    if(fixedErr<=2&&advantage>=10) last=min(255,last+160);
+    else if(fixedErr<=10&&advantage>12)last=min(255,last+72);
+    else if(movingErr+3<fixedErr||fixedErr>18)last=0;
+    else last=max(0,last-18);
+    history[i]=Gray(last);
+}
+extern "C" __global__ void feather(const Gray* history,Gray* mask,int w,int h){
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w||y>=h)return;
+    int i=y*w+x;
+    int c=history[i],l=history[x?i-1:i],r=history[x+1<w?i+1:i];
+    int a=history[y?i-w:i],b=history[y+1<h?i+w:i];
+    int support=min(160,l)+min(160,r)+min(160,a)+min(160,b);
+    // A line of stable pixels locks immediately. Isolated matches need history.
+    int confidence=c>=224?255:min(255,max(0,c-68)+support*3/5);
+    if(c<48)confidence=support>=480?255:min(80,support/6);
+    mask[i]=Gray(confidence);
+}
+__device__ Gray restore(Gray predicted,Gray original,int keep){
+    return Gray((predicted*(255-keep)+original*keep+127)/255);
 }
 __device__ Gray mix4(int a,int b,int c,int d,float u,float v,float gain){
     float p=a+u*(b-a),q=c+u*(d-c);
     return (Gray)__float2int_rn(fminf(255.f,fmaxf(0.f,p+v*(q-p)+gain)));
 }
 extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,int w,int h,
-    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,int mx,int my,int profile,float fx,float fy){
+    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,const Gray* mask,float fx,float fy){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
     int i=y*w+x,dx=shift[0],dy=shift[1];
     uchar4 here=color[y*stride+x];
-    if(!shift[4]||hud(x,y,w,h,profile)||(abs(x-mx)<28&&abs(y-my)<28)||(!local&&!dx&&!dy)){
+    if(!shift[4]||(mask&&mask[i]==255)||(!local&&!dx&&!dy)){
         dst[i]=here;return;
     }
     float sx,sy;
@@ -101,7 +132,13 @@ extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,in
     sourceXY(float(x),float(y),w,h,t*dx,t*dy,fx,fy,sx,sy);
     if(sx<0||sy<0||sx>w-1||sy>h-1){dst[i]=here;return;}
     int l=int(sx),r=min(w-1,l+1),a=int(sy),b=min(h-1,a+1);
-    if(hud(l,a,w,h,profile)||hud(r,b,w,h,profile)||(abs(l-mx)<28&&abs(a-my)<28)){dst[i]=here;return;}
+    int keep=0;
+    if(mask){
+        // Suppress a second displaced copy of the overlay at the sampling site.
+        int source=mix4(mask[a*w+l],mask[a*w+r],mask[b*w+l],mask[b*w+r],sx-l,sy-a,0.f);
+        keep=max(int(mask[i]),source);
+        if(keep==255){dst[i]=here;return;}
+    }
     float gain=0;
     if(local){
         // Predict only consistent brightness changes at camera-aligned positions.
@@ -113,5 +150,7 @@ extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,in
     }
     uchar4 A=color[a*stride+l],B=color[a*stride+r],C=color[b*stride+l],D=color[b*stride+r];
     #define CHANNEL(k) mix4(A.k,B.k,C.k,D.k,sx-l,sy-a,gain)
-    dst[i]=make_uchar4(CHANNEL(x),CHANNEL(y),CHANNEL(z),255);
+    uchar4 value=make_uchar4(CHANNEL(x),CHANNEL(y),CHANNEL(z),255);
+    dst[i]=keep?make_uchar4(restore(value.x,here.x,keep),restore(value.y,here.y,keep),
+                            restore(value.z,here.z,keep),255):value;
 }

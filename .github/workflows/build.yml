@@ -1,7 +1,7 @@
-name: FG Global V6
+name: FG Global V7
 on:
   push:
-    branches: [fg-global-v6]
+    branches: [fg-global-v7]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Global-V6-Windows-x64
+          name: FG-Global-V7-Windows-x64
           path: |
             FG.exe
             README.md

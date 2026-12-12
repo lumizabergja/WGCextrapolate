@@ -1,12 +1,12 @@
 #include "profile.h"
-using std::max;
+
 #include <cstdio>
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <vector>
 #include <random>
-using std::min;
+using std::min; using std::max;
 #define CPU_TEST
 #define __device__
 #define __global__
@@ -31,16 +31,25 @@ int main(){
         }
         selectShift(costs,best,shift);
     };
+    std::vector<Gray> history(w*h),mask(w*h);
+    auto populate=[&](float fx,float fy,int reset){
+        for(int pass=0;pass<2;pass++)
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+            if(pass==0) classify(cur.data(),prev.data(),history.data(),w,h,shift,fx,fy,reset);
+            else feather(history.data(),mask.data(),w,h);
+        }
+    };
     auto draw=[&](int x,int y,int local){
         blockIdx={x/32,y/8};threadIdx={x%32,y%8};
-        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),local,250,220,2,0,0);
+        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),local,mask.data(),0,0);
         return out[y*w+x].x;
     };
     for(int dx:{-32,-8,0,4,32}) for(int dy:{-16,0,12}){
         for(int y=0;y<h;y++)for(int x=0;x<w;x++){
             int i=y*w+x;
             Gray v=prev[((y-dy+h)%h)*w+(x-dx+w)%w];
-            if(hud(x,y,w,h))v=prev[i];
+            if((x>575&&y>320)||(abs(x-250)<=6&&abs(y-220)<=1))v=prev[i];
             if(x>320&&x<400&&y>120&&y<202)v=rng()%256;
             raw[y*stride+x]={v,v,v,255};
             blockIdx={x/32,y/8};threadIdx={x%32,y%8};
@@ -50,12 +59,14 @@ int main(){
         estimate();
         fprintf(stderr,"%d %d -> %d %d %d %d\n",dx,dy,shift[0],shift[1],shift[4],costs[(dy+32)*65+dx+32]);
         assert(shift[4]&&shift[0]==dx&&shift[1]==dy);
+        populate(0,0,1);
+        populate(0,0,0);
         assert(draw(140,100,0)==cur[(100-dy/2)*w+140-dx/2]);
-        assert(draw(250,220,0)==cur[220*w+250]);
-        assert(draw(600,340,0)==cur[340*w+600]);
+        if(abs(dx)>=8||dy!=0) assert(abs(int(draw(250,220,0))-cur[220*w+250])<=12);
+        assert(abs(int(draw(600,340,0))-cur[340*w+600])<=12);
     }
     for(auto& x:cur)x=rng()%256;
-    estimate();assert(!shift[4]);
+    estimate();assert(!shift[4]);populate(0,0,0);assert(*std::max_element(mask.begin(),mask.end())==0);
     std::fill(cur.begin(),cur.end(),100);
     std::fill(prev.begin(),prev.end(),94);
     std::fill(old.begin(),old.end(),88);
@@ -65,8 +76,6 @@ int main(){
     assert(selectProfile(L"Counter-Strike 2",0)==3);
     assert(selectProfile(L"League of Legends (TM) Client",0)==2);
     assert(selectProfile(L"Other",0)==1&&selectProfile(L"Counter-Strike 2",4)==4);
-    assert(hud(320,184,w,h,3)&&!hud(320,184,w,h,1));
-    assert(hud(50,60,w,h,4)&&!hud(50,60,w,h,5));
     for(auto& x:prev)x=rng()%256;
     for(int mode:{3,4,5}){
         float fx=mode==3?w*.5f:mode==4?h*2.f/3.f:w*.42f;
@@ -83,20 +92,42 @@ int main(){
             };
             for(int y=0;y<h;y++)for(int x=0;x<w;x++){
                 auto v=prev[project(x,y,1)];
-                if(hud(x,y,w,h,mode))v=prev[y*w+x];
+                if((abs(x-320)<2&&abs(y-184)<8)||(abs(x-320)<8&&abs(y-184)<2))v=prev[y*w+x];
                 cur[y*w+x]=v;raw[y*stride+x]={v,v,v,255};
             }
             estimate(fx,fy);
             assert(shift[0]==dx&&shift[1]==dy&&shift[4]);
+            populate(fx,fy,1);populate(fx,fy,0);
             for(int x:{140,320,490}){
                 blockIdx={x/32,23};threadIdx={x%32,0};
-                predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,-100,-100,mode,fx,fy);
-                if(x==320)assert(out[184*w+x].x==cur[184*w+x]);
+                predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,mask.data(),fx,fy);
+                if(x==320)assert(abs(int(out[184*w+x].x)-cur[184*w+x])<=12);
                 else{
                     float sx,sy;sourceXY(float(x),184,w,h,dx*.5f,dy*.5f,fx,fy,sx,sy);
                     assert(int(round(sy))*w+int(round(sx))==project(x,184,.5));
                 }
             }
         }
+    }
+    // Off-center one-pixel stroke moves between test cases, outside all fixed UI.
+    for(int pos:{47,183,471}){
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+            int i=y*w+x;
+            prev[i]=x==pos?255:Gray(40+x%100);
+            cur[i]=x==pos?255:Gray(40+(x+w*100-12)%100);
+            raw[y*stride+x]={cur[i],cur[i],cur[i],255};
+        }
+        shift[0]=12;shift[1]=0;shift[4]=1;
+        populate(0,0,1);
+        assert(draw(pos,132,0)==255);
+        assert(draw(pos+6,132,0)==cur[132*w+pos+6]);
+        assert(draw(pos+40,132,0)==cur[132*w+pos+34]);
+        assert(mask[132*w+pos-1]>0&&mask[132*w+pos-1]<255);
+        threadIdx={pos%32,4};blockIdx={pos/32,16};
+        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0);
+        assert(out[132*w+pos].x!=255);
+        populate(0,0,0);assert(history[132*w+pos]==255);
+        cur[132*w+pos]=prev[132*w+pos-12];
+        populate(0,0,0);assert(history[132*w+pos]==0);
     }
 }

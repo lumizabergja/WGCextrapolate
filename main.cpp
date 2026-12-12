@@ -85,13 +85,13 @@ std::atomic<bool> stop{},readyToShow{};
 std::atomic<int> realRate{},generatedRate{},submitUs{};
 std::string failure;
 constexpr UINT finished=WM_APP+1;
-void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov){
+void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,bool protect){
     try{
         Capture cap;
         cap.open(pid);
         Display display;
         display.init(cap);
-        Global flow; flow.local=local;
+        Global flow; flow.local=local; flow.protect=protect;
         flow.init(cap,mode,fov);
         display.attach(overlay,cap);
         Pump pump(cap);
@@ -171,14 +171,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov){
                 if(pump.mailbox.load()&4) continue;
                 amount=pace.fraction(clockSec());
                 if(!amount) continue;
-                POINT pt{};
-                RECT box{};
-                int mx=-100,my=-100;
-                if(mode<=2&&GetCursorPos(&pt)&&GetWindowRect(overlay,&box)&&box.right>box.left&&box.bottom>box.top){
-                    mx=(pt.x-box.left)*flow.w/(box.right-box.left);
-                    my=(pt.y-box.top)*flow.h/(box.bottom-box.top);
-                }
-                flow.generate(cap.color[current],dest,amount,mx,my);
+                flow.generate(cap.color[current],dest,amount);
                 dst.release(flow.stream);
                 // Keep DXGI admission when replacing a prediction before Present.
                 if(pump.mailbox.load()&4) continue;
@@ -272,7 +265,8 @@ void toggle(HWND ui){
     EnableWindow(GetDlgItem(ui,14),FALSE);
     EnableWindow(GetDlgItem(ui,15),FALSE);
     EnableWindow(GetDlgItem(ui,16),FALSE);
-    render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED,mode,fov);
+    EnableWindow(GetDlgItem(ui,18),FALSE);
+    render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED,mode,fov,IsDlgButtonChecked(ui,18)==BST_CHECKED);
 }
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     switch(m){
@@ -291,6 +285,8 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"BUTTON",L"Local brightness prediction (experimental)",BS_AUTOCHECKBOX,16,188,390,22,14);
         stats=add(L"STATIC",L"Ready",0,16,131,390,24,0);
         add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,159,370,22,0);
+        add(L"BUTTON",L"Automatic HUD protection",BS_AUTOCHECKBOX,16,294,390,22,18);
+        CheckDlgButton(w,18,BST_CHECKED);
         HWND profiles=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,225,245,240,15);
         for(auto item:modes) SendMessageW(profiles,CB_ADDSTRING,0,(LPARAM)item);
         SendMessageW(profiles,CB_SETCURSEL,0,0);
@@ -316,6 +312,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         KillTimer(w,1);
         render.join();
         DestroyWindow(overlay);
+        EnableWindow(GetDlgItem(w,18),TRUE);
         EnableWindow(GetDlgItem(w,15),TRUE);
         updateMode(w);
         EnableWindow(picker,TRUE);
@@ -350,8 +347,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V6",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,341,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V7",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,374,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;
