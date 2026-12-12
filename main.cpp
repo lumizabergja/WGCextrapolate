@@ -226,7 +226,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
                 if((pump.mailbox.load()&4) && !direct) continue;
                 display.present(dst,true);
                 if(opt.mouse){
-                    if(direct && now-mouse.lastDraw>2*pace.step && now<pace.deadline)
+                    if(direct && mouse.lastDraw<0 && now<pace.deadline)
                         pace.deadline=now;
                     mouse.sent(live,now,lead>0 && (live.x!=base.x || live.y!=base.y));
                 }

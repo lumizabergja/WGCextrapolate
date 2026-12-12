@@ -1,3 +1,4 @@
+#include <cstdio>
 #include "camera.h"
 #include "pacing.h"
 #include <cassert>
@@ -74,4 +75,33 @@ int main(){
     assert(m.pending({}));
     m.sent({},2.11,false);
     assert(!m.pending({}));
+    // Continuous 1000 Hz input with real frames and with a frozen capture.
+
+for(int hz:{60,64,100,120,160,0}){
+ Pacing p(320);p.deadline=1+p.step;MouseClock m;
+ int last=0,real=0,draws=0,noFlow=0;
+ double first=0;
+ for(int i=1;i<=100000;i++){
+   double t=1+i*.00001;
+   int frame=i*hz/100000;
+   bool fresh=frame>last;
+   Counts live{unsigned(i/100),0};
+   bool input=m.pending(live);
+   double wake=p.wakeTime(fresh);
+   if(input&&!fresh)wake=std::min(wake,m.due(p.deadline,p.step));
+   if(t<wake)continue;
+   if(fresh){
+     p.accept(t);last=frame;m.shown=live;m.settle=false;real++;
+   }else{
+     if(!input&&!p.fraction(t))continue;
+     if(!p.fraction(t))++noFlow;
+     if(!first)first=t;
+     if(input && m.lastDraw<0 && t<p.deadline)p.deadline=t;
+     m.sent(live,t,false);draws++;
+   }
+   p.advance(t,fresh);
+ }
+ printf("%d Hz source, %d real, %d generated (%d without flow), first %.3f ms\n",hz,real,draws,noFlow,(first-1)*1000);
+ assert(first<1.002 && draws+real>=318 && draws+real<=322);
+}
 }
