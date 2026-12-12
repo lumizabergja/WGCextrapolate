@@ -23,6 +23,7 @@ void check(CUresult r){
 }
 #include "capture.h"
 #include "flow.h"
+#include "profile.h"
 #include "display.h"
 
 double clockSec(){
@@ -84,14 +85,14 @@ std::atomic<bool> stop{},readyToShow{};
 std::atomic<int> realRate{},generatedRate{},submitUs{};
 std::string failure;
 constexpr UINT finished=WM_APP+1;
-void run(HWND ui,HWND overlay,DWORD pid,int target,bool local){
+void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov){
     try{
         Capture cap;
         cap.open(pid);
         Display display;
         display.init(cap);
         Global flow; flow.local=local;
-        flow.init(cap);
+        flow.init(cap,mode,fov);
         display.attach(overlay,cap);
         Pump pump(cap);
         Pacing pace(target);
@@ -173,7 +174,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local){
                 POINT pt{};
                 RECT box{};
                 int mx=-100,my=-100;
-                if(GetCursorPos(&pt)&&GetWindowRect(overlay,&box)&&box.right>box.left&&box.bottom>box.top){
+                if(mode<=2&&GetCursorPos(&pt)&&GetWindowRect(overlay,&box)&&box.right>box.left&&box.bottom>box.top){
                     mx=(pt.x-box.left)*flow.w/(box.right-box.left);
                     my=(pt.y-box.top)*flow.h/(box.bottom-box.top);
                 }
@@ -194,6 +195,20 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local){
 HWND picker,fps,button,stats,overlay,game;
 std::thread render;
 bool closing=false;
+const wchar_t* modes[]={L"Auto by window title",L"General / 2D scrolling",L"League of Legends / top-down",L"CS2 / 4:3 stretched",L"CS2 / native widescreen",L"3D / custom horizontal FOV"};
+int activeMode(HWND ui){
+    auto i=SendMessageW(picker,CB_GETCURSEL,0,0);
+    wchar_t title[256]{};
+    if(i!=CB_ERR)GetWindowTextW((HWND)SendMessageW(picker,CB_GETITEMDATA,i,0),title,256);
+    return selectProfile(title,int(SendDlgItemMessageW(ui,15,CB_GETCURSEL,0,0)));
+}
+void updateMode(HWND ui){
+    int m=activeMode(ui);
+    EnableWindow(GetDlgItem(ui,14),m<=2);
+    EnableWindow(GetDlgItem(ui,16),m==5);
+    std::wstring label=std::wstring(L"Active profile: ")+modes[m];
+    SetDlgItemTextW(ui,17,label.c_str());
+}
 void refresh(){
     SendMessageW(picker,CB_RESETCONTENT,0,0);
     EnumWindows([](HWND w,LPARAM)->BOOL{
@@ -222,6 +237,12 @@ void follow(){
 void toggle(HWND ui){
     if(render.joinable()){stop=true;return;}
     auto i=SendMessageW(picker,CB_GETCURSEL,0,0);
+    if(i==CB_ERR){MessageBoxW(ui,L"Select a game window.",L"FG",MB_OK);return;}
+    int mode=activeMode(ui);
+    int fov=GetDlgItemInt(ui,16,nullptr,FALSE);
+    if(mode==5&&(fov<50||fov>130)){
+        MessageBoxW(ui,L"Enter a horizontal FOV from 50 to 130 degrees.",L"FG",MB_OK);return;
+    }
     game=(HWND)SendMessageW(picker,CB_GETITEMDATA,i,0);
     DWORD pid=0;
     GetWindowThreadProcessId(game,&pid);
@@ -249,7 +270,9 @@ void toggle(HWND ui){
     SetForegroundWindow(game);
     SetTimer(ui,1,100,nullptr);
     EnableWindow(GetDlgItem(ui,14),FALSE);
-    render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED);
+    EnableWindow(GetDlgItem(ui,15),FALSE);
+    EnableWindow(GetDlgItem(ui,16),FALSE);
+    render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED,mode,fov);
 }
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     switch(m){
@@ -268,10 +291,18 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"BUTTON",L"Local brightness prediction (experimental)",BS_AUTOCHECKBOX,16,188,390,22,14);
         stats=add(L"STATIC",L"Ready",0,16,131,390,24,0);
         add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,159,370,22,0);
+        HWND profiles=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,225,245,240,15);
+        for(auto item:modes) SendMessageW(profiles,CB_ADDSTRING,0,(LPARAM)item);
+        SendMessageW(profiles,CB_SETCURSEL,0,0);
+        add(L"STATIC",L"Horiz. FOV",0,270,229,77,20,0);
+        add(L"EDIT",L"90",ES_NUMBER|WS_BORDER|ES_CENTER,349,225,52,24,16);
+        add(L"STATIC",L"",0,16,263,390,24,17);
         refresh();
+        updateMode(w);
         return 0;}
     case WM_COMMAND:
-        if(LOWORD(a)==12) refresh();
+        if(LOWORD(a)==12){refresh();updateMode(w);}
+        if((LOWORD(a)==10||LOWORD(a)==15)&&HIWORD(a)==CBN_SELCHANGE)updateMode(w);
         if(LOWORD(a)==13) toggle(w);
         return 0;
     case WM_HOTKEY: toggle(w);return 0;
@@ -285,7 +316,8 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         KillTimer(w,1);
         render.join();
         DestroyWindow(overlay);
-        EnableWindow(GetDlgItem(w,14),TRUE);
+        EnableWindow(GetDlgItem(w,15),TRUE);
+        updateMode(w);
         EnableWindow(picker,TRUE);
         EnableWindow(fps,TRUE);
         EnableWindow(GetDlgItem(w,12),TRUE);
@@ -318,8 +350,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  League V5 Global",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,265,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V6",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,341,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;

@@ -1,7 +1,7 @@
-name: FG League V5
+name: FG Global V6
 on:
   push:
-    branches: [fg-league-cuda4-v5]
+    branches: [fg-global-v6]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-League-CUDA4-V5-Windows-x64
+          name: FG-Global-V6-Windows-x64
           path: |
             FG.exe
             README.md

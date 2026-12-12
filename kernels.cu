@@ -1,4 +1,18 @@
-// Single screen translation. Positive x means the world moved right.
+// A single global camera model, fit to the two most recent images.
+// 1 translation, 2 League, 3 CS2 stretched, 4 CS2 native, 5 custom perspective.
+__device__ void sourceXY(float x,float y,int w,int h,float dx,float dy,float fx,float fy,float& sx,float& sy){
+    if(fx<=0){sx=x-dx;sy=y-dy;return;}
+    const float cx=(w-1)*.5f,cy=(h-1)*.5f;
+    float u=(x-cx)/fx,v=(y-cy)/fy;
+    // Rotate the view ray by pitch then yaw. dx and dy are central offsets.
+    float tx=dx/fx,ty=dy/fy;
+    float cp=1.f/sqrtf(1.f+ty*ty),cyaw=1.f/sqrtf(1.f+tx*tx);
+    float z=(1.f+v*ty)*cp;
+    float depth=z+u*tx;
+    if(depth<.1f){sx=sy=-1.f;return;}
+    sx=cx+fx*(u-z*tx)/depth;
+    sy=cy+fy*(v-ty)*cp/(cyaw*depth);
+}
 using Gray=unsigned char;
 extern "C" __global__ void luminance(const uchar4* color,int stride,Gray* plane,int w,int h){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
@@ -7,18 +21,21 @@ extern "C" __global__ void luminance(const uchar4* color,int stride,Gray* plane,
         plane[y*w+x]=(29*p.x+150*p.y+77*p.z+128)>>8;
     }
 }
-__device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int id){
+__device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int id,float fx=0,float fy=0){
     int x=w/8+((n%32)*3*w)/128+(n*13%7);
     int y=h/8+((n/32)*5*h)/128+(n*17%11);
     int i=y*w+x;
-    int delta=int(cur[i])-prev[i-(id%65-32)-(id/65-32)*w];
+    float sx,sy;
+    sourceXY(float(x),float(y),w,h,float(id%65-32),float(id/65-32),fx,fy,sx,sy);
+    if(sx<0||sy<0||sx>w-1||sy>h-1) return 32;
+    int delta=int(cur[i])-prev[int(sy+.5f)*w+int(sx+.5f)];
     return min(32,delta<0?-delta:delta);
 }
 #ifndef CPU_TEST
-extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost){
+extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy){
     __shared__ int sums[256];
     int i=threadIdx.x,id=blockIdx.x;
-    sums[i]=sampleCost(prev,cur,w,h,i,id)+sampleCost(prev,cur,w,h,i+256,id);
+    sums[i]=sampleCost(prev,cur,w,h,i,id,fx,fy)+sampleCost(prev,cur,w,h,i+256,id,fx,fy);
     __syncthreads();
     for(int n=128;n;n>>=1){
         if(i<n) sums[i]+=sums[i+n];
@@ -53,7 +70,15 @@ extern "C" __global__ void choose(const int* costs,int* shift){
     if(!i) selectShift(costs,ids[0],shift);
 }
 #endif
-__device__ bool hud(int x,int y,int w,int h){
+__device__ bool hud(int x,int y,int w,int h,int profile=2){
+    if(profile==1)return false;
+    if(profile>=3){
+        int radius=max(5,h/90);
+        if(abs(x-w/2)<=radius&&abs(y-h/2)<=radius) return true;
+        if(profile==5) return false;
+        return (x<w/5&&y<h/3)||(y<h/10&&x>w/4&&x<3*w/4)||
+               (x>3*w/4&&y<h/4)||(y>h*9/10);
+    }
     return (y>=h*78/100 && (x<w/5 || x>=w*4/5)) ||
            (y>=h*85/100 && x>=w/4 && x<w*3/4) ||
            (y<h/16 && x>=w*3/4);
@@ -63,18 +88,20 @@ __device__ Gray mix4(int a,int b,int c,int d,float u,float v,float gain){
     return (Gray)__float2int_rn(fminf(255.f,fmaxf(0.f,p+v*(q-p)+gain)));
 }
 extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,int w,int h,
-    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,int mx,int my){
+    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,int mx,int my,int profile,float fx,float fy){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
     int i=y*w+x,dx=shift[0],dy=shift[1];
     uchar4 here=color[y*stride+x];
-    if(!shift[4]||hud(x,y,w,h)||(abs(x-mx)<28&&abs(y-my)<28)||(!local&&!dx&&!dy)){
+    if(!shift[4]||hud(x,y,w,h,profile)||(abs(x-mx)<28&&abs(y-my)<28)||(!local&&!dx&&!dy)){
         dst[i]=here;return;
     }
-    float sx=x-t*dx,sy=y-t*dy;
+    float sx,sy;
+    if(fx>0)t=fminf(t,1.f);
+    sourceXY(float(x),float(y),w,h,t*dx,t*dy,fx,fy,sx,sy);
     if(sx<0||sy<0||sx>w-1||sy>h-1){dst[i]=here;return;}
     int l=int(sx),r=min(w-1,l+1),a=int(sy),b=min(h-1,a+1);
-    if(hud(l,a,w,h)||hud(r,b,w,h)||(abs(l-mx)<28&&abs(a-my)<28)){dst[i]=here;return;}
+    if(hud(l,a,w,h,profile)||hud(r,b,w,h,profile)||(abs(l-mx)<28&&abs(a-my)<28)){dst[i]=here;return;}
     float gain=0;
     if(local){
         // Predict only consistent brightness changes at camera-aligned positions.
