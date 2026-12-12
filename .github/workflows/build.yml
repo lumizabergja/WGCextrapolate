@@ -1,7 +1,7 @@
-name: FG Global V10
+name: FG Global V11
 on:
   push:
-    branches: [fg-global-v10]
+    branches: [fg-global-v11]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Global-V10-Windows-x64
+          name: FG-Global-V11-Windows-x64
           path: |
             FG.exe
             README.md
@@ -39,4 +39,5 @@ jobs:
             kernels.cu
             build.cmd
             Check-GPU.cmd
+            Pacing-Simulation.csv
             !ptx.h

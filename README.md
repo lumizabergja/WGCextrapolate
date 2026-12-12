@@ -1,4 +1,4 @@
-# FG Global V10 | Windows x64
+# FG Global V11 | Windows x64
 
 ## Run
 
@@ -9,10 +9,18 @@
    If the capture driver is waiting for a paused game, resume rendering
    so its current call can finish.
 
-For 320 Hz, start with a stable 160 game FPS and a 320 FPS target. Leave
-automatic HUD protection enabled and experimental local brightness off.
-Use a practice session to compare with V9. Game FPS is set in the game.
-The target controls prediction pacing. Real frames can exceed the target.
+For a 320 Hz monitor, leave Dynamic target FPS at **320**. The app follows
+the captured game rate automatically, including changes between 25 and
+320 FPS. Leave automatic HUD protection on and local brightness off to
+start. No fixed game FPS cap or multiplier is required. Choose your game
+FPS separately. Higher sustainable real FPS gives the app fresher input.
+
+The target applies to real and generated frames combined. Each new real
+capture takes priority. Real frames can exceed a lower output target.
+For example, steady 25 FPS with a 320 target needs 295 predictions per
+second after warm-up. At 319 it needs one and at 320 it needs none. Those
+are scheduling goals. GPU load, capture timing and Windows presentation
+can reduce what reaches the screen.
 
 Requires the NVIDIA driver, NvFBC64.dll, nvcuda.dll and working NvFBC PID
 capture. Protected or unavailable capture stops. The app is external and
@@ -50,15 +58,17 @@ at or below which 95% of the samples fell. Each series retains its latest
 * Grab to Present measures CPU time from the capture thread's timestamp
   just after the grab to just before the real frame's Present call.
   Through Present extends that measurement until the call returns.
-  V9's Grab to submit mean ended before drawing and is not directly comparable.
 * CUDA analysis times preparation, camera estimation and optional HUD work.
-  CUDA prediction measures the warp of a submitted synthetic frame. CUDA
-  event intervals may include scheduling delays. These are separate stages
-  and do not add up to end-to-end latency.
+  It excludes images prepared only as a reference. CUDA prediction measures
+  the warp of a submitted synthetic frame. The copied report also includes
+  the p95 GPU time of dropped predictions collected before stopping. CUDA
+  events may include scheduling delays. These values measure separate stages.
 * Gaps guarded counts real-frame intervals where a scheduled prediction
   was held near the estimated next capture. Drops counts launched predictions
   abandoned before presentation. Analysis skipped counts real images for
-  which preparation was omitted to avoid backlog. Those counts are cumulative.
+  which preparation was omitted to avoid backlog or excess work. Reference
+  only counts images retained without a motion search when the game already
+  fills the target. These counts are cumulative.
 * Real and generated FPS count submissions in the latest reporting interval.
   They cannot confirm what reached the monitor. None of the timings measure
   the game's input processing, capture duration, screen scanout or network.
@@ -69,29 +79,45 @@ Check-GPU.cmd runs an optional CUDA-only check on CUDA device 0. It uses a
 HUD sample, then displays GPU timings. It does not open the capture driver.
 It cannot confirm live game performance or compatibility.
 
-## Changes since V9
+## How V11 adapts
 
-* A separate priority stream releases real captures for presentation.
-  Luma conversion, downsampling and estimation now follow the real draw.
-  The work stream fences a slot before returning it to capture.
-* The predictor can discard an unfinished output while it is still mapped.
-  The next real capture does not need to wait for the discarded prediction's
-  output buffer. CUDA priorities cannot interrupt work already executing.
-  The driver, interop and swap chain can still introduce waits.
-* The scheduler uses a seven-interval median, recent jitter and observed
-  GPU and host work to position predictions away from expected real grabs.
-  When a game frame is late it can resume after a short guard window.
-  If captures outrun the target or analysis is busy, V10 can skip work and
-  rebuild history. A steady pair is required before predictions resume.
-* Luma and 4x4 box averages share one kernel. HUD classification and
-  edge smoothing share another, using separate old and new histories.
-  The 289 coarse and 99 full-resolution candidates, camera projection,
-  sampling and automatic HUD rules remain those of V9.
+* For each capture the scheduler estimates the next arrival from recent
+  gaps, discarding the shortest and longest once it has seven. It checks
+  for sudden changes and ramps. Warping uses the actual pair interval.
+* It spreads predictions over the estimated gap and carries fractional
+  slots into future gaps. A real capture can interrupt a prediction.
+  The guard around expected arrivals adapts to timing variation, host
+  overhead and GPU time, including work discarded before presentation.
+* At the output target, the app can retain the latest luma reference and
+  skip camera search and HUD work. At higher rates or under a backlog it
+  can skip analysis and rebuild from a fresh pair.
+* V10's native-resolution presentation, global camera estimator, sampling,
+  profile choices and automatic HUD protection are unchanged.
+
+## Reading Pacing-Simulation.csv
+
+The Windows build runs a deterministic CPU test of every integer input and
+target pair from 25 through 320. It also checks changes between all rates,
+ramps, pauses, and a 4 ms prediction cost under load. The CSV gives the
+extra tests for the 320 target, one row for each nominal game rate.
+
+* Steady columns cover 10 seconds after one second of warm-up. Gaps are
+  between simulated submissions, including real frames, in microseconds.
+* Jitter columns use 60 times the nominal game rate in capture intervals.
+  Each interval has a random offset between -1.5 and +1.5 ms, seed 1937.
+  Within 400 us counts predictions submitted less than 0.4 ms before
+  the next capture. Cancelled counts predictions abandoned before display.
+* The CSV simulation assumes a 0.20 ms prediction cost, timely wake-ups,
+  immediate access to the swap chain and no capture loss. It cannot
+  measure your GPU, game performance, image quality or input latency.
 
 ## Limits
 
-The predictor estimates one camera motion from real frames. New input must
-first appear in capture. Independent motion, newly exposed areas, parallax
+At 25 real FPS, new frames arrive about 40 ms apart. The predictor estimates
+one camera motion from real frames. New input must first appear in capture.
+A sudden FPS drop may leave an unfilled gap until the slower cadence is
+observed. Predictions stop at the earlier of 50 ms or 1.5 times the last
+real interval. Independent motion, newly exposed areas, parallax
 and game events cannot be recovered. Search spans +/-32 pixels on each
 axis. Rejected estimates and static scenes can yield duplicates. Automatic
 protection compares screen and camera alignment. Moving cursors, translucent

@@ -72,9 +72,9 @@ inline int checkGpu(){
         runCase(report,1920,1080,2);
         runCase(report,1280,960,3);
         report<<L"CUDA kernel intervals only. Capture, display and input delay are excluded.";
-        MessageBoxW(nullptr,report.str().c_str(),L"FG V10 GPU check",MB_OK|MB_ICONINFORMATION);
+        MessageBoxW(nullptr,report.str().c_str(),L"FG V11 GPU check",MB_OK|MB_ICONINFORMATION);
         result=0;
-    }catch(const std::exception& e){MessageBoxA(nullptr,e.what(),"FG V10 GPU check failed",MB_OK|MB_ICONERROR);}
+    }catch(const std::exception& e){MessageBoxA(nullptr,e.what(),"FG V11 GPU check failed",MB_OK|MB_ICONERROR);}
     if(pushed){CUcontext old{};cuCtxPopCurrent(&old);}
     if(ctx)cuDevicePrimaryCtxRelease(device);
     return result;

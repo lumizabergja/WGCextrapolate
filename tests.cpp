@@ -7,10 +7,14 @@ int main(){
     pub.clear();
     assert(m.submitted.quantile(95)==-1);
     for(int n=1;n<=100;n++)m.submitted.add(n*.000001);
-    m.real=160;m.gen=160;
+    m.real=25;m.gen=295;
+    m.dropped.add(.000381);m.reference=42;
     m.publish(pub,1.);
     assert(pub.submit50==50&&pub.submit95==95&&pub.samples==100);
-    assert(pub.real==160&&pub.gen==160&&pub.prediction95==-1);
+    assert(pub.real==25&&pub.gen==295&&pub.prediction95==-1);
+    assert(pub.dropped95==381&&pub.reference==42);
+    pub.clear();
+    assert(pub.dropped95==-1&&pub.reference==0);
     for(int n=0;n<512;n++)m.submitted.add(.000800);
     m.publish(pub,2.);
     assert(pub.submit95==800&&pub.samples==512);
@@ -46,7 +50,7 @@ int main(){
     assert(stall.fraction(1.041)==0);
     stall.deadline=1.05;
     assert(stall.due(1.042,true) && !stall.due(1.042,false));
-    for(int hz:{60,64,80,100,120,160,240,320,400}){
+    for(int hz:{25,30,48,60,64,80,100,120,160,240,319,320,400}){
         Pacing q(320);
         q.deadline=1+q.step;
         q.accept(1);
@@ -60,7 +64,7 @@ int main(){
             if(fresh){
                 n=frame;
                 q.accept(1+n/double(hz));
-                if(hz<=160) assert(t-q.anchor<.00002);
+                assert(t-q.anchor<.00002);
             }else if(!q.fraction(t)) continue;
             if(t>2 && hz==60) assert(t-last<.0034);
             q.advance(t,fresh);
@@ -69,6 +73,6 @@ int main(){
         }
         assert(n==hz*10);
         if(hz>320) assert(count==hz*10);
-        else assert(count>=3194 && count<=3201);
+        else assert(count>=3200-(320+hz-1)/hz && count<=3201);
     }
 }

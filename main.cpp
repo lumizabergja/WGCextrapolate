@@ -127,13 +127,21 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
         Pacing pace(target);
         Measurements m;
         int current=0,output=0;
-        bool admitted=false,guardCounted=false;
+        bool admitted=false,guardCounted=false,measuredPair=false;
         double guardAfter=0;
         auto countGuard=[&](double time){
             if(guardAfter>0&&!guardCounted&&time>=guardAfter){++m.avoided;guardCounted=true;}
         };
         auto fresh=[&]{return (pump.mailbox.load()&4)!=0;};
         auto interrupt=[&]{return fresh()||pump.failed.load()||stop.load();};
+        auto collectDropped=[&]{
+            if(!pred.pending)return true;
+            if(!pred.ready())return false;
+            double gpu=pred.take();
+            m.dropped.add(gpu);
+            pace.observeCancelled(gpu);
+            return true;
+        };
         auto admit=[&]{
             if(admitted)return true;
             DWORD rc=WaitForSingleObject(display.available,8);
@@ -144,6 +152,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
         };
         auto showReal=[&]{
             auto& src=display.raw[current];
+            double accepted=clockSec();
             // No prediction, conversion or HUD work is queued on this stream.
             check(cuStreamWaitEvent(flow.direct,cap.ready[current],0));
             src.release(flow.direct);
@@ -153,21 +162,31 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             if(pace.anchor>0){
                 m.submitted.add(submit-pace.anchor);
                 m.returned.add(clockSec()-pace.anchor);
+                pace.advance(accepted,true);
             }
             ++m.real;
             guardCounted=false;guardAfter=0;
             // Mapping after the draw orders the next CUDA read. The capture
             // producer waits for reusable[current] before writing this slot.
             cap.color[current]=src.map(flow.stream);
-            if(analysis.pending&&analysis.ready())m.analysis.add(analysis.take());
+            collectDropped();
+            if(analysis.pending&&analysis.ready()){
+                double elapsed=analysis.take();
+                if(measuredPair)m.analysis.add(elapsed);
+            }
             if(analysis.pending||interrupt()||pace.saturated()){
                 // Bound compute backlog. Do not pair nonconsecutive images.
                 flow.valid=0;
                 ++m.unprepared;
                 return;
             }
+            // With no gap to fill, retain this image for a potential FPS dip
+            // without running motion search or updating HUD on unused pairs.
+            bool reference=pace.atTarget();
+            if(reference)++m.reference;
+            measuredPair=pace.interval>0&&!reference&&flow.valid>0;
             analysis.start(flow.stream);
-            flow.prepare(cap.color[current],pace.interval>0);
+            flow.prepare(cap.color[current],pace.interval>0&&!reference);
             analysis.finish(flow.stream);
         };
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
@@ -188,15 +207,19 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 current=pump.mailbox.exchange(current)&3;
                 countGuard(pump.stamp[current]);
                 pace.accept(pump.stamp[current]);
-                double accepted=clockSec();
                 showReal();
-                pace.advance(accepted,true);
                 if(!fresh())m.publish(statsData,clockSec());
                 continue;
             }
             double now=clockSec();
             if(flow.valid<2||!pace.fraction(now)){
                 if(!fresh())WaitForSingleObject(pump.wake.h,10);
+                continue;
+            }
+            // Never overwrite the events of an in-flight discarded launch.
+            // Fresh captures above always bypass this work-stream wait.
+            if(!collectDropped()){
+                timer.idle(now+.00020,pump.wake.h);
                 continue;
             }
             auto plan=pace.plan(now);
@@ -218,7 +241,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             double start=clockSec();
             double at=std::max(plan.show,start);
             float amount=pace.fraction(at);
-            if(!amount||pace.reserved(at))continue;
+            if(!amount||pace.plan(start).held)continue;
             pred.start(flow.stream);
             flow.generate(cap.color[current],dest,amount);
             pred.finish(flow.stream);
@@ -325,8 +348,8 @@ void toggle(HWND ui){
     DWORD pid=0;
     GetWindowThreadProcessId(game,&pid);
     UINT target=GetDlgItemInt(ui,11,nullptr,FALSE);
-    if(!pid||target<30||target>1000){
-        MessageBoxW(ui,L"Select a window and enter 30 to 1000 FPS.",L"FG",MB_OK);
+    if(!pid||target<25||target>1000){
+        MessageBoxW(ui,L"Select a window and enter 25 to 1000 FPS.",L"FG",MB_OK);
         return;
     }
     overlay=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_LAYERED,
@@ -339,7 +362,7 @@ void toggle(HWND ui){
     readyToShow=false;
     stop=false;
     failure.clear();
-    runSettings=L"FG Global V10 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
+    runSettings=L"FG Global V11 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
         L" | HUD "+(IsDlgButtonChecked(ui,18)==BST_CHECKED?L"on":L"off")+
         L" | Local "+((mode<=2&&IsDlgButtonChecked(ui,14)==BST_CHECKED)?L"on":L"off");
     if(mode==5)runSettings+=L" | HFOV "+std::to_wstring(fov);
@@ -386,8 +409,10 @@ void copyMetrics(HWND w){
         L" | N "+std::to_wstring(d.samples.load())+
         L"\r\nGrab to Present return p95 "+durationLabel(d.returned95.load())+
         L"\r\nCUDA analysis p95 "+durationLabel(d.analyze95.load())+L" | Prediction p95 "+durationLabel(d.prediction95.load())+
+        L" | Dropped prediction p95 "+durationLabel(d.dropped95.load())+
         L"\r\nGaps guarded "+std::to_wstring(d.avoided.load())+L" | Predictions dropped "+std::to_wstring(d.cancelled.load())+
-        L" | Analysis skipped "+std::to_wstring(d.unprepared.load());
+        L" | Analysis skipped "+std::to_wstring(d.unprepared.load())+
+        L" | Reference only "+std::to_wstring(d.reference.load());
     size_t bytes=(data.size()+1)*sizeof(wchar_t);
     HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
     if(!mem)return;
@@ -488,7 +513,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V10",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V11",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,462,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
