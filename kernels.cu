@@ -52,13 +52,44 @@ __device__ float2 cameraMotion(float x,float y,int w,int h,float yaw,float pitch
     // First-order inverse rotation in an unscoped 4:3 90-degree projection.
     return make_float2(f*((1+u*u)*yaw+u*v*pitch),f*((1+v*v)*pitch+u*v*yaw));
 }
+__device__ int luma(uchar4 p){return (29*p.x+150*p.y+77*p.z+128)>>8;}
+__device__ float selective(int x,int y,int w,int h,unsigned mask,int radius,
+    const uchar4* color,int stride,const unsigned char* prev,int prevPitch,
+    const short2* field,int pitch){
+    float region=protect(x,y,w,h,mask,radius);
+    if(region<=0 || (mask&16) || !prev) return region;
+    float center=(mask&2)?protect(x,y,w,h,2,radius):0.f;
+    if(center>=1.f) return 1.f;
+    // Sparse cross in the current and previous real captures. Flat surfaces
+    // are weak evidence even when optical flow reports zero displacement.
+    int dx=(x>=2 && x+2<w)?2:0,dy=(y>=2 && y+2<h)?2:0;
+    int gray=luma(color[y*stride+x]);
+    float diff=fabsf(float(gray)-prev[y*prevPitch+x]),edge=0.f,total=diff;
+    for(int j=0;j<4;++j){
+        int xx=x+(j==0?dx:j==1?-dx:0),yy=y+(j==2?dy:j==3?-dy:0);
+        int g=luma(color[yy*stride+xx]);
+        edge=fmaxf(edge,fabsf(float(g-gray)));
+        total+=fabsf(float(g)-prev[yy*prevPitch+xx]);
+    }
+    float2 local=motion(field,pitch,x/4,y/4);
+    float speed2=local.x*local.x+local.y*local.y;
+    float stationary=coverage(speed2-.25f,2.f);
+    float stable=coverage(total-12.f,76.f)*coverage(diff-4.f,25.f);
+    float detail=1.f-coverage(edge-4.f,22.f);
+    float evidence=fmaxf(stable*(.12f+.88f*detail),stationary*detail);
+    if((mask&4) && y>h*.49f){
+        float gun=protect(x,y,w,h,mask&12,radius);
+        evidence=fmaxf(evidence,gun*coverage(speed2-1.f,15.f)*(.32f+.68f*detail));
+    }
+    return fmaxf(center,region*evidence);
+}
 extern "C" __global__ void predict(const uchar4* color,int stride,const short2* field,
     int pitch,uchar4* dst,int w,int h,float fraction,unsigned mask,int radius,
     float yaw,float tilt,float oldYaw,float oldPitch,const unsigned char* prev,int prevPitch){
     int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h) return;
     int i=y*w+x;
-    float keep=(mask&7)?protect(x,y,w,h,mask,radius):0.f;
+    float keep=(mask&7)?selective(x,y,w,h,mask,radius,color,stride,prev,prevPitch,field,pitch):0.f;
     if(keep>=1.f){dst[i]=color[y*stride+x];return;}
     float gx=fmaxf(0.f,(x-1.5f)*.25f),gy=fmaxf(0.f,(y-1.5f)*.25f);
     int a=int(gx),b=int(gy),c=min(a+1,(w-1)/4),d=min(b+1,(h-1)/4);
@@ -73,20 +104,13 @@ extern "C" __global__ void predict(const uchar4* color,int stride,const short2* 
         v.y=fraction*(v.y-share*old.y)+cur.y;
         fraction=1.f;
     }
-    if(prev && keep>0.f && (mask&5)){
-        uchar4 p=color[y*stride+x];
-        int gray=(29*p.x+150*p.y+77*p.z+128)>>8;
-        float diff=fabsf(float(gray)-prev[y*prevPitch+x]);
-        float2 raw=motion(field,pitch,a,b);
-        float stationary=coverage(raw.x*raw.x+raw.y*raw.y-.06f,1.f);
-        keep+=keep*(1.f-keep)*stationary*coverage(diff-1.f,5.f);
-    }
     // Current to previous vectors give inverse sampling offsets for future output.
     float sx=fminf(w-1.f,fmaxf(0.f,x+fraction*v.x));
     float sy=fminf(h-1.f,fmaxf(0.f,y+fraction*v.y));
     if(mask&7){
         // Reject displaced samples that would duplicate the protected image.
-        keep=fmaxf(keep,protect(sx,sy,w,h,mask,radius));
+        keep=fmaxf(keep,selective(min(w-1,int(sx+.5f)),min(h-1,int(sy+.5f)),w,h,
+            mask,radius,color,stride,prev,prevPitch,field,pitch));
         sx=mixf(sx,float(x),keep);
         sy=mixf(sy,float(y),keep);
     }

@@ -29,8 +29,12 @@ target to its Hz. DWM timing is an estimate. This does not lock to scanout.
 Zoom, custom yaw/pitch, menu movement and fast turns can cause drift or
 snap-back. Real frames are untouched. This does not implement NVIDIA Reflex.
 
-HUD, crosshair and gun/hands start on. Fixed CS2 regions keep current capture
-pixels, with feathered edges and a motion/luminance check in transition zones.
+HUD, crosshair and gun/hands start on. The default selective mode uses CS2
+regions, motion, local contrast and changes between two real frames to estimate
+which pixels to keep. The crosshair core stays fixed. Lock full regions skips
+classification and holds whole zones, including much of the background
+(about 51% total fixed at 4:3 with all masks, right hand and radius 20).
+Use full locking only if selective mode misses too much.
 Crosshair radius is measured at 1080p and scales with height. Try 12 for a
 small crosshair and 26 for a larger one. Gun/hands assumes right-handed
 unless Left-handed view is checked. Masks are approximate. Background within

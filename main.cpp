@@ -267,6 +267,7 @@ void toggle(HWND ui){
     auto on=[&](int id){return IsDlgButtonChecked(ui,id)==BST_CHECKED;};
     opt.mouse=on(20);
     opt.mask=(on(21)?1u:0u)|(on(22)?2u:0u)|(on(23)?4u:0u)|(on(23)&&on(24)?8u:0u);
+    if(on(27)) opt.mask|=16u;
     opt.radius=int(GetDlgItemInt(ui,26,nullptr,FALSE));
     wchar_t value[40]{},*end=nullptr;
     GetDlgItemTextW(ui,25,value,40);
@@ -296,7 +297,7 @@ void toggle(HWND ui){
         mouseCounts.store(Counts{});
         updateTiming();
     }
-    for(int id=20;id<=26;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
+    for(int id=20;id<=27;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
     readyToShow=false;
     stop=false;
     failure.clear();
@@ -355,9 +356,10 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"EDIT",L"20",ES_NUMBER|ES_CENTER|WS_BORDER|WS_TABSTOP,324,191,76,24,26);
         checkBox(L"Gun and hands",16,222,175,23,true);
         checkBox(L"Left-handed view",237,222,160,24,false);
-        add(L"STATIC",L"Stop before changing settings. Radius scales from 1080p.",0,16,257,390,22,0);
-        stats=add(L"STATIC",L"Ready",0,16,290,390,24,0);
-        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,317,370,22,0);
+        checkBox(L"Lock full regions (also holds background still)",16,252,380,27,false);
+        add(L"STATIC",L"Stop before changing settings. Radius scales from 1080p.",0,16,285,390,22,0);
+        stats=add(L"STATIC",L"Ready",0,16,318,390,24,0);
+        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,345,370,22,0);
         refresh();
         return 0;}
     case WM_COMMAND:
@@ -376,7 +378,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         KillTimer(w,1);
         render.join();
         unregisterInput();
-        for(int id=20;id<=26;++id) EnableWindow(GetDlgItem(w,id),TRUE);
+        for(int id=20;id<=27;++id) EnableWindow(GetDlgItem(w,id),TRUE);
         DestroyWindow(overlay);
         EnableWindow(picker,TRUE);
         EnableWindow(fps,TRUE);
@@ -411,7 +413,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
     HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V3",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,396,nullptr,nullptr,instance,nullptr);
+        CW_USEDEFAULT,CW_USEDEFAULT,436,424,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;

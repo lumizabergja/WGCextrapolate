@@ -60,8 +60,15 @@ int main(){
     };
     for(auto pt:std::vector<Coord>{{720,540},{100,80},{1100,900},{690,540}}){
         int offset=pt.y*w+pt.x;
-        assert(sample(pt.x,pt.y,7,.04f,0)==rgb[offset].x);
+        assert(sample(pt.x,pt.y,23,.04f,0)==rgb[offset].x);
     }
+    assert(sample(720,540,7,.04f,0)==rgb[540*w+720].x);
+    assert(sample(690,540,7,.04f,0)==rgb[540*w+690].x);
+    for(int y=78;y<=82;y++) for(int x=98;x<=102;x++) rgb[y*w+x]=make_uchar4(0,0,0,255);
+    assert(selective(100,80,w,h,7,20,rgb.data(),w,prev.data(),w,vec.data(),w/4)<.5f);
+    rgb[80*w+100]=make_uchar4(255,255,255,255);
+    prev[80*w+100]=255;
+    assert(sample(100,80,7,.04f,0)==255);
     assert(sample(720,540,0,.01f,0)==rgb[540*w+727].x);
     std::fill(vec.begin(),vec.end(),short2{320,0});
     assert(sample(720,540,0,5.f/720,10.f/720)==rgb[540*w+725].x);
