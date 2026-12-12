@@ -13,7 +13,8 @@ A protected or unavailable session stops the app. There is no capture fallback.
 ## V2 timing
 
 Fresh captures can wake the timer and take the next output slot early.
-The following gap can grow, especially at uneven source rates. DXGI must
+Predictions are spaced using the last source interval. Uneven source rates
+can still produce uneven gaps. DXGI must
 still admit each frame. Pending predictions can be dropped until submission.
 CUDA waits on a per-slot capture event. The capture thread checks completion
 before reusing a buffer. Grab to submit is a one-second mean in microseconds

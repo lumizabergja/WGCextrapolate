@@ -129,11 +129,11 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
                 real=generated=0;
                 lastReport=now;
             }
-            double left=pace.deadline-now;
-            if(!pace.due(now,(pump.mailbox.load()&4)!=0)){
+            bool fresh=(pump.mailbox.load()&4)!=0;
+            double left=pace.wakeTime(fresh)-now;
+            if(left>0){
                 // A real frame can take the next slot early, once per slot.
-                bool interruptible=left<=pace.step;
-                if(!interruptible) left-=pace.step;
+                bool interruptible=!fresh;
                 if(timer && left>.00025){
                     LARGE_INTEGER due{};
                     due.QuadPart=-LONGLONG((left-.00012)*1e7);
@@ -155,7 +155,8 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
                 admitted=true;
             }
             now=clockSec();
-            if(pump.mailbox.load()&4){
+            bool isReal=(pump.mailbox.load()&4)!=0;
+            if(isReal){
                 check(cuEventRecord(pump.reusable[current],flow.stream));
                 current=pump.mailbox.exchange(current)&3;
                 pace.accept(pump.stamp[current]);
@@ -174,7 +175,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
                 ++generated;
             }else continue;
             admitted=false;
-            pace.advance(now);
+            pace.advance(now,isReal);
         }
     }catch(const std::exception& ex){failure=ex.what();}
     PostMessageW(ui,finished,0,0);

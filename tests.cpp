@@ -25,5 +25,28 @@ int main(){
     assert(p.fraction(2.515)>.49 && p.fraction(2.515)<.51);
     p.advance(3);
     assert(p.deadline>3 && p.deadline<3.004);
-}
 
+    for(int hz:{60,64,80,100,120,160,240,320,400}){
+        Pacing q(320);
+        q.deadline=1+q.step;
+        q.accept(1);
+        int n=0,count=0;
+        double last=1;
+        for(int i=1;i<=1000000;i++){
+            double t=1+i*.00001;
+            int frame=int((t-1)*hz+1e-8);
+            bool fresh=frame>n;
+            if(!q.due(t,fresh)) continue;
+            if(fresh){
+                n=frame;
+                q.accept(1+n/double(hz));
+                if(hz<=160) assert(t-q.anchor<.00002);
+            }else if(!q.fraction(t)) continue;
+            if(t>2 && hz==60) assert(t-last<.0034);
+            q.advance(t,fresh);
+            last=t;
+            ++count;
+        }
+        assert(count>=3194 && count<=3201);
+    }
+}
