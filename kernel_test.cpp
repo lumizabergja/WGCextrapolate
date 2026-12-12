@@ -27,7 +27,7 @@ int main(){
             blockIdx={x/32,y/8};
             threadIdx={x%32,y%8};
             luminance(color.data(),stride,gray.data(),stride,w,h);
-            predict(color.data(),stride,field.data(),pitch,out.data(),w,h,.5f,0,20,0,0,0,0,nullptr,0);
+            predict(color.data(),stride,field.data(),pitch,out.data(),w,h,.5f,0,20,0,0,0,0,nullptr,0,nullptr);
             assert(gray[y*stride+x]==x && gray[y*stride+w]==222);
             assert(out[y*w+x].x==std::max(x-1,0));
         }
@@ -55,7 +55,7 @@ int main(){
     auto sample=[&](int x,int y,unsigned mask,float yaw,float old){
         blockIdx={x/32,y/8};threadIdx={x%32,y%8};
         predict(rgb.data(),w,vec.data(),w/4,out.data(),w,h,.5f,mask,20,
-                yaw,0,old,0,prev.data(),w);
+                yaw,0,old,0,prev.data(),w,nullptr);
         return int(out[y*w+x].x);
     };
     for(auto pt:std::vector<Coord>{{720,540},{100,80},{1100,900},{690,540}}){
@@ -77,7 +77,7 @@ int main(){
     auto frozen=[&](int x,int y,float yaw,float tilt,unsigned mask){
         blockIdx={x/32,y/8};threadIdx={x%32,y%8};
         predict(rgb.data(),w,nullptr,0,out.data(),w,h,0,mask,20,
-                yaw,tilt,0,0,nullptr,0);
+                yaw,tilt,0,0,nullptr,0,nullptr);
         return int(out[y*w+x].x);
     };
     assert(std::abs(frozen(720,540,.1f,0,0)-int(rgb[540*w+792].x))<=1);
@@ -87,4 +87,38 @@ int main(){
     assert(frozen(720,420,0,0,7)==rgb[420*w+720].x);
     for(int x:{0,w-1}) for(int y:{0,h-1}) frozen(x,y,-.35f,.35f,7);
     assert(cameraMotion(720,540,1440,1080,0,.01f).y>7.f);
+    // Camera fit for off-center rays with simultaneous yaw and pitch.
+    for(int x=200;x<1250;x+=70) for(int y=120;y<900;y+=65)
+    for(float turn:{-.12f,-.01f,0.f,.02f,.12f}){
+        auto a=angles(x,y,w,h,cameraMotion(x,y,w,h,turn,-.45f*turn));
+        assert(fabsf(a.x-turn)<.00001f && fabsf(a.y+.45f*turn)<.00001f);
+    }
+    float pose[6]{};
+    auto handoff=[&](float input,float seen,float expect){
+        reconcile(pose,input,seen,0);
+        assert(fabsf(pose[0]-expect)<.00001f);
+    };
+    handoff(.02f,0,.02f);
+    for(int i=0;i<30;i++) handoff(.02f,.02f,.02f);
+    handoff(-.02f,.02f,-.02f);
+    handoff(0,-.02f,0);
+    handoff(0,0,0);
+    handoff(.01f,.01f,0);
+    handoff(0,.02f,0);
+    reconcile(pose,.03f,.01f,.1f);
+    assert(pose[0]==0 && pose[1]==0);
+    handoff(.01f,0,.01f);
+    auto continuous=[&](float age,float yaw,unsigned mask){
+        blockIdx={720/32,540/8};threadIdx={720%32,540%8};
+        predict(rgb.data(),w,vec.data(),w/4,out.data(),w,h,age,mask,20,
+                yaw,0,0,0,prev.data(),w,pose);
+        return int(out[540*w+720].x);
+    };
+    assert(continuous(0,0,0)==rgb[540*w+727].x);
+    assert(continuous(0,0,7)==rgb[540*w+720].x);
+    handoff(10.f/720,10.f/720,.01f);
+    assert(continuous(.5f,0,0)==continuous(0,0,0));
+    assert(continuous(.5f,.01f,0)!=continuous(0,0,0));
+    handoff(0,.01f,0);
+    assert(continuous(0,0,0)==rgb[540*w+720].x);
 }

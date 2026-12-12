@@ -17,7 +17,9 @@ struct Flow {
     NV_OF_CUDA_API_FUNCTION_LIST api{};
     NvOFHandle session{};
     CUmodule module{};
-    CUfunction gray{},warp{};
+    CUfunction gray{},warp{},tracker{};
+    CUdeviceptr state{};
+    bool tracked=false;
     CUstream stream{};
     Plane inputs[2],vectors;
     int w{},h{},stride{},index{};
@@ -42,6 +44,9 @@ struct Flow {
         check(cuModuleLoadData(&module,ptx));
         check(cuModuleGetFunction(&gray,module,"luminance"));
         check(cuModuleGetFunction(&warp,module,"predict"));
+        check(cuModuleGetFunction(&tracker,module,"track"));
+        check(cuMemAlloc(&state,6*sizeof(float)));
+        resetTracking();
         lib=LoadLibraryExW(L"nvofapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         using Factory=NV_OF_STATUS(NVOFAPI*)(uint32_t,NV_OF_CUDA_API_FUNCTION_LIST*);
         ofCheck(symbol<Factory>(lib,"NvOFAPICreateInstanceCuda")(NV_OF_API_VERSION,&api),"NVOFA API");
@@ -77,13 +82,25 @@ struct Flow {
         out.outputBuffer=vectors.handle;
         ofCheck(api.nvOFExecute(session,&in,&out),"NVOFA execute");
     }
+    void resetTracking(){
+        check(cuMemsetD32Async(state,0,6,stream));
+        tracked=false;
+    }
+    void track(Correction input){
+        int pitch=vectors.bytes/4;
+        void* args[]={&vectors.ptr,&pitch,&w,&h,&input.oldX,&input.oldY,&state};
+        check(cuLaunchKernel(tracker,1,1,1,128,1,1,0,stream,args,nullptr));
+        tracked=true;
+    }
     void generate(CUdeviceptr color,CUdeviceptr dest,float fraction,Options opt,Correction c){
         int pitch=vectors.bytes/4;
         auto& prev=inputs[index^1];
         // Null for a lone or stale anchor. Never read uninitialized NVOFA data.
-        CUdeviceptr mv=fraction>0?vectors.ptr:0, prior=fraction>0?prev.ptr:0;
+        bool pair=fraction>0 || tracked;
+        CUdeviceptr mv=pair?vectors.ptr:0, prior=pair?prev.ptr:0;
+        CUdeviceptr pose=tracked?state:0;
         void* args[]={&color,&stride,&mv,&pitch,&dest,&w,&h,&fraction,
-                      &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prior,&prev.bytes};
+                      &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prior,&prev.bytes,&pose};
         launch(warp,args);
     }
     void launch(CUfunction fn,void** args){
@@ -91,6 +108,7 @@ struct Flow {
     }
     ~Flow(){
         if(stream) cuStreamSynchronize(stream);
+        if(state) cuMemFree(state);
         for(auto p:{inputs[0],inputs[1],vectors})
             if(p.handle) api.nvOFDestroyGPUBufferCuda(p.handle);
         if(session) api.nvOFDestroy(session);

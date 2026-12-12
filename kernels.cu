@@ -55,6 +55,62 @@ __device__ float2 cameraMotion(float x,float y,int w,int h,float yaw,float pitch
     float scale=f/fmaxf(.08f,cy*z-u*sy);
     return make_float2((cy*u+sy*z)*scale-f*u,(cp*v+sp)*scale-f*v);
 }
+// Infer yaw and pitch from a correspondence between current and previous rays.
+__device__ float2 angles(float x,float y,int w,int h,float2 flow){
+    float f=h*(2.f/3.f),u=(x+.5f-w*.5f)/f,v=(y+.5f-h*.5f)/f;
+    float a=u+flow.x/f,b=v+flow.y/f;
+    float s=b*sqrtf((1+u*u+v*v)/((1+a*a+b*b)*(1+v*v)));
+    float tilt=asinf(fminf(1.f,fmaxf(-1.f,s)))-atanf(v);
+    float yaw=atanf(a)-atan2f(u,cosf(tilt)-v*sinf(tilt));
+    return make_float2(yaw,tilt);
+}
+// Per-axis input that has yet to appear in the captured image.
+// Limit the carry to recent movement and reject inconsistent observations.
+__device__ void reconcile(float* state,float input,float measured,float spread){
+    float carry=state[0],last=state[2];
+    float magnitude=fabsf(input)+fabsf(carry)+fabsf(last);
+    float cap=fminf(.105f,1.1f*(fabsf(input)+fabsf(last)));
+    float low=fminf(0.f,carry)+fminf(0.f,input)+fminf(0.f,last);
+    float high=fmaxf(0.f,carry)+fmaxf(0.f,input)+fmaxf(0.f,last);
+    float confidence=coverage(spread-.0025f,.012f);
+    float observed=fminf(high,fmaxf(low,measured))*confidence;
+    float pending=carry+input-observed;
+    // An overshoot after a stop should never cause a reverse turn.
+    if(input==0.f && pending*carry<=0) pending=0;
+    if(input==0.f && last==0.f) pending=0;
+    if(magnitude<.00001f) observed=0;
+    state[0]=fminf(cap,fmaxf(-cap,pending*confidence));
+    state[1]=observed;
+    state[2]=input;
+}
+#ifdef __CUDACC__
+extern "C" __global__ void track(const short2* field,int pitch,int w,int h,
+                                 float dx,float dy,float* state){
+    __shared__ float xs[128],ys[128];
+    int i=threadIdx.x;
+    int bx=min((w-1)/4,int((.17f+.66f*((i%16)+.5f)/16)*w*.25f));
+    int by=min((h-1)/4,int((.22f+.41f*((i/16)+.5f)/8)*h*.25f));
+    float2 sample=angles(4*bx+1.5f,4*by+1.5f,w,h,motion(field,pitch,bx,by));
+    xs[i]=sample.x; ys[i]=sample.y;
+    __syncthreads();
+    for(int k=2;k<=128;k*=2) for(int j=k/2;j;j/=2){
+        int p=i^j;
+        if(i<p){
+            bool up=(i&k)==0;
+            float a=xs[i],b=xs[p],c=ys[i],d=ys[p];
+            xs[i]=up?fminf(a,b):fmaxf(a,b);
+            xs[p]=up?fmaxf(a,b):fminf(a,b);
+            ys[i]=up?fminf(c,d):fmaxf(c,d);
+            ys[p]=up?fmaxf(c,d):fminf(c,d);
+        }
+        __syncthreads();
+    }
+    if(i==0){
+        reconcile(state,dx,.5f*(xs[63]+xs[64]),xs[95]-xs[32]);
+        reconcile(state+3,dy,.5f*(ys[63]+ys[64]),ys[95]-ys[32]);
+    }
+}
+#endif
 __device__ int luma(uchar4 p){return (29*p.x+150*p.y+77*p.z+128)>>8;}
 __device__ float selective(int x,int y,int w,int h,unsigned mask,int radius,
     const uchar4* color,int stride,const unsigned char* prev,int prevPitch,
@@ -97,10 +153,16 @@ __device__ float selective(int x,int y,int w,int h,unsigned mask,int radius,
 }
 extern "C" __global__ void predict(const uchar4* color,int stride,const short2* field,
     int pitch,uchar4* dst,int w,int h,float fraction,unsigned mask,int radius,
-    float yaw,float tilt,float oldYaw,float oldPitch,const unsigned char* prev,int prevPitch){
+    float yaw,float tilt,float oldYaw,float oldPitch,const unsigned char* prev,int prevPitch,const float* state){
     int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h) return;
     int i=y*w+x;
+    if(state){
+        yaw=fmaxf(-.35f,fminf(.35f,yaw+state[0]));
+        tilt=fmaxf(-.35f,fminf(.35f,tilt+state[3]));
+        oldYaw=state[1]; oldPitch=state[4];
+        if(!fraction && !yaw && !tilt){dst[i]=color[y*stride+x];return;}
+    }
     float keep=(mask&7)?selective(x,y,w,h,mask,radius,color,stride,prev,prevPitch,field,pitch):0.f;
     if(keep>=1.f){dst[i]=color[y*stride+x];return;}
     float gx=fmaxf(0.f,(x-1.5f)*.25f),gy=fmaxf(0.f,(y-1.5f)*.25f);
@@ -112,7 +174,7 @@ extern "C" __global__ void predict(const uchar4* color,int stride,const short2* 
         float2 old=cameraMotion(x,y,w,h,oldYaw,oldPitch);
         float2 cur=cameraMotion(x,y,w,h,yaw,tilt);
         float dot=v.x*old.x+v.y*old.y;
-        float share=fminf(1.f,fmaxf(0.f,dot/(old.x*old.x+old.y*old.y+.01f)));
+        float share=state ? 1.f : fminf(1.f,fmaxf(0.f,dot/(old.x*old.x+old.y*old.y+.01f)));
         v.x=fraction*(v.x-share*old.x)+cur.x;
         v.y=fraction*(v.y-share*old.y)+cur.y;
         fraction=1.f;

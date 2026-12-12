@@ -137,6 +137,27 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
             auto& src=display.raw[current];
             check(cuStreamWaitEvent(flow.stream,cap.ready[current],0));
             flow.convert(src.ptr);
+            bool active=opt.continuous && pace.interval>0 && pace.interval<=.05 &&
+                        clockSec()-lastMotion.load()<.100 && GetForegroundWindow()==game;
+            if(active){
+                // Keep the source untouched for future predictions. The view of
+                // this capture gets the same outstanding mouse rotation as them.
+                flow.estimate();
+                flow.track(correction(prev,base,base,opt.sens,0,0));
+                auto& dst=display.synthetic[output^=1];
+                auto dest=dst.map(flow.stream);
+                Counts live=mouseCounts.load();
+                auto c=correction(prev,base,live,opt.sens,0,0);
+                flow.generate(src.ptr,dest,0,opt,c);
+                dst.release(flow.stream);
+                totalDelay+=clockSec()-pace.anchor;
+                ++samples;
+                display.present(dst,true);
+                mouse.shown=live;
+                ++real;
+                return;
+            }
+            if(flow.tracked) flow.resetTracking();
             src.release(flow.stream);
             if(pace.anchor>0){totalDelay+=clockSec()-pace.anchor; ++samples;}
             display.present(src,false);
@@ -217,7 +238,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
                 if(opt.mouse && GetForegroundWindow()==game){
                     double t=clockSec();
                     live=mouseCounts.load();
-                    lead=(amount>0 && t-lastMotion.load()<.002)?leadTime(pace.step):0;
+                    lead=(!opt.continuous && amount>0 && t-lastMotion.load()<.002)?leadTime(pace.step):0;
                     c=correction(prev,base,live,opt.sens,t-(pace.anchor?pace.anchor:initialTime),lead);
                 }
                 flow.generate(cap.color[current],dest,amount,opt,c);
@@ -289,6 +310,7 @@ void toggle(HWND ui){
     Options opt;
     auto on=[&](int id){return IsDlgButtonChecked(ui,id)==BST_CHECKED;};
     opt.mouse=on(20);
+    opt.continuous=opt.mouse && on(28);
     opt.mask=(on(21)?1u:0u)|(on(22)?2u:0u)|(on(23)?4u:0u)|(on(23)&&on(24)?8u:0u);
     if(on(27)) opt.mask|=16u;
     opt.radius=int(GetDlgItemInt(ui,26,nullptr,FALSE));
@@ -320,7 +342,7 @@ void toggle(HWND ui){
         mouseCounts.store(Counts{});
         updateTiming();
     }
-    for(int id=20;id<=27;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
+    for(int id=20;id<=28;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
     readyToShow=false;
     stop=false;
     failure.clear();
@@ -372,7 +394,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         checkBox(L"Direct mouse rotation (CS2)",16,125,206,20,true);
         add(L"STATIC",L"Sensitivity",0,237,129,82,20,0);
         add(L"EDIT",L"1.5",ES_CENTER|WS_BORDER|WS_TABSTOP,324,124,76,24,25);
-        add(L"STATIC",L"CS2 protection   /   generated frames",0,16,166,375,20,0);
+        checkBox(L"Continuous camera (correct incoming frames)",16,157,385,28,true);
         checkBox(L"HUD",16,192,78,21,true);
         checkBox(L"Crosshair",101,192,114,22,true);
         add(L"STATIC",L"Radius (px)",0,237,196,85,22,0);
@@ -401,7 +423,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         KillTimer(w,1);
         render.join();
         unregisterInput();
-        for(int id=20;id<=27;++id) EnableWindow(GetDlgItem(w,id),TRUE);
+        for(int id=20;id<=28;++id) EnableWindow(GetDlgItem(w,id),TRUE);
         DestroyWindow(overlay);
         EnableWindow(picker,TRUE);
         EnableWindow(fps,TRUE);
@@ -436,7 +458,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V4",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V5",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,424,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

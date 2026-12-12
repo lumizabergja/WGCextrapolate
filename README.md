@@ -1,4 +1,4 @@
-# FG Dynamic V4 for Windows x64
+# FG Dynamic V5 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -16,29 +16,39 @@ Stop FG before changing settings. For a V2 comparison, clear mouse prediction,
 HUD, crosshair and gun/hands. Protections work independently of mouse mode.
 For other games start with everything unchecked. Settings reset on launch.
 
-Direct mouse rotation starts ON. Clear the checkbox for flow-only extrapolation.
-Once the first capture exists, mouse input wakes the presenter independently.
-With no flow pair or during a capture gap the latest raw image is sampled
-directly with perspective rotation. The output still follows the target
-budget and DXGI availability. Inputs may be coalesced. Optical flow stops
-when stale. A capture that arrives during a mouse draw no longer cancels it.
-Without temporal data, selective masks rely on edges and estimated regions.
-Real frames re-anchor rotation at grab time, which may cause a visible jump
-if their input is older. Unseen edges clamp to the image border. This only
-changes the displayed view, never the game camera, simulation or aim.
+Recommended for CS2 4:3 unscoped at 320 Hz with a 1000 Hz mouse
+- Select the game and set 320 FPS. Match game sensitivity (default 1.5).
+- Leave Direct mouse rotation and Continuous camera checked.
+- Keep the three selective protections on and Lock full regions off.
+- Stop FG before changing options. If a setting feels delayed or causes a
+  visible pull after stopping, uncheck Continuous camera to compare with V4.
+  Clear Direct mouse rotation for flow-only generation.
 
- Match sensitivity to CS2 (default 1.5).
-This experimental mode reads relative Windows Raw Input while the game is
-foreground. It uses the device polling rate and does not change game input.
-It estimates unscoped 4:3 camera rotation with .022 degrees/count at sens 1.
-Mouse motion since capture adjusts generated frames only. Previous motion
-aligned with optical flow is discounted to reduce double movement. Correction
-is limited to .35 radians per axis. With valid flow, movement gets up to 3 ms of
-estimated lead (35% max) based on DWM refresh timing, falling back to half
-a target tick capped at 3 ms. Use a single fixed-refresh monitor and set the
-target to its Hz. DWM timing is an estimate. This does not lock to scanout.
-Zoom, custom yaw/pitch, menu movement and fast turns can cause drift or
-snap-back. Real frames are untouched. This does not implement NVIDIA Reflex.
+## Continuous camera
+
+Direct mouse rotation uses Windows relative Raw Input while the game is in
+front. It assumes .022 degrees per count at sensitivity 1. A mouse event can
+wake presentation after just one capture. It reuses the latest captured image,
+including when optical flow is stale. The output target and DXGI still limit
+the number of presentations. New scenery beyond the border is unavailable.
+
+Continuous camera uses actual mouse counts without the extra V4 velocity
+forecast. Each active capture provides 128 optical flow samples for a robust
+estimate of camera rotation. The GPU estimates which part of a turn is still
+missing from the image. That remainder affects both incoming and generated
+frames. Only the remaining scene motion is extrapolated. The source image is
+never overwritten or repeatedly resampled from another generated frame.
+Carried correction is capped at .105 radians per axis and total correction
+at .35. Tracking resets on capture gaps over 50 ms or after 100 ms of mouse
+inactivity. Uncertain tracking reduces the correction.
+
+This is an external view adjustment. The game simulation and input stay
+unchanged. Moving objects, strafing, zoom, recoil, menus and low texture
+can confuse camera estimates. Edges can stretch and the view may still jump.
+While tracking, real captures go through optical flow before presentation,
+which can cost latency. The real counter includes these corrected captures.
+With Continuous camera off, V4 presents real captures directly and can use
+a bounded forecast for generated views. No native NVIDIA Reflex integration.
 
 HUD, crosshair and gun/hands start on. The default selective mode uses CS2
 regions, motion, local contrast and changes between two real frames to estimate

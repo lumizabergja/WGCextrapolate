@@ -2,7 +2,7 @@
 #include <algorithm>
 #include <cstdint>
 struct Counts { uint32_t x{},y{}; };
-struct Options { unsigned mask{}; float sens=1.5f; int radius=20; bool mouse=false; };
+struct Options { unsigned mask{}; float sens=1.5f; int radius=20; bool mouse=false,continuous=false; };
 struct Correction {float x{},y{},oldX{},oldY{};};
 inline Correction correction(Counts prev,Counts base,Counts live,float sens,double age,double lead){
     auto delta=[](uint32_t a,uint32_t b){return float(int32_t(a-b));};
