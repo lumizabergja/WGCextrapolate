@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <vector>
+#include "camera.h"
 using std::min;
 #define __global__
 #define __device__
@@ -26,9 +27,42 @@ int main(){
             blockIdx={x/32,y/8};
             threadIdx={x%32,y%8};
             luminance(color.data(),stride,gray.data(),stride,w,h);
-            predict(color.data(),stride,field.data(),pitch,out.data(),w,h,.5f);
+            predict(color.data(),stride,field.data(),pitch,out.data(),w,h,.5f,0,20,0,0,0,0,nullptr,0);
             assert(gray[y*stride+x]==x && gray[y*stride+w]==222);
             assert(out[y*w+x].x==std::max(x-1,0));
         }
     }
+
+    auto c=correction({0,0},{10,10},{20,0},1.5f,.005,.001);
+    assert(c.x>c.oldX && c.y<0 && c.oldY>0);
+    assert(correction({},{},{uint32_t(-1),0},1.5f,.005,0).x<0);
+    assert(correction({},{},{99999,0},1.5f,.005,0).x==.065f);
+    for(int h:{720,960,1080,1440}){
+        int w=h*4/3;
+        assert(protect(w/2,h/2,w,h,2,20)==1);
+        assert(protect(w/2+int(h*.04),h/2,w,h,2,20)==0);
+        assert(protect(w*.1f,h*.1f,w,h,1,20)==1);
+        assert(protect(w*.8f,h*.8f,w,h,4,20)==1);
+        assert(protect(w*.2f,h*.8f,w,h,4,20)==0);
+        assert(protect(w*.2f,h*.8f,w,h,12,20)==1);
+        assert(protect(w*.5f,h*.4f,w,h,7,20)==0);
+    }
+    const int w=1440,h=1080;
+    std::vector<uchar4> rgb(w*h),out(w*h);
+    std::vector<unsigned char> prev(w*h);
+    std::vector<short2> vec(w*h/16,{0,0});
+    for(int j=0;j<w*h;++j) rgb[j]=make_uchar4(j%251,0,0,255);
+    auto sample=[&](int x,int y,unsigned mask,float yaw,float old){
+        blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+        predict(rgb.data(),w,vec.data(),w/4,out.data(),w,h,.5f,mask,20,
+                yaw,0,old,0,prev.data(),w);
+        return int(out[y*w+x].x);
+    };
+    for(auto pt:std::vector<Coord>{{720,540},{100,80},{1100,900},{690,540}}){
+        int offset=pt.y*w+pt.x;
+        assert(sample(pt.x,pt.y,7,.04f,0)==rgb[offset].x);
+    }
+    assert(sample(720,540,0,.01f,0)==rgb[540*w+727].x);
+    std::fill(vec.begin(),vec.end(),short2{320,0});
+    assert(sample(720,540,0,5.f/720,10.f/720)==rgb[540*w+725].x);
 }

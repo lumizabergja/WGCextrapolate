@@ -1,4 +1,4 @@
-# FG Dynamic V2 for Windows x64
+# FG Dynamic V3 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -10,7 +10,34 @@ The driver must supply NvFBC64.dll, nvcuda.dll and nvofapi64.dll and permit
 NvFBC CUDA PID capture. No CUDA toolkit or separate runtime is required to run.
 A protected or unavailable session stops the app. There is no capture fallback.
 
-## V2 timing
+## CS2 controls
+
+Stop FG before changing settings. For a V2 comparison, clear mouse prediction,
+HUD, crosshair and gun/hands. Protections work independently of mouse mode.
+For other games start with everything unchecked. Settings reset on launch.
+
+Mouse-driven prediction starts off. Match sensitivity to CS2 (default 1.5).
+This experimental mode reads relative Windows Raw Input while the game is
+foreground. It uses the device polling rate and does not change game input.
+It estimates unscoped 4:3 camera rotation with .022 degrees/count at sens 1.
+Mouse motion since capture adjusts generated frames only. Previous motion
+aligned with optical flow is discounted to reduce double movement. Correction
+is limited to .065 radians per axis. Recent movement gets up to 3 ms of
+estimated lead (35% max) based on DWM refresh timing, falling back to half
+a target tick capped at 3 ms. Use a single fixed-refresh monitor and set the
+target to its Hz. DWM timing is an estimate. This does not lock to scanout.
+Zoom, custom yaw/pitch, menu movement and fast turns can cause drift or
+snap-back. Real frames are untouched. This does not implement NVIDIA Reflex.
+
+HUD, crosshair and gun/hands start on. Fixed CS2 regions keep current capture
+pixels, with feathered edges and a motion/luminance check in transition zones.
+Crosshair radius is measured at 1080p and scales with height. Try 12 for a
+small crosshair and 26 for a larger one. Gun/hands assumes right-handed
+unless Left-handed view is checked. Masks are approximate. Background within
+protected zones holds at game FPS. Custom layouts, animations and switches
+can extend beyond them. Disable individual masks to compare.
+
+## Timing
 
 Fresh captures can wake the timer and take the next output slot early.
 Predictions are spaced using the last source interval. Uneven source rates

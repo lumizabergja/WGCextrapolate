@@ -1,6 +1,8 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <dwmapi.h>
+#include "camera.h"
 #include <d3d11.h>
 #include <dxgi1_6.h>
 #include <d3dcompiler.h>
@@ -35,11 +37,35 @@ struct Event {
     ~Event(){CloseHandle(h);}
 };
 
+HWND game{};
+std::atomic<Counts> mouseCounts{};
+std::atomic<double> lastMotion{};
+std::atomic<long long> blank{},period{};
+long long frequency{};
+void updateTiming(){
+    DWM_TIMING_INFO ti{};
+    ti.cbSize=sizeof(ti);
+    if(SUCCEEDED(DwmGetCompositionTimingInfo(nullptr,&ti)) && ti.qpcRefreshPeriod && ti.qpcVBlank){
+        period=ti.qpcRefreshPeriod;
+        blank=ti.qpcVBlank;
+    }else period=0;
+}
+double leadTime(double step){
+    LARGE_INTEGER tick{};
+    QueryPerformanceCounter(&tick);
+    auto span=period.load(),phase=blank.load();
+    if(span>0 && phase>0 && frequency>0 && std::abs(tick.QuadPart-phase)<frequency){
+        auto elapsed=((tick.QuadPart-phase)%span+span)%span;
+        return std::min(.003,double(span-elapsed)/frequency);
+    }
+    return std::min(.003,step*.5);
+}
 // Single producer. Only the published slot may be claimed by the renderer.
 // The producer owns a spare and may replace an unclaimed frame without queuing.
 struct Pump {
     Capture& cap;
     double stamp[3]{};
+    Counts counts[3]{};
     std::atomic<int> mailbox{2};
     std::atomic<bool> done{},failed{};
     std::string error;
@@ -61,6 +87,7 @@ struct Pump {
                     check(cuEventSynchronize(cap.ready[slot]));
                     check(cuEventSynchronize(reusable[slot]));
                     cap.grab(slot);
+                    counts[slot]=mouseCounts.load();
                     stamp[slot]=clockSec();
                     slot=mailbox.exchange(slot|4)&3;
                     SetEvent(wake.h);
@@ -84,7 +111,7 @@ std::atomic<bool> stop{},readyToShow{};
 std::atomic<int> realRate{},generatedRate{},submitUs{};
 std::string failure;
 constexpr UINT finished=WM_APP+1;
-void run(HWND ui,HWND overlay,DWORD pid,int target){
+void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
     try{
         Capture cap;
         cap.open(pid);
@@ -95,6 +122,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
         display.attach(overlay,cap);
         Pump pump(cap);
         Pacing pace(target);
+        Counts base{},prev{};
         int current=0,output=0,real=0,generated=0;
         double lastReport=clockSec(),totalDelay=0; int samples=0;
         auto showReal=[&]{
@@ -159,6 +187,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
             if(isReal){
                 check(cuEventRecord(pump.reusable[current],flow.stream));
                 current=pump.mailbox.exchange(current)&3;
+                prev=base; base=pump.counts[current];
                 pace.accept(pump.stamp[current]);
                 showReal();
             }else if(float amount=pace.fraction(now)){
@@ -167,7 +196,13 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
                 if(pump.mailbox.load()&4) continue;
                 amount=pace.fraction(clockSec());
                 if(!amount) continue;
-                flow.generate(cap.color[current],dest,amount);
+                Correction c{};
+                if(opt.mouse && GetForegroundWindow()==game){
+                    double t=clockSec();
+                    double lead=(t-lastMotion.load()<.002)?leadTime(pace.step):0;
+                    c=correction(prev,base,mouseCounts.load(),opt.sens,t-pace.anchor,lead);
+                }
+                flow.generate(cap.color[current],dest,amount,opt,c);
                 dst.release(flow.stream);
                 // Keep DXGI admission when replacing a prediction before Present.
                 if(pump.mailbox.load()&4) continue;
@@ -181,7 +216,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
     PostMessageW(ui,finished,0,0);
 }
 
-HWND picker,fps,button,stats,overlay,game;
+HWND picker,fps,button,stats,overlay;
 std::thread render;
 bool closing=false;
 void refresh(){
@@ -209,6 +244,14 @@ void follow(){
     ClientToScreen(game,&p);
     SetWindowPos(overlay,HWND_TOPMOST,p.x,p.y,r.right,r.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
+bool inputActive=false;
+void unregisterInput(){
+    if(inputActive){
+        RAWINPUTDEVICE device{1,2,RIDEV_REMOVE,nullptr};
+        RegisterRawInputDevices(&device,1,sizeof(device));
+        inputActive=false;
+    }
+}
 void toggle(HWND ui){
     if(render.joinable()){stop=true;return;}
     auto i=SendMessageW(picker,CB_GETCURSEL,0,0);
@@ -220,6 +263,20 @@ void toggle(HWND ui){
         MessageBoxW(ui,L"Select a window and enter 30 to 1000 FPS.",L"FG",MB_OK);
         return;
     }
+    Options opt;
+    auto on=[&](int id){return IsDlgButtonChecked(ui,id)==BST_CHECKED;};
+    opt.mouse=on(20);
+    opt.mask=(on(21)?1u:0u)|(on(22)?2u:0u)|(on(23)?4u:0u)|(on(23)&&on(24)?8u:0u);
+    opt.radius=int(GetDlgItemInt(ui,26,nullptr,FALSE));
+    wchar_t value[40]{},*end=nullptr;
+    GetDlgItemTextW(ui,25,value,40);
+    for(auto& ch:value) if(ch==L',') ch=L'.';
+    opt.sens=wcstof(value,&end);
+    if((opt.mouse && (!(opt.sens>0 && opt.sens<=20)||*end)) ||
+       (on(22) && (opt.radius<1||opt.radius>150))){
+        MessageBoxW(ui,L"Use sensitivity above 0 up to 20 and radius 1 to 150.",L"FG",MB_OK);
+        return;
+    }
     overlay=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_LAYERED,
         L"STATIC",L"",WS_POPUP,0,0,1,1,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
     if(!overlay||!SetLayeredWindowAttributes(overlay,0,255,LWA_ALPHA)){
@@ -227,6 +284,19 @@ void toggle(HWND ui){
         MessageBoxW(ui,L"Overlay creation failed",L"FG",MB_OK);
         return;
     }
+    if(opt.mouse){
+        RAWINPUTDEVICE device{1,2,RIDEV_INPUTSINK,ui};
+        if(!RegisterRawInputDevices(&device,1,sizeof(device))){
+            DestroyWindow(overlay);
+            MessageBoxW(ui,L"Mouse input unavailable. Disable mouse mode to continue.",L"FG",MB_OK);
+            return;
+        }
+        inputActive=true;
+        lastMotion=0;
+        mouseCounts.store(Counts{});
+        updateTiming();
+    }
+    for(int id=20;id<=26;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
     readyToShow=false;
     stop=false;
     failure.clear();
@@ -238,11 +308,28 @@ void toggle(HWND ui){
     ShowWindow(game,IsIconic(game)?SW_RESTORE:SW_SHOW);
     SetForegroundWindow(game);
     SetTimer(ui,1,100,nullptr);
-    render=std::thread(run,ui,overlay,pid,target);
+    render=std::thread(run,ui,overlay,pid,target,opt);
 }
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     switch(m){
+    case WM_INPUT:{
+        if(inputActive && GetForegroundWindow()==game){
+            RAWINPUT raw{};
+            UINT size=sizeof(raw);
+            if(GetRawInputData((HRAWINPUT)b,RID_INPUT,&raw,&size,sizeof(RAWINPUTHEADER))==sizeof(raw)
+                && raw.header.dwType==RIM_TYPEMOUSE && !(raw.data.mouse.usFlags&MOUSE_MOVE_ABSOLUTE)){
+                auto& d=raw.data.mouse;
+                if(d.lLastX||d.lLastY){
+                    auto v=mouseCounts.load();
+                    v.x+=d.lLastX; v.y+=d.lLastY;
+                    mouseCounts.store(v); lastMotion=clockSec();
+                }
+            }
+        }
+        return DefWindowProcW(w,m,a,b);}
     case WM_CREATE:{
+        LARGE_INTEGER freq{};
+        QueryPerformanceFrequency(&freq); frequency=freq.QuadPart;
         auto add=[&](const wchar_t* type,const wchar_t* label,DWORD style,int x,int y,int width,int height,int id){
             HWND child=CreateWindowW(type,label,WS_VISIBLE|WS_CHILD|style,x,y,width,height,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);
             SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
@@ -254,8 +341,23 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"STATIC",L"Dynamic target FPS",0,16,88,123,24,0);
         fps=add(L"EDIT",L"320",ES_NUMBER|WS_BORDER|ES_CENTER,146,84,70,24,11);
         button=add(L"BUTTON",L"Start",0,249,78,152,34,13);
-        stats=add(L"STATIC",L"Ready",0,16,131,390,24,0);
-        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,159,370,22,0);
+        auto checkBox=[&](const wchar_t* label,int x,int y,int width,int id,bool initial){
+            add(L"BUTTON",label,BS_AUTOCHECKBOX|WS_TABSTOP,x,y,width,22,id);
+            CheckDlgButton(w,id,initial?BST_CHECKED:BST_UNCHECKED);
+        };
+        checkBox(L"Mouse-driven prediction (CS2)",16,125,206,20,false);
+        add(L"STATIC",L"Sensitivity",0,237,129,82,20,0);
+        add(L"EDIT",L"1.5",ES_CENTER|WS_BORDER|WS_TABSTOP,324,124,76,24,25);
+        add(L"STATIC",L"CS2 protection   /   generated frames",0,16,166,375,20,0);
+        checkBox(L"HUD",16,192,78,21,true);
+        checkBox(L"Crosshair",101,192,114,22,true);
+        add(L"STATIC",L"Radius (px)",0,237,196,85,22,0);
+        add(L"EDIT",L"20",ES_NUMBER|ES_CENTER|WS_BORDER|WS_TABSTOP,324,191,76,24,26);
+        checkBox(L"Gun and hands",16,222,175,23,true);
+        checkBox(L"Left-handed view",237,222,160,24,false);
+        add(L"STATIC",L"Stop before changing settings. Radius scales from 1080p.",0,16,257,390,22,0);
+        stats=add(L"STATIC",L"Ready",0,16,290,390,24,0);
+        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,317,370,22,0);
         refresh();
         return 0;}
     case WM_COMMAND:
@@ -265,6 +367,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     case WM_HOTKEY: toggle(w);return 0;
     case WM_TIMER:{
         if(!readyToShow){SetWindowTextW(stats,L"Starting capture and CUDA...");return 0;}
+        if(inputActive) updateTiming();
         follow();
         auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" gen FPS  |  Grab to submit "+std::to_wstring(submitUs.load())+L" us";
         SetWindowTextW(stats,s.c_str());
@@ -272,6 +375,8 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     case finished:
         KillTimer(w,1);
         render.join();
+        unregisterInput();
+        for(int id=20;id<=26;++id) EnableWindow(GetDlgItem(w,id),TRUE);
         DestroyWindow(overlay);
         EnableWindow(picker,TRUE);
         EnableWindow(fps,TRUE);
@@ -305,8 +410,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V2",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,235,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V3",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,396,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;

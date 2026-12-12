@@ -77,9 +77,11 @@ struct Flow {
         out.outputBuffer=vectors.handle;
         ofCheck(api.nvOFExecute(session,&in,&out),"NVOFA execute");
     }
-    void generate(CUdeviceptr color,CUdeviceptr dest,float fraction){
+    void generate(CUdeviceptr color,CUdeviceptr dest,float fraction,Options opt,Correction c){
         int pitch=vectors.bytes/4;
-        void* args[]={&color,&stride,&vectors.ptr,&pitch,&dest,&w,&h,&fraction};
+        auto& prev=inputs[index^1];
+        void* args[]={&color,&stride,&vectors.ptr,&pitch,&dest,&w,&h,&fraction,
+                      &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prev.ptr,&prev.bytes};
         launch(warp,args);
     }
     void launch(CUfunction fn,void** args){
