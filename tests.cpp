@@ -1,3 +1,4 @@
+#include "autonomous.h"
 #include <cstdio>
 #include "camera.h"
 #include "pacing.h"
@@ -104,4 +105,23 @@ for(int hz:{60,64,100,120,160,0}){
  printf("%d Hz source, %d real, %d generated (%d without flow), first %.3f ms\n",hz,real,draws,noFlow,(first-1)*1000);
  assert(first<1.002 && draws+real>=318 && draws+real<=322);
 }
+    for(int rate:{60,240,320,500}){
+        OutputClock clock(rate,0);
+        SceneTime age;
+        int outputs=0;
+        double source=0,displacement=0;
+        for(int i=0;i<200000;i++){
+            double t=i*.00001;
+            if(t<clock.deadline) continue;
+            bool reset=t>=1 && source==0;
+            if(reset)source=t;
+            displacement+=age.advance(t-source,source?1./60:0,reset);
+            ++outputs;
+            clock.advance(t);
+        }
+        assert(outputs==rate*2);
+        assert(std::abs(displacement-1.5)<.0001);
+        clock.advance(9);
+        assert(clock.deadline>9 && clock.deadline<9.02);
+    }
 }

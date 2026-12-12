@@ -131,7 +131,7 @@ int main(){
         for(int pass=0;pass<3;pass++)for(int y=0;y<H;y++)for(int x=0;x<W;x++){
             blockIdx={x/32,y/8};threadIdx={x%32,y%8};
             if(!pass)condition6(input.data(),S,flow,W/4,masked.data(),W,H,age,mask,30,mx,my,0,0,nullptr,0,nullptr,codes.data());
-            else filter6(pass==1?masked.data():mid.data(),masked.data(),pass==1?mid.data():finalImage.data(),codes.data(),W,H,pass-1);
+            else filter6(pass==1?masked.data():mid.data(),masked.data(),pass==1?mid.data():finalImage.data(),codes.data(),W,H,pass-1,nullptr);
         }
         return finalImage[(H/2)*W+W/2];
     };
@@ -147,4 +147,27 @@ int main(){
     assert(simulate(0,0,0,.6f,vec.data()).x>zero.x);
     assert(simulate(-.3f,0,0,.6f,vec.data()).x<zero.x);
     assert(fabsf(conditioned(100,0,0,0)-16)<.00001f);
+    // V7 starts with one capture, then reads the last prediction. No flow,
+    // additional capture, or earlier prediction is required to seed the loop.
+    std::vector<uchar4> hist(W*H);
+    auto tick7=[&](float dx,int fresh,unsigned mask=0){
+        for(int pass=0;pass<3;pass++)for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+            blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+            if(pass==0)step7(input.data(),S,nullptr,0,masked.data(),W,H,0,mask,25,dx,0,0,0,
+                          nullptr,0,nullptr,codes.data(),hist.data(),fresh);
+            else filter6(pass==1?masked.data():mid.data(),masked.data(),pass==1?mid.data():finalImage.data(),
+                         codes.data(),W,H,pass-1,pass==2?hist.data():nullptr);
+        }
+        return int(hist[H/2*W+W/2].x);
+    };
+    int seed=tick7(0,1),value=seed;
+    for(int j=0;j<10;++j){
+        int moved=tick7(.04f,0);
+        assert(moved>value);value=moved;
+    }
+    assert(value>seed+32); // exceeded the one-tick filter radius
+    assert(tick7(0,0)==value);
+    assert(tick7(-.04f,0)<value);
+    assert(tick7(0,1)==seed);
+    for(int j=0;j<5;++j) assert(tick7(.04f,0,2)==seed);
 }

@@ -1,7 +1,7 @@
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <dwmapi.h>
+#include "autonomous.h"
 #include "camera.h"
 #include <d3d11.h>
 #include <dxgi1_6.h>
@@ -31,231 +31,142 @@ double clockSec(){
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
-struct Event {
-    HANDLE h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
-    Event(){if(!h) throw std::runtime_error("Event creation failed");}
-    ~Event(){CloseHandle(h);}
-};
-
 HWND game{};
-HANDLE inputWake{};
 std::atomic<Counts> mouseCounts{};
 std::atomic<double> lastMotion{};
-std::atomic<long long> blank{},period{};
-long long frequency{};
-void updateTiming(){
-    DWM_TIMING_INFO ti{};
-    ti.cbSize=sizeof(ti);
-    if(SUCCEEDED(DwmGetCompositionTimingInfo(nullptr,&ti)) && ti.qpcRefreshPeriod && ti.qpcVBlank){
-        period=ti.qpcRefreshPeriod;
-        blank=ti.qpcVBlank;
-    }else period=0;
-}
-double leadTime(double step){
-    LARGE_INTEGER tick{};
-    QueryPerformanceCounter(&tick);
-    auto span=period.load(),phase=blank.load();
-    if(span>0 && phase>0 && frequency>0 && std::abs(tick.QuadPart-phase)<frequency){
-        auto elapsed=((tick.QuadPart-phase)%span+span)%span;
-        return std::min(.003,double(span-elapsed)/frequency);
-    }
-    return std::min(.003,step*.5);
-}
-// Single producer. Only the published slot may be claimed by the renderer.
-// The producer owns a spare and may replace an unclaimed frame without queuing.
-struct Pump {
+std::atomic<bool> stop{},readyToShow{};
+std::atomic<int> realRate{},generatedRate{},imageAgeMs{};
+std::string failure;
+constexpr UINT finished=WM_APP+1;
+
+// Three disjoint roles: rendering, published, and worker. A published scene
+// can be replaced until claimed. A render fence protects its eventual reuse.
+struct Updates {
     Capture& cap;
-    double stamp[3]{};
-    Counts counts[3]{};
+    Flow& flow;
+    Flow::Snapshot scene[3];
     std::atomic<int> mailbox{2};
     std::atomic<bool> done{},failed{};
     std::string error;
-    Event wake;
     std::thread worker;
     CUevent reusable[3]{};
-    explicit Pump(Capture& c):cap(c){}
-    void start(){
+    Updates(Capture& c,Flow& f):cap(c),flow(f){}
+    void start(Options opt){
         for(auto& e:reusable) check(cuEventCreate(&e,CU_EVENT_DISABLE_TIMING|CU_EVENT_BLOCKING_SYNC));
-        worker=std::thread([this]{
-            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
+        for(auto& s:scene) flow.prepare(s);
+        worker=std::thread([this,opt]{
             bool pushed=false;
             try{
                 check(cuCtxPushCurrent(cap.ctx));
                 pushed=true;
+                Counts previous=scene[0].mouse;
+                double last=scene[0].stamp;
+                flow.convert(cap.color[0]);
+                check(cuStreamSynchronize(flow.stream));
                 int slot=1;
                 while(!done){
-                    // A dropped, unclaimed capture may still be in flight.
-                    check(cuEventSynchronize(cap.ready[slot]));
                     check(cuEventSynchronize(reusable[slot]));
                     cap.grab(slot);
-                    counts[slot]=mouseCounts.load();
-                    stamp[slot]=clockSec();
+                    auto& s=scene[slot];
+                    s.mouse=mouseCounts.load();
+                    s.stamp=clockSec();
+                    s.interval=s.stamp-last;
+                    s.paired=s.interval>.0005 && s.interval<=.05;
+                    if(!s.paired) s.interval=0;
+                    check(cuStreamWaitEvent(flow.stream,cap.ready[slot],0));
+                    flow.convert(cap.color[slot]);
+                    if(s.paired) flow.estimate();
+                    if(s.paired && opt.continuous && s.stamp-lastMotion.load()<.1 && GetForegroundWindow()==game)
+                        flow.track(correction(previous,s.mouse,s.mouse,opt.sens,0,0));
+                    else if(flow.tracked) flow.resetTracking();
+                    flow.snapshot(s);
+                    previous=s.mouse; last=s.stamp;
                     slot=mailbox.exchange(slot|4)&3;
-                    SetEvent(wake.h);
                 }
-            }catch(const std::exception& ex){
-                error=ex.what();
-                failed=true;
-                SetEvent(wake.h);
-            }
+            }catch(const std::exception& e){error=e.what();failed=true;}
             if(pushed){CUcontext old;cuCtxPopCurrent(&old);}
         });
     }
-    ~Pump(){
+    ~Updates(){
         done=true;
         if(worker.joinable()) worker.join();
+        cuStreamSynchronize(flow.output);
+        cuStreamSynchronize(flow.stream);
         for(auto e:reusable) if(e) cuEventDestroy(e);
     }
 };
 
-std::atomic<bool> stop{},readyToShow{};
-std::atomic<int> realRate{},generatedRate{},submitUs{};
-std::string failure;
-constexpr UINT finished=WM_APP+1;
 void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
     try{
         Capture cap;
         cap.open(pid);
         Display display;
         display.init(cap);
+        check(cuEventSynchronize(cap.ready[0]));
+        Counts seed=mouseCounts.load();
+        double seedTime=clockSec();
         Flow flow;
-        flow.init(cap);
-        if(opt.interactive) flow.enableInteractive();
-        Counts initial=mouseCounts.load();
-        double initialTime=clockSec();
+        flow.init(cap,opt.single);
         display.attach(overlay,cap);
-        Pump pump(cap);
-        Pacing pace(target);
-        Counts base=initial,prev=initial;
-        MouseClock mouse;
-        mouse.shown=base;
-        auto wantsMouse=[&]{
-            return opt.mouse && mouse.pending(mouseCounts.load()) && GetForegroundWindow()==game;
-        };
-        int current=0,output=0,real=0,generated=0;
-        double lastReport=clockSec(),totalDelay=0; int samples=0;
-        auto showReal=[&]{
-            auto& src=display.raw[current];
-            check(cuStreamWaitEvent(flow.stream,cap.ready[current],0));
-            flow.convert(src.ptr);
-            bool active=opt.continuous && pace.interval>0 && pace.interval<=.05 &&
-                        clockSec()-lastMotion.load()<.100 && GetForegroundWindow()==game;
-            if(active){
-                // Keep the source untouched for future predictions. The view of
-                // this capture gets the same outstanding mouse rotation as them.
-                flow.estimate();
-                flow.track(correction(prev,base,base,opt.sens,0,0));
-                auto& dst=display.synthetic[output^=1];
-                auto dest=dst.map(flow.stream);
-                Counts live=mouseCounts.load();
-                auto c=correction(prev,base,live,opt.sens,0,0);
-                flow.generate(src.ptr,dest,0,opt,c);
-                dst.release(flow.stream);
-                totalDelay+=clockSec()-pace.anchor;
-                ++samples;
-                display.present(dst,true);
-                mouse.shown=live;
-                ++real;
-                return;
-            }
-            if(flow.tracked) flow.resetTracking();
-            src.release(flow.stream);
-            if(pace.anchor>0){totalDelay+=clockSec()-pace.anchor; ++samples;}
-            display.present(src,false);
-            ++real;
-            // Submit flow before CUDA waits for the real frame draw to retire.
-            if(pace.interval>0) flow.estimate();
-            // Keep the new pointer for CUDA predictions and future capture.
-            cap.color[current]=src.map(flow.stream);
-        };
-        showReal();
-        readyToShow=true;
-        pump.start();
-        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-        pace.deadline=clockSec()+pace.step;
+        Updates updates(cap,flow);
+        updates.scene[0].mouse=seed;
+        updates.scene[0].stamp=seedTime;
+        int current=0,index=0,frames=0,corrections=0;
+        bool first=true;
+        Counts last=seed;
+        SceneTime timeline;
         HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
-        struct Close {HANDLE h;~Close(){if(h) CloseHandle(h);}} closer{timer};
-        bool admitted=false;
+        struct Close {HANDLE h;~Close(){if(h)CloseHandle(h);}} closer{timer};
+        double report=clockSec();
+        OutputClock tick(target,report);
         while(!stop){
-            if(pump.failed) throw std::runtime_error(pump.error);
-            double now=clockSec();
-            if(now-lastReport>=1){
-                realRate=int(real/(now-lastReport)+.5);
-                generatedRate=int(generated/(now-lastReport)+.5);
-                submitUs=samples?int(totalDelay*1e6/samples+.5):0;
-                totalDelay=0; samples=0;
-                real=generated=0;
-                lastReport=now;
-            }
-            bool fresh=(pump.mailbox.load()&4)!=0;
-            bool input=wantsMouse();
-            double wake=pace.wakeTime(fresh);
-            if(input && !fresh) wake=std::min(wake,mouse.due(pace.deadline,pace.step));
-            double left=wake-now;
+            if(updates.failed) throw std::runtime_error(updates.error);
+            double left=tick.deadline-clockSec();
             if(left>0){
-                // A real frame can take the next slot early, once per slot.
-                bool interruptible=!fresh;
                 if(timer && left>.00025){
                     LARGE_INTEGER due{};
                     due.QuadPart=-LONGLONG((left-.00012)*1e7);
-                    if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
-                        HANDLE waits[]={timer,pump.wake.h,inputWake};
-                        WaitForMultipleObjects(interruptible?(opt.mouse&&!input?3:2):1,waits,FALSE,20);
-                    }
+                    if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer,20);
                 }else YieldProcessor();
                 continue;
             }
-            if(!(pump.mailbox.load()&4)&&!pace.fraction(now)&&!input){
-                HANDLE events[]={pump.wake.h,inputWake};
-                WaitForMultipleObjects(opt.mouse?2:1,events,FALSE,10);
-                continue;
+            DWORD rc=WaitForSingleObject(display.available,10);
+            if(rc==WAIT_TIMEOUT) continue;
+            if(rc!=WAIT_OBJECT_0) throw std::runtime_error("DXGI wait failed");
+            bool fresh=first;
+            if(updates.mailbox.load()&4){
+                check(cuEventRecord(updates.reusable[current],flow.output));
+                current=updates.mailbox.exchange(current)&3;
+                ++corrections;
+                fresh=true;
             }
-            if(!admitted){
-                DWORD rc=WaitForSingleObject(display.available,10);
-                if(rc==WAIT_TIMEOUT) continue;
-                if(rc!=WAIT_OBJECT_0) throw std::runtime_error("DXGI wait failed");
-                admitted=true;
+            auto& s=updates.scene[current];
+            auto& dst=display.synthetic[index^=1];
+            auto dest=dst.map(flow.output);
+            double now=clockSec();
+            Counts live=mouseCounts.load();
+            auto c=correction(s.mouse,fresh?s.mouse:last,live,opt.sens,0,0);
+            c.oldX=c.oldY=0;
+            if(!opt.mouse || GetForegroundWindow()!=game) c={};
+            float dt=timeline.advance(now-s.stamp,s.interval,fresh);
+            flow.draw(cap.color[current],dest,s,fresh,dt,opt,c);
+            dst.release(flow.output);
+            display.present(dst,true);
+            last=live;
+            ++frames;
+            if(first){
+                first=false;
+                readyToShow=true;
+                if(!opt.single)updates.start(opt);
             }
-            now=clockSec();
-            bool isReal=(pump.mailbox.load()&4)!=0;
-            if(isReal){
-                check(cuEventRecord(pump.reusable[current],flow.stream));
-                current=pump.mailbox.exchange(current)&3;
-                prev=base; base=pump.counts[current];
-                mouse.shown=base;
-                mouse.settle=false;
-                pace.accept(pump.stamp[current]);
-                showReal();
-            }else{
-                auto& dst=display.synthetic[output^=1];
-                auto dest=dst.map(flow.stream);
-                if((pump.mailbox.load()&4) && !wantsMouse()) continue;
-                float amount=pace.fraction(clockSec());
-                bool direct=wantsMouse();
-                if(!amount && !direct) continue;
-                Counts live=base;
-                double lead=0;
-                Correction c{};
-                if(opt.mouse && GetForegroundWindow()==game){
-                    double t=clockSec();
-                    live=mouseCounts.load();
-                    lead=(!opt.interactive && !opt.continuous && amount>0 && t-lastMotion.load()<.002)?leadTime(pace.step):0;
-                    c=correction(prev,base,live,opt.sens,t-(pace.anchor?pace.anchor:initialTime),lead);
-                }
-                flow.generate(cap.color[current],dest,amount,opt,c);
-                dst.release(flow.stream);
-                // Finish an in-flight mouse update even if capture completed meanwhile.
-                if((pump.mailbox.load()&4) && !direct) continue;
-                display.present(dst,true);
-                if(opt.mouse){
-                    if(direct && mouse.lastDraw<0 && now<pace.deadline)
-                        pace.deadline=now;
-                    mouse.sent(live,now,lead>0 && (live.x!=base.x || live.y!=base.y));
-                }
-                ++generated;
+            if(now-report>=1){
+                realRate=int(corrections/(now-report)+.5);
+                generatedRate=int(frames/(now-report)+.5);
+                imageAgeMs=int(std::min(999999.,(now-s.stamp)*1000));
+                frames=corrections=0;
+                report=now;
             }
-            admitted=false;
-            pace.advance(now,isReal);
+            tick.advance(now);
         }
     }catch(const std::exception& ex){failure=ex.what();}
     PostMessageW(ui,finished,0,0);
@@ -311,7 +222,7 @@ void toggle(HWND ui){
     Options opt;
     auto on=[&](int id){return IsDlgButtonChecked(ui,id)==BST_CHECKED;};
     opt.mouse=on(20);
-    opt.interactive=on(29);
+    opt.single=on(29);
     opt.continuous=opt.mouse && on(28);
     opt.mask=(on(21)?1u:0u)|(on(22)?2u:0u)|(on(23)?4u:0u)|(on(23)&&on(24)?8u:0u);
     if(on(27)) opt.mask|=16u;
@@ -342,13 +253,13 @@ void toggle(HWND ui){
         inputActive=true;
         lastMotion=0;
         mouseCounts.store(Counts{});
-        updateTiming();
+
     }
     for(int id=20;id<=29;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
     readyToShow=false;
     stop=false;
     failure.clear();
-    submitUs=realRate=generatedRate=0;
+    imageAgeMs=realRate=generatedRate=0;
     EnableWindow(picker,FALSE);
     EnableWindow(fps,FALSE);
     EnableWindow(GetDlgItem(ui,12),FALSE);
@@ -370,14 +281,13 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
                 if(d.lLastX||d.lLastY){
                     auto v=mouseCounts.load();
                     v.x+=d.lLastX; v.y+=d.lLastY;
-                    mouseCounts.store(v); lastMotion=clockSec(); SetEvent(inputWake);
+                    mouseCounts.store(v); lastMotion=clockSec();
                 }
             }
         }
         return DefWindowProcW(w,m,a,b);}
     case WM_CREATE:{
-        LARGE_INTEGER freq{};
-        QueryPerformanceFrequency(&freq); frequency=freq.QuadPart;
+
         auto add=[&](const wchar_t* type,const wchar_t* label,DWORD style,int x,int y,int width,int height,int id){
             HWND child=CreateWindowW(type,label,WS_VISIBLE|WS_CHILD|style,x,y,width,height,w,(HMENU)(INT_PTR)id,GetModuleHandleW(nullptr),nullptr);
             SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
@@ -386,7 +296,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"STATIC",L"NvFBC PID   /   CUDA   /   NVOFA 4 x 4 FAST",0,16,15,360,20,0);
         picker=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,42,300,340,10);
         add(L"BUTTON",L"Refresh",0,325,40,76,25,12);
-        add(L"STATIC",L"Dynamic target FPS",0,16,88,123,24,0);
+        add(L"STATIC",L"Output target FPS",0,16,88,123,24,0);
         fps=add(L"EDIT",L"320",ES_NUMBER|WS_BORDER|ES_CENTER,146,84,70,24,11);
         button=add(L"BUTTON",L"Start",0,249,78,152,34,13);
         auto checkBox=[&](const wchar_t* label,int x,int y,int width,int id,bool initial){
@@ -396,7 +306,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         checkBox(L"Raw mouse input (CS2)",16,125,206,20,true);
         add(L"STATIC",L"Sensitivity",0,237,129,82,20,0);
         add(L"EDIT",L"1.5",ES_CENTER|WS_BORDER|WS_TABSTOP,324,124,76,24,25);
-        checkBox(L"Continuous camera (correct incoming frames)",16,157,385,28,true);
+        checkBox(L"Track camera during live updates",16,157,385,28,true);
         checkBox(L"HUD",16,192,78,21,true);
         checkBox(L"Crosshair",101,192,114,22,true);
         add(L"STATIC",L"Radius (px)",0,237,196,85,22,0);
@@ -404,7 +314,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         checkBox(L"Gun and hands",16,222,175,23,true);
         checkBox(L"Left-handed view",237,222,160,24,false);
         checkBox(L"Lock full regions (also holds background still)",16,252,380,27,false);
-        checkBox(L"V6 interactive prediction (off uses V5)",16,280,380,29,true);
+        checkBox(L"Single capture test (no live updates)",16,280,380,29,false);
         add(L"STATIC",L"Stop before changing settings. Radius scales from 1080p.",0,16,312,390,22,0);
         stats=add(L"STATIC",L"Ready",0,16,344,390,24,0);
         add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,372,370,22,0);
@@ -417,9 +327,9 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     case WM_HOTKEY: toggle(w);return 0;
     case WM_TIMER:{
         if(!readyToShow){SetWindowTextW(stats,L"Starting capture and CUDA...");return 0;}
-        if(inputActive) updateTiming();
+
         follow();
-        auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" gen FPS  |  Grab to submit "+std::to_wstring(submitUs.load())+L" us";
+        auto s=std::to_wstring(realRate.load())+L" updates/s   |   "+std::to_wstring(generatedRate.load())+L" output FPS   |   Image age "+std::to_wstring(imageAgeMs.load())+L" ms";
         SetWindowTextW(stats,s.c_str());
         return 0;}
     case finished:
@@ -452,7 +362,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
         MessageBoxW(nullptr,L"NVIDIA CUDA driver missing.",L"FG",MB_ICONERROR);
         return 1;
     }
-    Event motionEvent; inputWake=motionEvent.h;
+
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};
     wc.lpfnWndProc=windowProc;
@@ -461,7 +371,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V6",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V7",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,450,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

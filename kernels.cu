@@ -246,7 +246,7 @@ __device__ float edge6(float a,float b,float c,float d,float e,float dist){
     return a+255.f*clampSym(out,.12f)*fminf(1.f,dist);
 }
 extern "C" __global__ void filter6(const uchar4* src,const uchar4* orig,uchar4* dst,
-                                  const float2* code,int w,int h,int vertical){
+                                  const float2* code,int w,int h,int vertical,uchar4* result){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w || y>=h) return;
     int i=y*w+x,step=vertical?w:1,n=vertical?h:w,p=vertical?y:x;
@@ -282,4 +282,39 @@ extern "C" __global__ void filter6(const uchar4* src,const uchar4* orig,uchar4* 
     }
     dst[i]=make_uchar4(byte6(mixf(r,original.x,keep)),byte6(mixf(g,original.y,keep)),
                        byte6(mixf(b,original.z,keep)),vertical?255:original.w);
+    if(result) result[i]=dst[i];
+}
+extern "C" __global__ void step7(const uchar4* color,int stride,const short2* field,
+   int pitch,uchar4* masked,int w,int h,float age,unsigned mask,int radius,
+   float mx,float my,float ox,float oy,const unsigned char* prev,int prevPitch,
+   const float* state,float2* code,const uchar4* history,int fresh){
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w || y>=h) return;
+    int i=y*w+x;
+    uchar4 pixel=color[y*stride+x];
+    pixel.w=(mask&7)?byte6(255*selective(x,y,w,h,mask,radius,color,stride,prev,prevPitch,field,pitch)):0;
+    if(!fresh && pixel.w<255){
+        uchar4 last=history[i];
+        float k=pixel.w/255.f;
+        pixel.x=byte6(mixf(last.x,pixel.x,k));
+        pixel.y=byte6(mixf(last.y,pixel.y,k));
+        pixel.z=byte6(mixf(last.z,pixel.z,k));
+    }
+    masked[i]=pixel;
+    if(state){
+        if(fresh){mx+=state[0];my+=state[3];}
+        ox=state[1];oy=state[4];
+    }
+    float2 local=make_float2(0,0);
+    if(field && age>0){
+        float u=fmaxf(0.f,(x-1.5f)*.25f),v=fmaxf(0.f,(y-1.5f)*.25f);
+        int a=int(u),b=int(v),c=min(a+1,(w-1)/4),d=min(b+1,(h-1)/4);
+        local=blend(blend(motion(field,pitch,a,b),motion(field,pitch,c,b),u-a),
+                    blend(motion(field,pitch,a,d),motion(field,pitch,c,d),u-a),v-b);
+    }
+    // Screen position, incremental mouse angle and past input as local features.
+    float f=h*(2.f/3.f),u=(x+.5f-w*.5f)/f,v=(y+.5f-h*.5f)/f;
+    float xx=f*(1+u*u),xy=f*u*v,yy=f*(1+v*v);
+    code[i]=make_float2(conditioned(xx*mx+xy*my,xx*ox+xy*oy,local.x,age),
+                        conditioned(yy*my+xy*mx,yy*oy+xy*ox,local.y,age));
 }
