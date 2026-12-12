@@ -31,7 +31,7 @@ struct Capture {
     CUcontext ctx{};
     CUdeviceptr color[3]{};
     DWORD pid{},width{},height{},stride{},capacity{};
-    CUevent ready{};
+    CUevent ready[3]{};
     void open(DWORD target){
         pid=target;
         check(cuInit(0));
@@ -71,7 +71,7 @@ struct Capture {
         sp.format=NVFBC_TOCUDA_ARGB;
         fbc(reinterpret_cast<int(*)(void*,void*)>(methods[1])(session,&sp),"Capture setup");
 
-        check(cuEventCreate(&ready,CU_EVENT_DISABLE_TIMING|CU_EVENT_BLOCKING_SYNC));
+        for(auto& e:ready) check(cuEventCreate(&e,CU_EVENT_DISABLE_TIMING|CU_EVENT_BLOCKING_SYNC));
     }
     void grab(int slot){
         FrameInfo info{};
@@ -87,13 +87,12 @@ struct Capture {
            (width && (info.w!=width || info.h!=height || info.bw!=stride)))
             throw std::runtime_error("Capture changed. Restart FG.");
         if(!width){width=info.w;height=info.h;stride=info.bw;}
-        check(cuEventRecord(ready,0));
-        check(cuEventSynchronize(ready));
+        check(cuEventRecord(ready[slot],0));
     }
     ~Capture(){
         if(ctx){
             cuCtxSynchronize();
-            if(ready) cuEventDestroy(ready);
+            for(auto e:ready) if(e) cuEventDestroy(e);
             cuCtxPopCurrent(&ctx);
         }
         if(session) reinterpret_cast<int(*)(void*)>(methods[5])(session);

@@ -2,6 +2,12 @@
 #include <cassert>
 int main(){
     Pacing p(320);
+    p.deadline=1+p.step;
+    assert(!p.due(1.001,false) && p.due(1.001,true));
+    p.advance(1.001);
+    assert(!p.due(1.002,true));
+    assert(p.due(1.004,true) && !p.due(1.004,false));
+    assert(p.due(1.007,false));
     int real=0,generated=0;
     p.deadline=1;
     for(int i=0;i<320;i++){
@@ -20,3 +26,4 @@ int main(){
     p.advance(3);
     assert(p.deadline>3 && p.deadline<3.004);
 }
+

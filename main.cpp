@@ -57,6 +57,8 @@ struct Pump {
                 pushed=true;
                 int slot=1;
                 while(!done){
+                    // A dropped, unclaimed capture may still be in flight.
+                    check(cuEventSynchronize(cap.ready[slot]));
                     check(cuEventSynchronize(reusable[slot]));
                     cap.grab(slot);
                     stamp[slot]=clockSec();
@@ -79,7 +81,7 @@ struct Pump {
 };
 
 std::atomic<bool> stop{},readyToShow{};
-std::atomic<int> realRate{},generatedRate{};
+std::atomic<int> realRate{},generatedRate{},submitUs{};
 std::string failure;
 constexpr UINT finished=WM_APP+1;
 void run(HWND ui,HWND overlay,DWORD pid,int target){
@@ -94,11 +96,13 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
         Pump pump(cap);
         Pacing pace(target);
         int current=0,output=0,real=0,generated=0;
-        double lastReport=clockSec();
+        double lastReport=clockSec(),totalDelay=0; int samples=0;
         auto showReal=[&]{
             auto& src=display.raw[current];
+            check(cuStreamWaitEvent(flow.stream,cap.ready[current],0));
             flow.convert(src.ptr);
             src.release(flow.stream);
+            if(pace.anchor>0){totalDelay+=clockSec()-pace.anchor; ++samples;}
             display.present(src,false);
             ++real;
             // Submit flow before CUDA waits for the real frame draw to retire.
@@ -120,15 +124,23 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
             if(now-lastReport>=1){
                 realRate=int(real/(now-lastReport)+.5);
                 generatedRate=int(generated/(now-lastReport)+.5);
+                submitUs=samples?int(totalDelay*1e6/samples+.5):0;
+                totalDelay=0; samples=0;
                 real=generated=0;
                 lastReport=now;
             }
             double left=pace.deadline-now;
-            if(left>0){
+            if(!pace.due(now,(pump.mailbox.load()&4)!=0)){
+                // A real frame can take the next slot early, once per slot.
+                bool interruptible=left<=pace.step;
+                if(!interruptible) left-=pace.step;
                 if(timer && left>.00025){
                     LARGE_INTEGER due{};
                     due.QuadPart=-LONGLONG((left-.00012)*1e7);
-                    if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)) WaitForSingleObject(timer,20);
+                    if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
+                        HANDLE waits[]={timer,pump.wake.h};
+                        WaitForMultipleObjects(interruptible?2:1,waits,FALSE,20);
+                    }
                 }else YieldProcessor();
                 continue;
             }
@@ -150,8 +162,14 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
                 showReal();
             }else if(float amount=pace.fraction(now)){
                 auto& dst=display.synthetic[output^=1];
-                flow.generate(cap.color[current],dst.map(flow.stream),amount);
+                auto dest=dst.map(flow.stream);
+                if(pump.mailbox.load()&4) continue;
+                amount=pace.fraction(clockSec());
+                if(!amount) continue;
+                flow.generate(cap.color[current],dest,amount);
                 dst.release(flow.stream);
+                // Keep DXGI admission when replacing a prediction before Present.
+                if(pump.mailbox.load()&4) continue;
                 display.present(dst,true);
                 ++generated;
             }else continue;
@@ -211,7 +229,7 @@ void toggle(HWND ui){
     readyToShow=false;
     stop=false;
     failure.clear();
-    realRate=generatedRate=0;
+    submitUs=realRate=generatedRate=0;
     EnableWindow(picker,FALSE);
     EnableWindow(fps,FALSE);
     EnableWindow(GetDlgItem(ui,12),FALSE);
@@ -247,7 +265,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     case WM_TIMER:{
         if(!readyToShow){SetWindowTextW(stats,L"Starting capture and CUDA...");return 0;}
         follow();
-        auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" generated FPS submitted";
+        auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" gen FPS  |  Grab to submit "+std::to_wstring(submitUs.load())+L" us";
         SetWindowTextW(stats,s.c_str());
         return 0;}
     case finished:
@@ -286,7 +304,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V2",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,235,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

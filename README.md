@@ -1,4 +1,4 @@
-# FG Dynamic for Windows x64
+# FG Dynamic V2 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -9,6 +9,17 @@ return to the game and resume rendering so the capture call can finish.
 The driver must supply NvFBC64.dll, nvcuda.dll and nvofapi64.dll and permit
 NvFBC CUDA PID capture. No CUDA toolkit or separate runtime is required to run.
 A protected or unavailable session stops the app. There is no capture fallback.
+
+## V2 timing
+
+Fresh captures can wake the timer and take the next output slot early.
+The following gap can grow, especially at uneven source rates. DXGI must
+still admit each frame. Pending predictions can be dropped until submission.
+CUDA waits on a per-slot capture event. The capture thread checks completion
+before reusing a buffer. Grab to submit is a one-second mean in microseconds
+from grab return and event recording to the start of the D3D draw routine.
+It excludes capture time, pending GPU work, presentation and scanout. Zero
+can indicate no samples. It does not measure input latency.
 
 ## Pipeline
 

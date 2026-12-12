@@ -15,6 +15,9 @@ struct Pacing {
         if(interval<=0||age<=0||age>std::min(0.050,interval*1.15)) return 0;
         return float(std::min(1.0,age/interval));
     }
+    bool due(double now,bool fresh) const {
+        return now>=deadline || (fresh && deadline-now<=step);
+    }
     void advance(double now){
         deadline+=step;
         if(deadline<=now) deadline=now+step;
