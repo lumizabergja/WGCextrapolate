@@ -31,43 +31,72 @@ __device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int
     int delta=int(cur[i])-prev[int(sy+.5f)*w+int(sx+.5f)];
     return min(32,delta<0?-delta:delta);
 }
-#ifndef CPU_TEST
-extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy){
-    __shared__ int sums[256];
-    int i=threadIdx.x,id=blockIdx.x;
-    sums[i]=sampleCost(prev,cur,w,h,i,id,fx,fy)+sampleCost(prev,cur,w,h,i+256,id,fx,fy);
-    __syncthreads();
-    for(int n=128;n;n>>=1){
-        if(i<n) sums[i]+=sums[i+n];
-        __syncthreads();
-    }
-    if(!i) cost[id]=sums[0];
+// Stage zero evaluates 17x17 translations of 4x4 box averages.
+// Stage one always checks two 7x7 neighborhoods plus stationary.
+extern "C" __global__ void shrink(const Gray* src,Gray* dst,int w,int h){
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w/4||y>=h/4)return;
+    int sum=0;
+    for(int a=0;a<4;a++)for(int b=0;b<4;b++)sum+=src[(4*y+a)*w+4*x+b];
+    dst[y*(w/4)+x]=Gray((sum+8)/16);
 }
-#endif
-__device__ int rankShift(const int* costs,int i){
-    int x=i%65-32,y=i/65-32;
-    return costs[i]*4096+x*x+y*y;
+__device__ int candidate(int slot,int stage,const int* shift,int anchor){
+    if(!stage)return (slot/17*4)*65+slot%17*4;
+    if(slot==98)return 2112;
+    int x=slot<49?anchor%65-32:shift[0];
+    int y=slot<49?anchor/65-32:shift[1];
+    return min(64,max(0,y+slot%49/7+29))*65+min(64,max(0,x+slot%7+29));
 }
-__device__ void selectShift(const int* costs,int id,int* shift){
-    // Reject weak evidence and unrelated frames. Preserve one previous shift.
-    int best=costs[id],zero=costs[2112];
+__device__ int rankShift(int scoreValue,int id){
+    int x=id%65-32,y=id/65-32;
+    return scoreValue*4096+x*x+y*y;
+}
+__device__ void selectShift(int best,int zero,int id,int* shift){
     bool ok=best<512*16 && best*10+512<zero*9;
     shift[2]=shift[0];shift[3]=shift[1];
-    shift[0]=ok?id%65-32:0; shift[1]=ok?id/65-32:0;
+    shift[0]=ok?id%65-32:0;shift[1]=ok?id/65-32:0;
     shift[4]=best<512*16;
 }
+__device__ int evaluate(const Gray* prev,const Gray* cur,int w,int h,float fx,float fy,const int* shift,int stage,int slot,int i,int anchor){
+    int id=candidate(slot,stage,shift,anchor);
+    if(!stage){
+        id=(slot/17+24)*65+slot%17+24;
+        w/=4;h/=4;fx*=.25f;fy*=.25f;
+    }
+    return stage?sampleCost(prev,cur,w,h,i,id,fx,fy)+sampleCost(prev,cur,w,h,i+256,id,fx,fy)
+                 :sampleCost(prev,cur,w,h,i*2+(i/16%2),id,fx,fy);
+}
 #ifndef CPU_TEST
-extern "C" __global__ void choose(const int* costs,int* shift){
-    __shared__ int ids[256];
-    int i=threadIdx.x,best=2112;
-    for(int j=i;j<4225;j+=256) if(rankShift(costs,j)<rankShift(costs,best)) best=j;
-    ids[i]=best;
+extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy,int* shift,int stage){
+    __shared__ int sums[256];
+    int i=threadIdx.x,slot=blockIdx.x;
+    sums[i]=evaluate(prev,cur,w,h,fx,fy,shift,stage,slot,i,stage?cost[289]:2112);
     __syncthreads();
     for(int n=128;n;n>>=1){
-        if(i<n&&rankShift(costs,ids[i+n])<rankShift(costs,ids[i])) ids[i]=ids[i+n];
+        if(i<n)sums[i]+=sums[i+n];
         __syncthreads();
     }
-    if(!i) selectShift(costs,ids[0],shift);
+    if(!i)cost[slot]=sums[0];
+}
+extern "C" __global__ void choose(int* cost,int* shift,int stage){
+    __shared__ int ranks[256],slots[256];
+    int i=threadIdx.x,best=2147483647,slot=0;
+    int anchor=stage?cost[289]:2112;
+    for(int j=i;j<(stage?99:289);j+=256){
+        int r=rankShift(cost[j],candidate(j,stage,shift,anchor));
+        if(r<best){best=r;slot=j;}
+    }
+    ranks[i]=best;slots[i]=slot;
+    __syncthreads();
+    for(int n=128;n;n>>=1){
+        if(i<n&&ranks[i+n]<ranks[i]){ranks[i]=ranks[i+n];slots[i]=slots[i+n];}
+        __syncthreads();
+    }
+    if(!i){
+        int id=candidate(slots[0],stage,shift,anchor);
+        if(stage)selectShift(cost[slots[0]],cost[98],id,shift);
+        else cost[289]=id;
+    }
 }
 #endif
 // Compare a fixed screen sample to the one predicted by the camera.

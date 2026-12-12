@@ -21,15 +21,34 @@ int main(){
     std::vector<Gray> prev(w*h),cur(w*h),old(w*h);
     std::vector<uchar4> raw(stride*h),out(w*h);
     for(auto& x:prev)x=rng()%256;
-    int shift[5]{},costs[4225];
+    int shift[5]{};
+    std::vector<Gray> left((w/4)*(h/4)),right(left.size());
     auto estimate=[&](float fx=0,float fy=0){
-        int best=0;
-        for(int id=0;id<4225;id++){
-            costs[id]=0;
-            for(int n=0;n<512;n++) costs[id]+=sampleCost(prev.data(),cur.data(),w,h,n,id,fx,fy);
-            if(rankShift(costs,id)<rankShift(costs,best))best=id;
+        for(int y=0;y<h/4;y++)for(int x=0;x<w/4;x++){
+            blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+            shrink(prev.data(),left.data(),w,h);
+            shrink(cur.data(),right.data(),w,h);
         }
-        selectShift(costs,best,shift);
+        int anchor=2112;
+        for(int stage=0;stage<2;stage++){
+            int ranks[256],slots[256],cost[289]{};
+            for(int i=0;i<256;i++){
+                ranks[i]=2147483647;slots[i]=0;
+                for(int j=i;j<(stage?99:289);j+=256){
+                    for(int n=0;n<256;n++)
+                        cost[j]+=evaluate(stage?prev.data():left.data(),stage?cur.data():right.data(),w,h,fx,fy,shift,stage,j,n,anchor);
+                    int id=candidate(j,stage,shift,anchor);
+                    assert(id>=0&&id<65*65);
+                    int r=rankShift(cost[j],id);
+                    if(r<ranks[i]){ranks[i]=r;slots[i]=j;}
+                }
+            }
+            for(int n=128;n;n>>=1)for(int i=0;i<n;i++)
+                if(ranks[i+n]<ranks[i]){ranks[i]=ranks[i+n];slots[i]=slots[i+n];}
+            int id=candidate(slots[0],stage,shift,anchor);
+            if(stage)selectShift(cost[slots[0]],cost[98],id,shift);
+            else anchor=id;
+        }
     };
     std::vector<Gray> history(w*h),mask(w*h);
     auto populate=[&](float fx,float fy,int reset){
@@ -57,7 +76,7 @@ int main(){
             assert(cur[i]==v);
         }
         estimate();
-        fprintf(stderr,"%d %d -> %d %d %d %d\n",dx,dy,shift[0],shift[1],shift[4],costs[(dy+32)*65+dx+32]);
+        fprintf(stderr,"%d %d -> %d %d %d\n",dx,dy,shift[0],shift[1],shift[4]);
         assert(shift[4]&&shift[0]==dx&&shift[1]==dy);
         populate(0,0,1);
         populate(0,0,0);
@@ -96,6 +115,7 @@ int main(){
                 cur[y*w+x]=v;raw[y*stride+x]={v,v,v,255};
             }
             estimate(fx,fy);
+            fprintf(stderr,"mode%d %d %d -> %d %d\n",mode,dx,dy,shift[0],shift[1]);
             assert(shift[0]==dx&&shift[1]==dy&&shift[4]);
             populate(fx,fy,1);populate(fx,fy,0);
             for(int x:{140,320,490}){
@@ -129,5 +149,22 @@ int main(){
         populate(0,0,0);assert(history[132*w+pos]==255);
         cur[132*w+pos]=prev[132*w+pos-12];
         populate(0,0,0);assert(history[132*w+pos]==0);
+    }
+    // Alternate directions and test offsets between coarse grid points.
+    for(auto& pixel:prev)pixel=Gray(rng()%256);
+    for(int dx:{-29,19,-15,31,-3,1})for(int dy:{21,-11,1}){
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++)
+            cur[y*w+x]=prev[((y-dy+h)%h)*w+(x-dx+w)%w];
+        estimate();
+        assert(shift[4]&&shift[0]==dx&&shift[1]==dy);
+        int x=140,y=100;
+        float sx=x-dx*.5f,sy=y-dy*.5f;
+        int i=int(sy)*w+int(sx);
+        for(int j:{i,i+1,i+w,i+w+1}){
+            Gray c=cur[j];raw[(j/w)*stride+j%w]={c,c,c,255};
+        }
+        blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0);
+        assert(out[y*w+x].x==std::nearbyint((cur[i]+cur[i+1]+cur[i+w]+cur[i+w+1])*.25f));
     }
 }

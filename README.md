@@ -1,4 +1,4 @@
-# FG Global V7 | Windows x64
+# FG Global V9 | Windows x64
 
 Extract and run FG.exe. Use a windowed or borderless SDR game on the NVIDIA
 GPU. Select the game window, check the active profile and press Start or F8.
@@ -40,8 +40,13 @@ No semantic detection of game objects or independent motion prediction.
 
 ## What is predicted
 
-CUDA compares two real images at 512 sampled locations, selecting one camera
-transform over a +/-32 pixel center displacement search per axis. Perspective
+CUDA always checks 289 quarter-resolution candidates with 256 samples each,
+then 99 native-resolution candidates with 512 samples each. These cover the
+coarse estimate, the last accepted shift and zero motion. The search stays
+within +/-32 pixels per axis. No exhaustive search, NVOFA or alternate engine.
+Weak matches can repeat the current frame. This can miss sudden motion or
+fine repetitive textures. The reduced comparison count excludes downsampling,
+GPU launches, rendering and HUD protection. Latency has not been measured. Perspective
 profiles rotate camera rays for both matching and sampling. Flat profiles use
 translation and can optionally extend consistent three-frame brightness trends.
 No dense optical flow, NVOFA, game injection, input simulation or mouse-based

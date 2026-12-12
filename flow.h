@@ -2,10 +2,10 @@
 #include "ptx.h"
 struct Global {
     CUmodule module{};
-    CUfunction gray{},score{},choose{},warp{},classify{},feather{};
+    CUfunction gray{},shrink{},score{},choose{},warp{},classify{},feather{};
     CUstream stream{},remap{};
     CUevent mapped{};
-    CUdeviceptr planes[3]{},cost{},shift{},history{},mask{};
+    CUdeviceptr planes[3]{},smallPlanes[2]{},cost{},shift{},history{},mask{};
     int w{},h{},stride{},valid{},local{};
     bool protect=true;
     int profile=1;
@@ -22,6 +22,7 @@ struct Global {
         check(cuEventCreate(&mapped,CU_EVENT_DISABLE_TIMING));
         check(cuModuleLoadData(&module,ptx));
         check(cuModuleGetFunction(&gray,module,"luminance"));
+        check(cuModuleGetFunction(&shrink,module,"shrink"));
         check(cuModuleGetFunction(&score,module,"score"));
         check(cuModuleGetFunction(&choose,module,"choose"));
         check(cuModuleGetFunction(&warp,module,"predict"));
@@ -32,7 +33,8 @@ struct Global {
             check(cuMemAlloc(&mask,size_t(w)*h));
         }
         for(auto& p:planes) check(cuMemAlloc(&p,size_t(w)*h));
-        check(cuMemAlloc(&cost,4225*sizeof(int)));
+        for(auto& p:smallPlanes)check(cuMemAlloc(&p,size_t(w/4)*(h/4)));
+        check(cuMemAlloc(&cost,290*sizeof(int)));
         check(cuMemAlloc(&shift,5*sizeof(int)));
         check(cuMemsetD32Async(shift,0,5,stream));
     }
@@ -40,12 +42,22 @@ struct Global {
         std::rotate(planes,planes+2,planes+3);
         void* args[]={&color,&stride,&planes[0],&w,&h};
         launch(gray,args);
+        std::swap(smallPlanes[0],smallPlanes[1]);
     }
     void estimate(){
-        void* args[]={&planes[1],&planes[0],&w,&h,&cost,&fx,&fy};
-        check(cuLaunchKernel(score,4225,1,1,256,1,1,0,stream,args,nullptr));
-        void* pick[]={&cost,&shift};
-        check(cuLaunchKernel(choose,1,1,1,256,1,1,0,stream,pick,nullptr));
+        if(!valid)check(cuMemsetD32Async(shift,0,5,stream));
+        // Build the new small plane after presenting. First pair also needs its predecessor.
+        for(int i=0;i<(valid?1:2);i++){
+            void* down[]={&planes[i],&smallPlanes[i],&w,&h};
+            check(cuLaunchKernel(shrink,(w/4+31)/32,(h/4+7)/8,1,32,8,1,0,stream,down,nullptr));
+        }
+        for(int stage=0;stage<2;stage++){
+            auto* p=stage?planes:smallPlanes;
+            void* args[]={&p[1],&p[0],&w,&h,&cost,&fx,&fy,&shift,&stage};
+            check(cuLaunchKernel(score,stage?99:289,1,1,256,1,1,0,stream,args,nullptr));
+            void* pick[]={&cost,&shift,&stage};
+            check(cuLaunchKernel(choose,1,1,1,256,1,1,0,stream,pick,nullptr));
+        }
         if(protect){
             int reset=valid==0;
             void* classifyArgs[]={&planes[0],&planes[1],&history,&w,&h,&shift,&fx,&fy,&reset};
@@ -67,6 +79,7 @@ struct Global {
         if(remap) cuStreamSynchronize(remap);
         if(stream) cuStreamSynchronize(stream);
         for(auto p:planes) if(p) cuMemFree(p);
+        for(auto p:smallPlanes)if(p)cuMemFree(p);
         if(mask)cuMemFree(mask);
         if(history)cuMemFree(history);
         if(cost) cuMemFree(cost);
