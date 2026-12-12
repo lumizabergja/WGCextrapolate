@@ -3,9 +3,10 @@ setlocal
 cd /d "%~dp0"
 if not defined CUDA_PATH exit /b 1
 set "PATH=%CUDA_PATH%\bin;%PATH%"
-nvcc -O3 -arch=compute_75 -ptx kernels.cu -o kernels.ptx || exit /b 1
-ptxas -arch=sm_120 kernels.ptx -o check.cubin || exit /b 1
-python -c "from pathlib import Path;Path('ptx.h').write_text('static const char ptx[]={'+','.join(str(x) for x in Path('kernels.ptx').read_bytes())+',0};')" || exit /b 1
+nvcc -O3 --fatbin -gencode=arch=compute_120,code=sm_120 -gencode=arch=compute_75,code=compute_75 kernels.cu -o kernels.fatbin || exit /b 1
+python -c "from pathlib import Path;Path('ptx.h').write_text('alignas(16) static const unsigned char ptx[]={'+','.join(str(x) for x in Path('kernels.fatbin').read_bytes())+'};')" || exit /b 1
+cl /nologo /EHsc /O2 /MT /std:c++20 timing_test.cpp /Fe:timing_test.exe || exit /b 1
+timing_test.exe || exit /b 1
 cl /nologo /EHsc /O2 /MT /std:c++20 tests.cpp /Fe:tests.exe || exit /b 1
 tests.exe || exit /b 1
 cl /nologo /EHsc /O2 /MT /std:c++20 kernel_test.cpp /Fe:kernel_test.exe || exit /b 1

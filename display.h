@@ -126,6 +126,7 @@ struct Display {
         hr(dev->CreatePixelShader(pixel->GetBufferPointer(),pixel->GetBufferSize(),nullptr,&ps));
         for(int i=0;i<2;++i){
             synthetic[i].init(dev.Get(),w*h*4);
+            check(cuGraphicsResourceSetMapFlags(synthetic[i].resource,CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITEDISCARD));
             UINT image[]={i?w:cap.stride,w,h,0};
             D3D11_SUBRESOURCE_DATA data{image};
             D3D11_BUFFER_DESC cb{};
@@ -140,13 +141,14 @@ struct Display {
         dc->PSSetShader(ps.Get(),nullptr,0);
         dc->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     }
-    void present(Buffer& b,bool generated){
+    void present(Buffer& b,bool generated,double* submit=nullptr){
         dc->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
         dc->PSSetConstantBuffers(0,1,constants[generated].GetAddressOf());
         dc->PSSetShaderResources(0,1,b.view.GetAddressOf());
         dc->Draw(3,0);
         ID3D11ShaderResourceView* empty=nullptr;
         dc->PSSetShaderResources(0,1,&empty);
+        if(submit)*submit=clockSec();
         hr(swap->Present(0,flags));
     }
     ~Display(){

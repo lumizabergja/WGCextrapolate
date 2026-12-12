@@ -1,6 +1,19 @@
 #include "pacing.h"
+#include "metrics.h"
 #include <cassert>
 int main(){
+    Measurements m;
+    Published pub;
+    pub.clear();
+    assert(m.submitted.quantile(95)==-1);
+    for(int n=1;n<=100;n++)m.submitted.add(n*.000001);
+    m.real=160;m.gen=160;
+    m.publish(pub,1.);
+    assert(pub.submit50==50&&pub.submit95==95&&pub.samples==100);
+    assert(pub.real==160&&pub.gen==160&&pub.prediction95==-1);
+    for(int n=0;n<512;n++)m.submitted.add(.000800);
+    m.publish(pub,2.);
+    assert(pub.submit95==800&&pub.samples==512);
     Pacing p(320);
     p.deadline=1+p.step;
     assert(!p.due(1.001,false) && p.due(1.001,true));

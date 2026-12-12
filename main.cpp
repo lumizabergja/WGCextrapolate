@@ -24,6 +24,12 @@ void check(CUresult r){
 #include "capture.h"
 #include "flow.h"
 #include "profile.h"
+#include "metrics.h"
+#include "gpu_span.h"
+#include "gpu_check.h"
+#include <cwchar>
+
+double clockSec();
 #include "display.h"
 
 double clockSec(){
@@ -81,8 +87,28 @@ struct Pump {
     }
 };
 
+struct Timer {
+    HANDLE h=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    ~Timer(){if(h)CloseHandle(h);}
+    // One bounded sleep at a time. Caller always rechecks the capture mailbox.
+    void idle(double until,HANDLE wake){
+        double left=until-clockSec();
+        if(left<=0)return;
+        if(h && left>.00016){
+            LARGE_INTEGER due{};
+            due.QuadPart=-LONGLONG((left-.000075)*1.e7);
+            if(SetWaitableTimer(h,&due,0,nullptr,nullptr,FALSE)){
+                HANDLE waits[]={wake,h};
+                auto rc=WaitForMultipleObjects(2,waits,FALSE,20);
+                if(rc==WAIT_FAILED)throw std::runtime_error("Wait for capture failed");
+                return;
+            }
+        }
+        YieldProcessor();
+    }
+};
 std::atomic<bool> stop{},readyToShow{};
-std::atomic<int> realRate{},generatedRate{},submitUs{};
+Published statsData;
 std::string failure;
 constexpr UINT finished=WM_APP+1;
 void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,bool protect){
@@ -91,103 +117,151 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
         cap.open(pid);
         Display display;
         display.init(cap);
-        Global flow; flow.local=local; flow.protect=protect;
+        Global flow;flow.local=local;flow.protect=protect;
         flow.init(cap,mode,fov);
         display.attach(overlay,cap);
+        GpuSpan analysis,pred;
+        analysis.init();pred.init();
+        Timer timer;
         Pump pump(cap);
         Pacing pace(target);
-        int current=0,output=0,real=0,generated=0;
-        double lastReport=clockSec(),totalDelay=0; int samples=0;
+        Measurements m;
+        int current=0,output=0;
+        bool admitted=false,guardCounted=false;
+        auto fresh=[&]{return (pump.mailbox.load()&4)!=0;};
+        auto interrupt=[&]{return fresh()||pump.failed.load()||stop.load();};
+        auto admit=[&]{
+            if(admitted)return true;
+            DWORD rc=WaitForSingleObject(display.available,8);
+            if(rc==WAIT_TIMEOUT)return false;
+            if(rc!=WAIT_OBJECT_0)throw std::runtime_error("DXGI wait failed");
+            admitted=true;
+            return true;
+        };
         auto showReal=[&]{
             auto& src=display.raw[current];
-            check(cuStreamWaitEvent(flow.stream,cap.ready[current],0));
-            flow.convert(src.ptr);
-            src.release(flow.stream);
-            if(pace.anchor>0){totalDelay+=clockSec()-pace.anchor; ++samples;}
-            display.present(src,false);
-            ++real;
-            // Submit global search before CUDA waits for the real frame draw to retire.
-            if(pace.interval>0) flow.estimate(); else flow.valid=0;
-            // Keep the new pointer for CUDA predictions and future capture.
-            // Let D3D retirement and camera estimation overlap where supported.
-            cap.color[current]=src.map(flow.remap);
-            check(cuEventRecord(flow.mapped,flow.remap));
-            check(cuStreamWaitEvent(flow.stream,flow.mapped,0));
+            // No prediction, conversion or HUD work is queued on this stream.
+            check(cuStreamWaitEvent(flow.direct,cap.ready[current],0));
+            src.release(flow.direct);
+            double submit{};
+            display.present(src,false,&submit);
+            admitted=false;
+            if(pace.anchor>0){
+                m.submitted.add(submit-pace.anchor);
+                m.returned.add(clockSec()-pace.anchor);
+            }
+            ++m.real;
+            guardCounted=false;
+            // Mapping after the draw orders the next CUDA read. The capture
+            // producer waits for reusable[current] before writing this slot.
+            cap.color[current]=src.map(flow.stream);
+            if(analysis.pending&&analysis.ready())m.analysis.add(analysis.take());
+            if(analysis.pending||interrupt()||pace.saturated()){
+                // Bound compute backlog. Do not pair nonconsecutive images.
+                flow.valid=0;
+                ++m.unprepared;
+                return;
+            }
+            analysis.start(flow.stream);
+            flow.prepare(cap.color[current],pace.interval>0);
+            analysis.finish(flow.stream);
         };
-        showReal();
-        readyToShow=true;
-        pump.start();
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
-        pace.deadline=clockSec()+pace.step;
-        HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
-        struct Close {HANDLE h;~Close(){if(h) CloseHandle(h);}} closer{timer};
-        bool admitted=false;
+        m.epoch=clockSec();
+        while(!stop&&!admit()){}
+        if(!stop){
+            showReal();
+            pump.start();
+            pace.deadline=clockSec()+pace.step;
+            readyToShow=true;
+        }
         while(!stop){
-            if(pump.failed) throw std::runtime_error(pump.error);
-            double now=clockSec();
-            if(now-lastReport>=1){
-                realRate=int(real/(now-lastReport)+.5);
-                generatedRate=int(generated/(now-lastReport)+.5);
-                submitUs=samples?int(totalDelay*1e6/samples+.5):0;
-                totalDelay=0; samples=0;
-                real=generated=0;
-                lastReport=now;
-            }
-            bool fresh=(pump.mailbox.load()&4)!=0;
-            double left=pace.wakeTime(fresh)-now;
-            if(left>0){
-                // Only predictions use the timer.
-
-                if(timer && left>.00025){
-                    LARGE_INTEGER due{};
-                    due.QuadPart=-LONGLONG((left-.00012)*1e7);
-                    if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
-                        HANDLE waits[]={timer,pump.wake.h};
-                        WaitForMultipleObjects(2,waits,FALSE,20);
-                    }
-                }else YieldProcessor();
-                continue;
-            }
-            if(!(pump.mailbox.load()&4)&&!pace.fraction(now)){
-                WaitForSingleObject(pump.wake.h,10);
-                continue;
-            }
-            if(!admitted){
-                DWORD rc=WaitForSingleObject(display.available,10);
-                if(rc==WAIT_TIMEOUT) continue;
-                if(rc!=WAIT_OBJECT_0) throw std::runtime_error("DXGI wait failed");
-                admitted=true;
-            }
-            now=clockSec();
-            bool isReal=(pump.mailbox.load()&4)!=0;
-            if(isReal){
+            if(pump.failed)throw std::runtime_error(pump.error);
+            if(fresh()){
+                if(!admit())continue;
+                // Publish the old resource only after fencing its last GPU read.
                 check(cuEventRecord(pump.reusable[current],flow.stream));
                 current=pump.mailbox.exchange(current)&3;
                 pace.accept(pump.stamp[current]);
+                double accepted=clockSec();
                 showReal();
-            }else if(float amount=pace.fraction(now)){
-                auto& dst=display.synthetic[output^=1];
-                auto dest=dst.map(flow.stream);
-                if(pump.mailbox.load()&4) continue;
-                amount=pace.fraction(clockSec());
-                if(!amount) continue;
-                flow.generate(cap.color[current],dest,amount);
-                dst.release(flow.stream);
-                // Keep DXGI admission when replacing a prediction before Present.
-                if(pump.mailbox.load()&4) continue;
-                display.present(dst,true);
-                ++generated;
-            }else continue;
+                pace.advance(accepted,true);
+                if(!fresh())m.publish(statsData,clockSec());
+                continue;
+            }
+            double now=clockSec();
+            if(flow.valid<2||!pace.fraction(now)){
+                if(!fresh())WaitForSingleObject(pump.wake.h,10);
+                continue;
+            }
+            auto plan=pace.plan(now);
+            if(plan.held&&!guardCounted&&now>=pace.wakeTime(false)-pace.lead()){
+                ++m.avoided;
+                guardCounted=true;
+            }
+            if(plan.issue>now){timer.idle(plan.issue,pump.wake.h);continue;}
+            if(!admit()||interrupt())continue;
+            now=clockSec();
+            plan=pace.plan(now);
+            if(plan.held||!pace.fraction(plan.show)) {
+                // Wait interruptibly even when a prediction would expire before its target.
+                if(!plan.held&&!fresh())WaitForSingleObject(pump.wake.h,8);
+                continue;
+            }
+            auto& dst=display.synthetic[output];
+            double mappedAt=clockSec();
+            auto dest=dst.map(flow.stream);
+            if(interrupt())continue;
+            double start=clockSec();
+            double at=std::max(plan.show,start);
+            float amount=pace.fraction(at);
+            if(!amount||pace.reserved(at))continue;
+            pred.start(flow.stream);
+            flow.generate(cap.color[current],dest,amount);
+            pred.finish(flow.stream);
+            // Keep the buffer mapped until the decision to present. If a grab
+            // arrives, the abandoned write stays ordered on the work stream.
+            // The other stream is free to hand the fresh capture to D3D.
+            double nextPoll=start+std::min(.0005,pace.lead()*.75);
+            bool done=false;
+            double completed=0;
+            while(!interrupt()){
+                double t=clockSec();
+                if(!done && t>=nextPoll){
+                    done=pred.ready();
+                    if(done)completed=clockSec();
+                    else nextPoll=t+((t-start)>.0008?.00020:.000025);
+                }
+                if(done&&t>=plan.show)break;
+                timer.idle(done?plan.show:nextPoll,pump.wake.h);
+            }
+            if(interrupt()||!done){++m.cancelled;continue;}
+            double due=clockSec();
+            if(!pace.fraction(due)||pace.reserved(due)){
+                ++m.cancelled;
+                continue;
+            }
+            dst.release(flow.stream);
+            double sent=clockSec();
+            if(interrupt()||!pace.fraction(sent)||pace.reserved(sent)){++m.cancelled;continue;}
+            display.present(dst,true);
             admitted=false;
-            pace.advance(now,isReal);
+            output^=1;
+            ++m.gen;
+            pace.advance(sent,false);
+            double gpu=pred.take();
+            m.warp.add(gpu);
+            pace.observe(gpu,completed-mappedAt);
+            if(!fresh())m.publish(statsData,clockSec());
         }
+        m.publish(statsData,clockSec(),true);
     }catch(const std::exception& ex){failure=ex.what();}
     PostMessageW(ui,finished,0,0);
 }
-
 HWND picker,fps,button,stats,overlay,game;
 std::thread render;
 bool closing=false;
+std::wstring runSettings;
 const wchar_t* modes[]={L"Auto by window title",L"General / 2D scrolling",L"League of Legends / top-down",L"CS2 / 4:3 stretched",L"CS2 / native widescreen",L"3D / custom horizontal FOV"};
 int activeMode(HWND ui){
     auto i=SendMessageW(picker,CB_GETCURSEL,0,0);
@@ -225,10 +299,18 @@ void follow(){
     }
     POINT p{};
     ClientToScreen(game,&p);
-    SetWindowPos(overlay,HWND_TOPMOST,p.x,p.y,r.right,r.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
+    RECT prior{};
+    if(!IsWindowVisible(overlay)||!GetWindowRect(overlay,&prior)||prior.left!=p.x||prior.top!=p.y||
+       prior.right-prior.left!=r.right||prior.bottom-prior.top!=r.bottom)
+        SetWindowPos(overlay,HWND_TOPMOST,p.x,p.y,r.right,r.bottom,SWP_NOACTIVATE|SWP_SHOWWINDOW);
 }
 void toggle(HWND ui){
-    if(render.joinable()){stop=true;return;}
+    if(render.joinable()){
+        stop=true;
+        ShowWindow(overlay,SW_HIDE);
+        SetWindowTextW(button,L"Stopping...");
+        return;
+    }
     auto i=SendMessageW(picker,CB_GETCURSEL,0,0);
     if(i==CB_ERR){MessageBoxW(ui,L"Select a game window.",L"FG",MB_OK);return;}
     int mode=activeMode(ui);
@@ -254,7 +336,15 @@ void toggle(HWND ui){
     readyToShow=false;
     stop=false;
     failure.clear();
-    submitUs=realRate=generatedRate=0;
+    runSettings=L"FG Global V10 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
+        L" | HUD "+(IsDlgButtonChecked(ui,18)==BST_CHECKED?L"on":L"off")+
+        L" | Local "+((mode<=2&&IsDlgButtonChecked(ui,14)==BST_CHECKED)?L"on":L"off");
+    if(mode==5)runSettings+=L" | HFOV "+std::to_wstring(fov);
+    statsData.clear();
+    SetDlgItemTextW(ui,22,L"Copy timings");
+    SetDlgItemTextW(ui,19,L"Collecting latency samples...");
+    SetDlgItemTextW(ui,20,L"");
+    SetDlgItemTextW(ui,21,L"");
     EnableWindow(picker,FALSE);
     EnableWindow(fps,FALSE);
     EnableWindow(GetDlgItem(ui,12),FALSE);
@@ -267,6 +357,47 @@ void toggle(HWND ui){
     EnableWindow(GetDlgItem(ui,16),FALSE);
     EnableWindow(GetDlgItem(ui,18),FALSE);
     render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED,mode,fov,IsDlgButtonChecked(ui,18)==BST_CHECKED);
+}
+std::wstring durationLabel(int us){
+    return us<0?L"--":std::to_wstring(us)+L" us";
+}
+void updateStats(HWND w,bool final){
+    const auto& d=statsData;
+    std::wstring status=final?L"Stopped   |   ":L"";
+    status+=std::to_wstring(d.real.load())+L" real   +   "+std::to_wstring(d.gen.load())+L" generated FPS";
+    if(!final&&!d.samples.load())status=L"Measuring...";
+    SetWindowTextW(stats,status.c_str());
+    auto s=L"Grab to Present    p50 "+durationLabel(d.submit50.load())+L"    p95 "+durationLabel(d.submit95.load());
+    SetDlgItemTextW(w,19,s.c_str());
+    s=L"CUDA p95    Analysis "+durationLabel(d.analyze95.load())+L"    Prediction "+durationLabel(d.prediction95.load());
+    SetDlgItemTextW(w,20,s.c_str());
+    s=L"Through Present p95 "+durationLabel(d.returned95.load())+L"    Drops "+std::to_wstring(d.cancelled.load());
+    SetDlgItemTextW(w,21,s.c_str());
+}
+void copyMetrics(HWND w){
+    const auto& d=statsData;
+    if(runSettings.empty())return;
+    std::wstring data=runSettings+
+        L"\r\nReal FPS "+std::to_wstring(d.real.load())+L" | Generated FPS "+std::to_wstring(d.gen.load())+
+        L"\r\nGrab to Present p50 "+durationLabel(d.submit50.load())+L" | p95 "+durationLabel(d.submit95.load())+
+        L" | N "+std::to_wstring(d.samples.load())+
+        L"\r\nGrab to Present return p95 "+durationLabel(d.returned95.load())+
+        L"\r\nCUDA analysis p95 "+durationLabel(d.analyze95.load())+L" | Prediction p95 "+durationLabel(d.prediction95.load())+
+        L"\r\nGaps guarded "+std::to_wstring(d.avoided.load())+L" | Predictions dropped "+std::to_wstring(d.cancelled.load())+
+        L" | Analysis skipped "+std::to_wstring(d.unprepared.load());
+    size_t bytes=(data.size()+1)*sizeof(wchar_t);
+    HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
+    if(!mem)return;
+    auto buffer=GlobalLock(mem);
+    if(!buffer){GlobalFree(mem);return;}
+    memcpy(buffer,data.c_str(),bytes);GlobalUnlock(mem);
+    bool ok=false;
+    if(OpenClipboard(w)){
+        if(EmptyClipboard()&&SetClipboardData(CF_UNICODETEXT,mem))ok=true;
+        CloseClipboard();
+    }
+    if(!ok)GlobalFree(mem);
+    SetDlgItemTextW(w,22,ok?L"Copied":L"Retry copy");
 }
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     switch(m){
@@ -285,8 +416,12 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"BUTTON",L"Local brightness prediction (experimental)",BS_AUTOCHECKBOX,16,188,390,22,14);
         stats=add(L"STATIC",L"Ready",0,16,131,390,24,0);
         add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,159,370,22,0);
-        add(L"BUTTON",L"Automatic HUD protection",BS_AUTOCHECKBOX,16,294,390,22,18);
+        add(L"BUTTON",L"Automatic HUD protection",BS_AUTOCHECKBOX,16,294,258,22,18);
         CheckDlgButton(w,18,BST_CHECKED);
+        add(L"BUTTON",L"Copy timings",0,283,290,118,27,22);
+        add(L"STATIC",L"Timing samples appear while running.",0,16,335,396,22,19);
+        add(L"STATIC",L"",0,16,360,396,22,20);
+        add(L"STATIC",L"",0,16,385,396,22,21);
         HWND profiles=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,225,245,240,15);
         for(auto item:modes) SendMessageW(profiles,CB_ADDSTRING,0,(LPARAM)item);
         SendMessageW(profiles,CB_SETCURSEL,0,0);
@@ -297,20 +432,22 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         updateMode(w);
         return 0;}
     case WM_COMMAND:
+        if(LOWORD(a)==22)copyMetrics(w);
         if(LOWORD(a)==12){refresh();updateMode(w);}
         if((LOWORD(a)==10||LOWORD(a)==15)&&HIWORD(a)==CBN_SELCHANGE)updateMode(w);
         if(LOWORD(a)==13) toggle(w);
         return 0;
     case WM_HOTKEY: toggle(w);return 0;
     case WM_TIMER:{
+        if(stop){SetWindowTextW(stats,L"Stopping. Resume the game if capture is paused.");return 0;}
         if(!readyToShow){SetWindowTextW(stats,L"Starting capture and CUDA...");return 0;}
         follow();
-        auto s=std::to_wstring(realRate.load())+L" real   +   "+std::to_wstring(generatedRate.load())+L" gen FPS  |  Grab to submit "+std::to_wstring(submitUs.load())+L" us";
-        SetWindowTextW(stats,s.c_str());
+        updateStats(w,false);
         return 0;}
     case finished:
         KillTimer(w,1);
         render.join();
+        updateStats(w,true);
         DestroyWindow(overlay);
         EnableWindow(GetDlgItem(w,18),TRUE);
         EnableWindow(GetDlgItem(w,15),TRUE);
@@ -323,7 +460,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         else if(!failure.empty()) MessageBoxA(w,failure.c_str(),"FG stopped",MB_ICONERROR);
         return 0;
     case WM_CLOSE:
-        if(render.joinable()){closing=true;stop=true;}
+        if(render.joinable()){closing=true;stop=true;ShowWindow(overlay,SW_HIDE);}
         else DestroyWindow(w);
         return 0;
     case WM_DESTROY: PostQuitMessage(0);return 0;
@@ -339,6 +476,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
         MessageBoxW(nullptr,L"NVIDIA CUDA driver missing.",L"FG",MB_ICONERROR);
         return 1;
     }
+    if(!wcscmp(args,L"--gpu-check"))return checkGpu();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};
     wc.lpfnWndProc=windowProc;
@@ -347,8 +485,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V9",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,374,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V10",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,462,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;

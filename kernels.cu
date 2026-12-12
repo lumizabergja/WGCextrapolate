@@ -14,13 +14,29 @@ __device__ void sourceXY(float x,float y,int w,int h,float dx,float dy,float fx,
     sy=cy+fy*(v-ty)*cp/(cyaw*depth);
 }
 using Gray=unsigned char;
-extern "C" __global__ void luminance(const uchar4* color,int stride,Gray* plane,int w,int h){
-    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x<w&&y<h){
-        uchar4 p=color[y*stride+x];
-        plane[y*w+x]=(29*p.x+150*p.y+77*p.z+128)>>8;
+__device__ Gray grayOf(uchar4 p){
+    return Gray((29*p.x+150*p.y+77*p.z+128)>>8);
+}
+// One pass generates the full luma plane and exactly V9's rounded 4x4 box means.
+// Even out-of-bounds lanes must participate in both shuffles and the barrier.
+#ifndef CPU_TEST
+extern "C" __global__ void prepare(const uchar4* color,int stride,Gray* plane,Gray* small,int w,int h){
+    __shared__ int rows[8][8];
+    int tx=threadIdx.x,ty=threadIdx.y,x=blockIdx.x*32+tx,y=blockIdx.y*8+ty;
+    int v=0;
+    if(x<w && y<h){v=grayOf(color[y*stride+x]);plane[y*w+x]=Gray(v);}
+    v+=__shfl_xor_sync(0xffffffffu,v,1);
+    v+=__shfl_xor_sync(0xffffffffu,v,2);
+    if((tx&3)==0)rows[ty][tx/4]=v;
+    __syncthreads();
+    if(ty==0&&tx<16){
+        int col=tx%8,row=(tx/8)*4;
+        int u=blockIdx.x*8+col,vv=blockIdx.y*2+tx/8;
+        int sum=rows[row][col]+rows[row+1][col]+rows[row+2][col]+rows[row+3][col];
+        if(u<w/4&&vv<h/4)small[vv*(w/4)+u]=Gray((sum+8)/16);
     }
 }
+#endif
 __device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int id,float fx=0,float fy=0){
     int x=w/8+((n%32)*3*w)/128+(n*13%7);
     int y=h/8+((n/32)*5*h)/128+(n*17%11);
@@ -33,13 +49,6 @@ __device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int
 }
 // Stage zero evaluates 17x17 translations of 4x4 box averages.
 // Stage one always checks two 7x7 neighborhoods plus stationary.
-extern "C" __global__ void shrink(const Gray* src,Gray* dst,int w,int h){
-    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=w/4||y>=h/4)return;
-    int sum=0;
-    for(int a=0;a<4;a++)for(int b=0;b<4;b++)sum+=src[(4*y+a)*w+4*x+b];
-    dst[y*(w/4)+x]=Gray((sum+8)/16);
-}
 __device__ int candidate(int slot,int stage,const int* shift,int anchor){
     if(!stage)return (slot/17*4)*65+slot%17*4;
     if(slot==98)return 2112;
@@ -68,15 +77,19 @@ __device__ int evaluate(const Gray* prev,const Gray* cur,int w,int h,float fx,fl
 }
 #ifndef CPU_TEST
 extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy,int* shift,int stage){
-    __shared__ int sums[256];
+    __shared__ int sums[8];
     int i=threadIdx.x,slot=blockIdx.x;
-    sums[i]=evaluate(prev,cur,w,h,fx,fy,shift,stage,slot,i,stage?cost[289]:2112);
+    int v=evaluate(prev,cur,w,h,fx,fy,shift,stage,slot,i,stage?cost[289]:2112);
+    #pragma unroll
+    for(int d=16;d;d>>=1)v+=__shfl_down_sync(0xffffffffu,v,d);
+    if((i&31)==0)sums[i/32]=v;
     __syncthreads();
-    for(int n=128;n;n>>=1){
-        if(i<n)sums[i]+=sums[i+n];
-        __syncthreads();
+    if(i<32){
+        v=i<8?sums[i]:0;
+        #pragma unroll
+        for(int d=4;d;d>>=1)v+=__shfl_down_sync(0xffffffffu,v,d);
+        if(!i)cost[slot]=v;
     }
-    if(!i)cost[slot]=sums[0];
 }
 extern "C" __global__ void choose(int* cost,int* shift,int stage){
     __shared__ int ranks[256],slots[256];
@@ -88,58 +101,82 @@ extern "C" __global__ void choose(int* cost,int* shift,int stage){
     }
     ranks[i]=best;slots[i]=slot;
     __syncthreads();
-    for(int n=128;n;n>>=1){
+    // Keep the exact tie order of the original descending-stride reduction.
+    for(int n=128;n>=32;n>>=1){
         if(i<n&&ranks[i+n]<ranks[i]){ranks[i]=ranks[i+n];slots[i]=slots[i+n];}
         __syncthreads();
     }
-    if(!i){
-        int id=candidate(slots[0],stage,shift,anchor);
-        if(stage)selectShift(cost[slots[0]],cost[98],id,shift);
-        else cost[289]=id;
+    if(i<32){
+        best=ranks[i];slot=slots[i];
+        #pragma unroll
+        for(int d=16;d;d>>=1){
+            int r=__shfl_down_sync(0xffffffffu,best,d);
+            int s=__shfl_down_sync(0xffffffffu,slot,d);
+            if(i<d&&r<best){best=r;slot=s;}
+        }
+        if(!i){
+            int id=candidate(slot,stage,shift,anchor);
+            if(stage)selectShift(cost[slot],cost[98],id,shift);
+            else cost[289]=id;
+        }
     }
 }
 #endif
-// Compare a fixed screen sample to the one predicted by the camera.
-// Each thread owns its history byte. A second pass reads only completed history.
-extern "C" __global__ void classify(const Gray* cur,const Gray* prev,Gray* history,
-    int w,int h,const int* shift,float fx,float fy,int reset){
-    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=w||y>=h)return;
+// The halo reads last pair's history, never history from a neighboring
+// block that may still be running. Scores and rounding are identical to V9.
+__device__ Gray confidenceAt(const Gray* cur,const Gray* prev,const Gray* history,
+        int x,int y,int w,int h,const int* shift,float fx,float fy,int reset){
     int i=y*w+x;
+    if(!shift[4])return 0;
     int last=reset?0:history[i];
-    if(!shift[4]){history[i]=0;return;}
     int fixedErr=abs(int(cur[i])-prev[i]);
-    if(!shift[0]&&!shift[1]){
-        history[i]=fixedErr<=5?last:max(0,last-96);
-        return;
-    }
+    if(!shift[0]&&!shift[1])return Gray(fixedErr<=5?last:max(0,last-96));
     float sx,sy;
     sourceXY(float(x),float(y),w,h,float(shift[0]),float(shift[1]),fx,fy,sx,sy);
-    if(sx<0||sy<0||sx>w-1||sy>h-1){
-        history[i]=fixedErr<=4?last:0;
-        return;
-    }
+    if(sx<0||sy<0||sx>w-1||sy>h-1)return Gray(fixedErr<=4?last:0);
     int j=int(sy+.5f)*w+int(sx+.5f);
     int movingErr=abs(int(cur[i])-prev[j]);
     int advantage=movingErr-fixedErr;
-    if(fixedErr<=2&&advantage>=10) last=min(255,last+160);
+    if(fixedErr<=2&&advantage>=10)last=min(255,last+160);
     else if(fixedErr<=10&&advantage>12)last=min(255,last+72);
     else if(movingErr+3<fixedErr||fixedErr>18)last=0;
     else last=max(0,last-18);
-    history[i]=Gray(last);
+    return Gray(last);
 }
-extern "C" __global__ void feather(const Gray* history,Gray* mask,int w,int h){
-    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
-    if(x>=w||y>=h)return;
-    int i=y*w+x;
-    int c=history[i],l=history[x?i-1:i],r=history[x+1<w?i+1:i];
-    int a=history[y?i-w:i],b=history[y+1<h?i+w:i];
+__device__ Gray edgeWeight(int c,int l,int r,int a,int b){
     int support=min(160,l)+min(160,r)+min(160,a)+min(160,b);
-    // A line of stable pixels locks immediately. Isolated matches need history.
     int confidence=c>=224?255:min(255,max(0,c-68)+support*3/5);
     if(c<48)confidence=support>=480?255:min(80,support/6);
-    mask[i]=Gray(confidence);
+    return Gray(confidence);
 }
+__device__ void fillTile(Gray* tile,int tid,int ox,int oy,const Gray* cur,const Gray* prev,
+        const Gray* history,int w,int h,const int* shift,float fx,float fy,int reset){
+    for(int k=tid;k<34*18;k+=256){
+        int x=min(w-1,max(0,ox+k%34-1)),y=min(h-1,max(0,oy+k/34-1));
+        tile[k]=confidenceAt(cur,prev,history,x,y,w,h,shift,fx,fy,reset);
+    }
+}
+__device__ void saveTile(const Gray* tile,int tid,int ox,int oy,Gray* next,Gray* mask,int w,int h){
+    int xx=tid%32,x=ox+xx;
+    for(int yy=tid/32;yy<16;yy+=8){
+        int y=oy+yy;
+        if(x<w&&y<h){
+            int i=y*w+x,k=(yy+1)*34+xx+1;
+            next[i]=tile[k];
+            mask[i]=edgeWeight(tile[k],tile[k-1],tile[k+1],tile[k-34],tile[k+34]);
+        }
+    }
+}
+#ifndef CPU_TEST
+extern "C" __global__ void protectHud(const Gray* cur,const Gray* prev,const Gray* history,Gray* next,
+        Gray* mask,int w,int h,const int* shift,float fx,float fy,int reset){
+    __shared__ Gray tile[34*18];
+    int ox=blockIdx.x*32,oy=blockIdx.y*16,tid=threadIdx.x+threadIdx.y*32;
+    fillTile(tile,tid,ox,oy,cur,prev,history,w,h,shift,fx,fy,reset);
+    __syncthreads();
+    saveTile(tile,tid,ox,oy,next,mask,w,h);
+}
+#endif
 __device__ Gray restore(Gray predicted,Gray original,int keep){
     return Gray((predicted*(255-keep)+original*keep+127)/255);
 }

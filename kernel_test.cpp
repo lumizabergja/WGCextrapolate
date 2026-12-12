@@ -1,4 +1,5 @@
 #include "profile.h"
+#include "scene.h"
 
 #include <cstdio>
 #include <algorithm>
@@ -15,7 +16,76 @@ uchar4 make_uchar4(unsigned char x,unsigned char y,unsigned char z,unsigned char
 int __float2int_rn(float x){return int(std::nearbyint(x));}
 struct Coord {int x,y;} blockIdx{},blockDim{32,8},threadIdx{};
 #include "kernels.cu"
+// CPU emulation of the 4x4 average used by the CUDA preparation pass.
+void quarter(const Gray* src,Gray* dst,int w,int h,int x,int y){
+    assert(x<w/4&&y<h/4);
+    int sum=0;
+    for(int a=0;a<4;a++)for(int b=0;b<4;b++)sum+=src[(4*y+a)*w+4*x+b];
+    dst[y*(w/4)+x]=Gray((sum+8)/16);
+}
+void tiled(const Gray* cur,const Gray* prev,const Gray* history,Gray* next,Gray* mask,
+           int w,int h,const int* shift,float fx,float fy,int reset){
+    Gray tile[34*18];
+    for(int oy=0;oy<h;oy+=16)for(int ox=0;ox<w;ox+=32){
+        for(int t=0;t<256;t++)fillTile(tile,t,ox,oy,cur,prev,history,w,h,shift,fx,fy,reset);
+        for(int t=0;t<256;t++)saveTile(tile,t,ox,oy,next,mask,w,h);
+    }
+}
+void verifyTiles(){
+    std::mt19937 rng(194);
+    for(int w:{1,3,31,32,33,127,321,641,1920})for(int h:{1,15,16,17,43}){
+        std::vector<Gray> a(w*h),b(w*h),hist(w*h),next(w*h),mask(w*h),ref(w*h);
+        for(auto& v:a)v=Gray(rng());
+        for(auto& v:b)v=Gray(rng());
+        for(auto& v:hist)v=Gray(rng());
+        for(int j=0;j<5;j++){
+            int d[5]={j==0?0:5,j==0?0:-3,0,0,j!=4};
+            float fx=j==2?w*.5f:0,fy=j==2?h*.667f:0;
+            tiled(a.data(),b.data(),hist.data(),next.data(),mask.data(),w,h,d,fx,fy,j==3);
+            for(int i=0;i<w*h;i++)ref[i]=confidenceAt(a.data(),b.data(),hist.data(),i%w,i/w,w,h,d,fx,fy,j==3);
+            assert(next==ref);
+            for(int i=0;i<w*h;i++){
+                int x=i%w,y=i/w;
+                assert(mask[i]==edgeWeight(ref[i],ref[x?i-1:i],ref[x+1<w?i+1:i],
+                                           ref[y?i-w:i],ref[y+1<h?i+w:i]));
+            }
+        }
+    }
+}
+void testScene(int w,int h,int mode){
+    std::vector<unsigned> image((w+16)*h);
+    std::vector<Gray> prev(w*h),cur(w*h),old(w*h),history(w*h),mask(w*h);
+    std::vector<Gray> small[2];
+    for(int k=0;k<2;k++){
+        makeScene(image.data(),w,h,w+16,mode,k);
+        auto& plane=k?cur:prev;
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++)
+            plane[y*w+x]=Gray(image[y*(w+16)+x]);
+        small[k].resize(w*h/16);
+        for(int y=0;y<h/4;y++)for(int x=0;x<w/4;x++)
+            quarter(plane.data(),small[k].data(),w,h,x,y);
+    }
+    int anchor=2112,shift[5]{};
+    float fx=mode==3?w*.5f:0,fy=mode==3?h*(2.f/3.f):0;
+    for(int stage=0;stage<2;stage++){
+        int best=2147483647,select=0,cost[289]{};
+        for(int j=0;j<(stage?99:289);j++){
+            for(int i=0;i<256;i++)cost[j]+=evaluate(stage?prev.data():small[0].data(),
+                stage?cur.data():small[1].data(),w,h,fx,fy,shift,stage,j,i,anchor);
+            int r=rankShift(cost[j],candidate(j,stage,shift,anchor));
+            if(r<best){best=r;select=j;}
+        }
+        anchor=candidate(select,stage,shift,anchor);
+        if(stage)selectShift(cost[select],cost[98],anchor,shift);
+    }
+    assert(shift[0]==8&&shift[1]==4&&shift[4]);
+    tiled(cur.data(),prev.data(),old.data(),history.data(),mask.data(),w,h,shift,fx,fy,1);
+    assert(mask[(h/2)*w+w/2]==255);
+}
 int main(){
+    verifyTiles();
+    testScene(1920,1080,2);
+    testScene(1280,960,3);
     const int w=641,h=369,stride=w+7;
     std::mt19937 rng(123);
     std::vector<Gray> prev(w*h),cur(w*h),old(w*h);
@@ -26,8 +96,8 @@ int main(){
     auto estimate=[&](float fx=0,float fy=0){
         for(int y=0;y<h/4;y++)for(int x=0;x<w/4;x++){
             blockIdx={x/32,y/8};threadIdx={x%32,y%8};
-            shrink(prev.data(),left.data(),w,h);
-            shrink(cur.data(),right.data(),w,h);
+            quarter(prev.data(),left.data(),w,h,x,y);
+            quarter(cur.data(),right.data(),w,h,x,y);
         }
         int anchor=2112;
         for(int stage=0;stage<2;stage++){
@@ -51,13 +121,10 @@ int main(){
         }
     };
     std::vector<Gray> history(w*h),mask(w*h);
+    std::vector<Gray> nextHistory(w*h);
     auto populate=[&](float fx,float fy,int reset){
-        for(int pass=0;pass<2;pass++)
-        for(int y=0;y<h;y++)for(int x=0;x<w;x++){
-            blockIdx={x/32,y/8};threadIdx={x%32,y%8};
-            if(pass==0) classify(cur.data(),prev.data(),history.data(),w,h,shift,fx,fy,reset);
-            else feather(history.data(),mask.data(),w,h);
-        }
+        tiled(cur.data(),prev.data(),history.data(),nextHistory.data(),mask.data(),w,h,shift,fx,fy,reset);
+        history.swap(nextHistory);
     };
     auto draw=[&](int x,int y,int local){
         blockIdx={x/32,y/8};threadIdx={x%32,y%8};
@@ -72,11 +139,10 @@ int main(){
             if(x>320&&x<400&&y>120&&y<202)v=rng()%256;
             raw[y*stride+x]={v,v,v,255};
             blockIdx={x/32,y/8};threadIdx={x%32,y%8};
-            luminance(raw.data(),stride,cur.data(),w,h);
+            cur[i]=grayOf(raw[y*stride+x]);
             assert(cur[i]==v);
         }
         estimate();
-        fprintf(stderr,"%d %d -> %d %d %d\n",dx,dy,shift[0],shift[1],shift[4]);
         assert(shift[4]&&shift[0]==dx&&shift[1]==dy);
         populate(0,0,1);
         populate(0,0,0);
@@ -115,7 +181,6 @@ int main(){
                 cur[y*w+x]=v;raw[y*stride+x]={v,v,v,255};
             }
             estimate(fx,fy);
-            fprintf(stderr,"mode%d %d %d -> %d %d\n",mode,dx,dy,shift[0],shift[1]);
             assert(shift[0]==dx&&shift[1]==dy&&shift[4]);
             populate(fx,fy,1);populate(fx,fy,0);
             for(int x:{140,320,490}){
@@ -167,4 +232,5 @@ int main(){
         predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0);
         assert(out[y*w+x].x==std::nearbyint((cur[i]+cur[i+1]+cur[i+w]+cur[i+w+1])*.25f));
     }
+    return 0;
 }
