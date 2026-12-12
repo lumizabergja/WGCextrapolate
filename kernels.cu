@@ -194,3 +194,92 @@ extern "C" __global__ void predict(const uchar4* color,int stride,const short2* 
     #define SAMPLE(k) channel(A.k,B.k,C.k,D.k,sx-l,sy-t)
     dst[i]=make_uchar4(SAMPLE(x),SAMPLE(y),SAMPLE(z),255);
 }
+
+// V6. Conditional separable filtering. No V5 cameraMotion or predict call.
+#ifdef __CUDACC__
+#define FG_TABLE __device__ __constant__
+#else
+#define FG_TABLE static const
+#endif
+#include "weights.h"
+__device__ float clampSym(float a,float v){return fminf(v,fmaxf(-v,a));}
+__device__ float conditioned(float input,float old,float local,float age){
+    float d=clampSym(local-old,14);
+    float residual=response[1]*d+response[2]*clampSym(d,1)+response[3]*clampSym(d,6)+response[4]*d;
+    return clampSym(response[0]*input+age*residual,16);
+}
+__device__ unsigned char byte6(float v){
+    return (unsigned char)__float2int_rn(fmaxf(0.f,fminf(255.f,v)));
+}
+extern "C" __global__ void condition6(const uchar4* color,int stride,const short2* field,
+   int pitch,uchar4* masked,int w,int h,float age,unsigned mask,int radius,
+   float mx,float my,float ox,float oy,const unsigned char* prev,int prevPitch,
+   const float* state,float2* code){
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w || y>=h) return;
+    int i=y*w+x;
+    uchar4 pixel=color[y*stride+x];
+    pixel.w=(mask&7)?byte6(255*selective(x,y,w,h,mask,radius,color,stride,prev,prevPitch,field,pitch)):0;
+    masked[i]=pixel;
+    if(state){mx+=state[0];my+=state[3];ox=state[1];oy=state[4];}
+    float2 local=make_float2(0,0);
+    if(field && age>0){
+        float u=fmaxf(0.f,(x-1.5f)*.25f),v=fmaxf(0.f,(y-1.5f)*.25f);
+        int a=int(u),b=int(v),c=min(a+1,(w-1)/4),d=min(b+1,(h-1)/4);
+        local=blend(blend(motion(field,pitch,a,b),motion(field,pitch,c,b),u-a),
+                    blend(motion(field,pitch,a,d),motion(field,pitch,c,d),u-a),v-b);
+    }
+    // Screen position, incremental mouse angle and past input as local features.
+    float f=h*(2.f/3.f),u=(x+.5f-w*.5f)/f,v=(y+.5f-h*.5f)/f;
+    float xx=f*(1+u*u),xy=f*u*v,yy=f*(1+v*v);
+    code[i]=make_float2(conditioned(xx*mx+xy*my,xx*ox+xy*oy,local.x,age),
+                        conditioned(yy*my+xy*mx,yy*oy+xy*ox,local.y,age));
+}
+__device__ float edge6(float a,float b,float c,float d,float e,float dist){
+    float out=0;
+    for(int j=0;j<12;j++){
+        const float* k=edgeW+6*j;
+        float h=edgeB[j]+(k[0]*(b-a)+k[1]*(c-a)+k[2]*(d-a)+k[3]*(e-a))/255.f+
+                k[4]*(dist/16.f)+k[5]*(a/255.f-.5f);
+        out+=fmaxf(h,0.f)*edgeV[j];
+    }
+    return a+255.f*clampSym(out,.12f)*fminf(1.f,dist);
+}
+extern "C" __global__ void filter6(const uchar4* src,const uchar4* orig,uchar4* dst,
+                                  const float2* code,int w,int h,int vertical){
+    int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w || y>=h) return;
+    int i=y*w+x,step=vertical?w:1,n=vertical?h:w,p=vertical?y:x;
+    float center=vertical?code[i].y:code[i].x;
+    uchar4 original=orig[i];
+    float keep=original.w/255.f;
+    float r=0,g=0,b=0;
+    float outside=fmaxf(-p-center,p+center-(n-1));
+    if(keep>=1.f){r=original.x;g=original.y;b=original.z;}
+    else if(outside>0 && n>=5){
+        int edge=center<0?i-p*step:i+(n-1-p)*step;
+        int inc=center<0?step:-step;
+        uchar4 A=src[edge],B=src[edge+inc],C=src[edge+2*inc],D=src[edge+3*inc],E=src[edge+4*inc];
+        #define EDGE6(q) edge6(A.q,B.q,C.q,D.q,E.q,outside)
+        r=EDGE6(x);g=EDGE6(y);b=EDGE6(z);
+        #undef EDGE6
+    }else{
+        float sum=0,blocked=0;
+        // Fixed neighborhood. Evaluate only nonzero coefficients of the learned basis.
+        for(int t=-16;t<=16;t++){
+            float z=4*fabsf(float(t)-center);
+            if(z>=16) continue;
+            int j=min(15,int(z));
+            float coeff=mixf(synthesis[j],synthesis[j+1],z-j);
+            int q=min(n-1,p+t); if(q<0)q=0;
+            uchar4 v=src[i+(q-p)*step];
+            blocked+=fmaxf(0.f,coeff)*(v.w/255.f);
+            r+=v.x*coeff;g+=v.y*coeff;b+=v.z*coeff;sum+=coeff;
+        }
+        float inv=1.f/fmaxf(.25f,sum);
+        r*=inv;g*=inv;b*=inv;
+        keep=fmaxf(keep,fminf(1.f,blocked));
+    }
+    dst[i]=make_uchar4(byte6(mixf(r,original.x,keep)),byte6(mixf(g,original.y,keep)),
+                       byte6(mixf(b,original.z,keep)),vertical?255:original.w);
+}

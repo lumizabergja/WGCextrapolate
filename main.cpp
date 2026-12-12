@@ -120,6 +120,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
         display.init(cap);
         Flow flow;
         flow.init(cap);
+        if(opt.interactive) flow.enableInteractive();
         Counts initial=mouseCounts.load();
         double initialTime=clockSec();
         display.attach(overlay,cap);
@@ -238,7 +239,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
                 if(opt.mouse && GetForegroundWindow()==game){
                     double t=clockSec();
                     live=mouseCounts.load();
-                    lead=(!opt.continuous && amount>0 && t-lastMotion.load()<.002)?leadTime(pace.step):0;
+                    lead=(!opt.interactive && !opt.continuous && amount>0 && t-lastMotion.load()<.002)?leadTime(pace.step):0;
                     c=correction(prev,base,live,opt.sens,t-(pace.anchor?pace.anchor:initialTime),lead);
                 }
                 flow.generate(cap.color[current],dest,amount,opt,c);
@@ -310,6 +311,7 @@ void toggle(HWND ui){
     Options opt;
     auto on=[&](int id){return IsDlgButtonChecked(ui,id)==BST_CHECKED;};
     opt.mouse=on(20);
+    opt.interactive=on(29);
     opt.continuous=opt.mouse && on(28);
     opt.mask=(on(21)?1u:0u)|(on(22)?2u:0u)|(on(23)?4u:0u)|(on(23)&&on(24)?8u:0u);
     if(on(27)) opt.mask|=16u;
@@ -342,7 +344,7 @@ void toggle(HWND ui){
         mouseCounts.store(Counts{});
         updateTiming();
     }
-    for(int id=20;id<=28;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
+    for(int id=20;id<=29;++id) EnableWindow(GetDlgItem(ui,id),FALSE);
     readyToShow=false;
     stop=false;
     failure.clear();
@@ -391,7 +393,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
             add(L"BUTTON",label,BS_AUTOCHECKBOX|WS_TABSTOP,x,y,width,22,id);
             CheckDlgButton(w,id,initial?BST_CHECKED:BST_UNCHECKED);
         };
-        checkBox(L"Direct mouse rotation (CS2)",16,125,206,20,true);
+        checkBox(L"Raw mouse input (CS2)",16,125,206,20,true);
         add(L"STATIC",L"Sensitivity",0,237,129,82,20,0);
         add(L"EDIT",L"1.5",ES_CENTER|WS_BORDER|WS_TABSTOP,324,124,76,24,25);
         checkBox(L"Continuous camera (correct incoming frames)",16,157,385,28,true);
@@ -402,9 +404,10 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         checkBox(L"Gun and hands",16,222,175,23,true);
         checkBox(L"Left-handed view",237,222,160,24,false);
         checkBox(L"Lock full regions (also holds background still)",16,252,380,27,false);
-        add(L"STATIC",L"Stop before changing settings. Radius scales from 1080p.",0,16,285,390,22,0);
-        stats=add(L"STATIC",L"Ready",0,16,318,390,24,0);
-        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,345,370,22,0);
+        checkBox(L"V6 interactive prediction (off uses V5)",16,280,380,29,true);
+        add(L"STATIC",L"Stop before changing settings. Radius scales from 1080p.",0,16,312,390,22,0);
+        stats=add(L"STATIC",L"Ready",0,16,344,390,24,0);
+        add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,372,370,22,0);
         refresh();
         return 0;}
     case WM_COMMAND:
@@ -423,7 +426,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         KillTimer(w,1);
         render.join();
         unregisterInput();
-        for(int id=20;id<=28;++id) EnableWindow(GetDlgItem(w,id),TRUE);
+        for(int id=20;id<=29;++id) EnableWindow(GetDlgItem(w,id),TRUE);
         DestroyWindow(overlay);
         EnableWindow(picker,TRUE);
         EnableWindow(fps,TRUE);
@@ -458,8 +461,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V5",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,424,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V6",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,450,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;

@@ -121,4 +121,30 @@ int main(){
     assert(continuous(.5f,.01f,0)!=continuous(0,0,0));
     handoff(0,.01f,0);
     assert(continuous(0,0,0)==rgb[540*w+720].x);
+    // Same source and history, changing only the user input.
+    constexpr int W=96,H=72,S=W+3;
+    std::vector<uchar4> input(S*H),masked(W*H),mid(W*H),finalImage(W*H);
+    std::vector<float2> codes(W*H);
+    for(int y=0;y<H;y++)for(int x=0;x<W;x++)
+        input[y*S+x]=make_uchar4(20+2*x,10+3*y,90,255);
+    auto simulate=[&](float mx,float my,unsigned mask,float age,const short2* flow){
+        for(int pass=0;pass<3;pass++)for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+            blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+            if(!pass)condition6(input.data(),S,flow,W/4,masked.data(),W,H,age,mask,30,mx,my,0,0,nullptr,0,nullptr,codes.data());
+            else filter6(pass==1?masked.data():mid.data(),masked.data(),pass==1?mid.data():finalImage.data(),codes.data(),W,H,pass-1);
+        }
+        return finalImage[(H/2)*W+W/2];
+    };
+    auto zero=simulate(0,0,0,0,nullptr);
+    for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+        auto p=finalImage[y*W+x],q=input[y*S+x];
+        assert(p.x==q.x && p.y==q.y && p.z==q.z && p.w==255);
+    }
+    assert(simulate(.08f,0,0,0,nullptr).x>zero.x+5);
+    assert(simulate(-.08f,0,0,0,nullptr).x<zero.x-5);
+    assert(simulate(0,.08f,0,0,nullptr).y>zero.y+8);
+    assert(simulate(.08f,0,7,0,nullptr).x==zero.x);
+    assert(simulate(0,0,0,.6f,vec.data()).x>zero.x);
+    assert(simulate(-.3f,0,0,.6f,vec.data()).x<zero.x);
+    assert(fabsf(conditioned(100,0,0,0)-16)<.00001f);
 }

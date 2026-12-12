@@ -18,7 +18,16 @@ struct Flow {
     NvOFHandle session{};
     CUmodule module{};
     CUfunction gray{},warp{},tracker{};
-    CUdeviceptr state{};
+    CUdeviceptr state{},masked{},middle{},code{};
+    CUfunction conditionFn{},filterFn{};
+    void enableInteractive(){
+        check(cuModuleGetFunction(&conditionFn,module,"condition6"));
+        check(cuModuleGetFunction(&filterFn,module,"filter6"));
+        size_t pixels=size_t(w)*h;
+        check(cuMemAlloc(&masked,pixels*4));
+        check(cuMemAlloc(&middle,pixels*4));
+        check(cuMemAlloc(&code,pixels*8));
+    }
     bool tracked=false;
     CUstream stream{};
     Plane inputs[2],vectors;
@@ -101,14 +110,23 @@ struct Flow {
         CUdeviceptr pose=tracked?state:0;
         void* args[]={&color,&stride,&mv,&pitch,&dest,&w,&h,&fraction,
                       &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prior,&prev.bytes,&pose};
-        launch(warp,args);
+        if(!opt.interactive){launch(warp,args);return;}
+        void* features[]={&color,&stride,&mv,&pitch,&masked,&w,&h,&fraction,
+                   &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prior,&prev.bytes,&pose,&code};
+        launch(conditionFn,features);
+        int axis=0;
+        void* horiz[]={&masked,&masked,&middle,&code,&w,&h,&axis};
+        launch(filterFn,horiz);
+        axis=1;
+        void* vert[]={&middle,&masked,&dest,&code,&w,&h,&axis};
+        launch(filterFn,vert);
     }
     void launch(CUfunction fn,void** args){
         check(cuLaunchKernel(fn,(w+31)/32,(h+7)/8,1,32,8,1,0,stream,args,nullptr));
     }
     ~Flow(){
         if(stream) cuStreamSynchronize(stream);
-        if(state) cuMemFree(state);
+        for(auto ptr:{state,masked,middle,code}) if(ptr) cuMemFree(ptr);
         for(auto p:{inputs[0],inputs[1],vectors})
             if(p.handle) api.nvOFDestroyGPUBufferCuda(p.handle);
         if(session) api.nvOFDestroy(session);

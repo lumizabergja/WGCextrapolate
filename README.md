@@ -1,4 +1,4 @@
-# FG Dynamic V5 for Windows x64
+# FG Dynamic V6 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -12,21 +12,51 @@ A protected or unavailable session stops the app. There is no capture fallback.
 
 ## CS2 controls
 
-Stop FG before changing settings. For a V2 comparison, clear mouse prediction,
+Stop FG before changing settings. For a V2 comparison, clear V6 and raw mouse input,
 HUD, crosshair and gun/hands. Protections work independently of mouse mode.
 For other games start with everything unchecked. Settings reset on launch.
 
 Recommended for CS2 4:3 unscoped at 320 Hz with a 1000 Hz mouse
 - Select the game and set 320 FPS. Match game sensitivity (default 1.5).
-- Leave Direct mouse rotation and Continuous camera checked.
+- Leave Raw mouse input and Continuous camera checked.
 - Keep the three selective protections on and Lock full regions off.
 - Stop FG before changing options. If a setting feels delayed or causes a
-  visible pull after stopping, uncheck Continuous camera to compare with V4.
-  Clear Direct mouse rotation for flow-only generation.
+  visible pull after stopping, first uncheck V6 to compare with V5.
+  Clear Raw mouse input for flow-only generation.
+
+## Interactive prediction experiment
+
+Leave V6 interactive prediction on to try the new synthesis path. Turn it
+off for the V5 renderer with the same capture and pacing. Use slow turns,
+abrupt mouse stops and strafing in a practice session for comparison.
+Keep Raw mouse input on for action conditioning. Using only optical flow
+cannot respond to mouse input until it becomes visible in a capture.
+
+V6 bypasses the V5 inverse camera warp. It uses measured mouse motion, local
+screen position, past camera motion, flow and prediction time to condition
+two separable dynamic convolution passes. They combine neighboring pixels
+of the latest capture. The filters still transport image content and can
+behave like resampling. There is no independent world simulation. A small
+12-unit ReLU network estimates color at exposed outer borders. It cannot
+recover hidden geometry, players or accurate newly visible detail.
+
+The filter radius limits predicted motion to 16 captured pixels per axis
+per output relative to the latest capture. Fast turns can fall behind or
+jump. Other risks include ringing, edge smearing and distorted HUD pixels.
+The extra kernels and scratch buffers cost GPU time and 16 bytes per pixel.
+320 is an output target. No live latency or throughput test was performed.
+
+Weights are compiled into FG.exe. Source/train.py regenerates weights.h
+with NumPy. Only synthetic moving patterns and edge signals were used.
+Held-out synthetic comparisons (RMSE, lower is better)
+- Procedural signal units, filter 0.0816 vs linear interpolation 0.1610.
+- Normalized edge residual, small network 0.2523 vs edge repeat 0.2944.
+These are component metrics before runtime clipping and protection. They
+do not compare complete frames with V5 or measure CS2 fidelity.
 
 ## Continuous camera
 
-Direct mouse rotation uses Windows relative Raw Input while the game is in
+Raw mouse input uses Windows relative Raw Input while the game is in
 front. It assumes .022 degrees per count at sensitivity 1. A mouse event can
 wake presentation after just one capture. It reuses the latest captured image,
 including when optical flow is stale. The output target and DXGI still limit
@@ -47,7 +77,7 @@ unchanged. Moving objects, strafing, zoom, recoil, menus and low texture
 can confuse camera estimates. Edges can stretch and the view may still jump.
 While tracking, real captures go through optical flow before presentation,
 which can cost latency. The real counter includes these corrected captures.
-With Continuous camera off, V4 presents real captures directly and can use
+With V6 and Continuous camera off, V4 presents real captures directly and can use
 a bounded forecast for generated views. No native NVIDIA Reflex integration.
 
 HUD, crosshair and gun/hands start on. The default selective mode uses CS2
