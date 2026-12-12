@@ -1,4 +1,4 @@
-# FG Global V7 | Windows x64
+# FG Global V8 | Windows x64
 
 Extract and run FG.exe. Use a windowed or borderless SDR game on the NVIDIA
 GPU. Select the game window, check the active profile and press Start or F8.
@@ -40,17 +40,20 @@ No semantic detection of game objects or independent motion prediction.
 
 ## What is predicted
 
-CUDA compares two real images at 512 sampled locations, selecting one camera
-transform over a +/-32 pixel center displacement search per axis. Perspective
-profiles rotate camera rays for both matching and sampling. Flat profiles use
-translation and can optionally extend consistent three-frame brightness trends.
-No dense optical flow, NVOFA, game injection, input simulation or mouse-based
-prediction. Camera direction changes must appear in capture before FG sees them.
+NVOFA 4x4 FAST produces a forward field and one global motion vector per pair.
+Only the global vector drives extrapolation. Output cost and temporal hints are
+off. The GPU checks the proposed motion against stationary samples at 512
+locations before applying it. V7's exhaustive search is removed. A vector
+beyond 96 pixels on either axis or a poor match can repeat the real frame.
+For League this is translation. The 3D profiles approximate a camera turn
+from that same displacement. There is no game injection or input simulation.
+Camera direction changes must appear in capture before FG sees them.
 Mask boundaries may show seams. Large turns, cuts and low confidence can
 repeat the latest picture. Stationary camera output can be duplicate images.
 Individual objects, UI changes and game events cannot be predicted separately.
 
-Needs driver support for NvFBC CUDA PID capture, NvFBC64.dll and nvcuda.dll.
+Needs driver support for NvFBC CUDA PID capture, NvFBC64.dll, nvcuda.dll
+and nvofapi64.dll with Global Flow support.
 Unsupported or protected capture stops. There is no fallback. Try a practice
 session first. Capture compatibility and latency are unverified. Grab to submit
 excludes capture, pending GPU work and scanout. It is not mouse latency.
@@ -58,5 +61,5 @@ excludes capture, pending GPU work and scanout. It is not mouse latency.
 ## Build
 
 Use build.cmd from an x64 Visual Studio developer prompt with CUDA 12.9,
-Windows SDK and Python 3. CPU tests exercise synthetic rotations, translations,
+Windows SDK, Python 3 and Git. Build downloads pinned optical flow headers. CPU tests inject simulated vectors and exercise synthetic rotations, translations,
 cuts, masked regions, local brightness and scheduling. No GPU required to build.

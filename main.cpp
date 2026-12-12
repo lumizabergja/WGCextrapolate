@@ -106,7 +106,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             if(pace.anchor>0){totalDelay+=clockSec()-pace.anchor; ++samples;}
             display.present(src,false);
             ++real;
-            // Submit global search before CUDA waits for the real frame draw to retire.
+            // Submit NVIDIA Global Flow before CUDA waits for the real frame draw to retire.
             if(pace.interval>0) flow.estimate(); else flow.valid=0;
             // Keep the new pointer for CUDA predictions and future capture.
             // Let D3D retirement and camera estimation overlap where supported.
@@ -276,7 +276,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
             SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
             return child;
         };
-        add(L"STATIC",L"NvFBC PID   /   CUDA   /   Global camera motion",0,16,15,360,20,0);
+        add(L"STATIC",L"NvFBC PID   /   CUDA   /   NVOFA Global 4x4 FAST",0,16,15,360,20,0);
         picker=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,42,300,340,10);
         add(L"BUTTON",L"Refresh",0,325,40,76,25,12);
         add(L"STATIC",L"Dynamic target FPS",0,16,88,123,24,0);
@@ -347,7 +347,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V7",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V8",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,374,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

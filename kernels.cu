@@ -14,72 +14,62 @@ __device__ void sourceXY(float x,float y,int w,int h,float dx,float dy,float fx,
     sy=cy+fy*(v-ty)*cp/(cyaw*depth);
 }
 using Gray=unsigned char;
-extern "C" __global__ void luminance(const uchar4* color,int stride,Gray* plane,int w,int h){
+extern "C" __global__ void luminance(const uchar4* color,int stride,Gray* plane,int pitch,int w,int h){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x<w&&y<h){
         uchar4 p=color[y*stride+x];
-        plane[y*w+x]=(29*p.x+150*p.y+77*p.z+128)>>8;
+        plane[y*pitch+x]=(29*p.x+150*p.y+77*p.z+128)>>8;
     }
 }
-__device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int id,float fx=0,float fy=0){
+// Check only NVIDIA's proposed translation against the stationary baseline.
+// Each component of the NVIDIA forward vector is signed S10.5.
+__device__ int checkSample(const Gray* prev,const Gray* cur,int w,int h,int pitch,int n,
+                           float dx,float dy,float fx,float fy){
     int x=w/8+((n%32)*3*w)/128+(n*13%7);
     int y=h/8+((n/32)*5*h)/128+(n*17%11);
-    int i=y*w+x;
     float sx,sy;
-    sourceXY(float(x),float(y),w,h,float(id%65-32),float(id/65-32),fx,fy,sx,sy);
-    if(sx<0||sy<0||sx>w-1||sy>h-1) return 32;
-    int delta=int(cur[i])-prev[int(sy+.5f)*w+int(sx+.5f)];
-    return min(32,delta<0?-delta:delta);
+    sourceXY(float(x),float(y),w,h,dx,dy,fx,fy,sx,sy);
+    if(sx<0||sy<0||sx>w-1||sy>h-1)return 32;
+    return min(32,abs(int(cur[y*pitch+x])-prev[int(sy+.5f)*pitch+int(sx+.5f)]));
 }
-#ifndef CPU_TEST
-extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy){
-    __shared__ int sums[256];
-    int i=threadIdx.x,id=blockIdx.x;
-    sums[i]=sampleCost(prev,cur,w,h,i,id,fx,fy)+sampleCost(prev,cur,w,h,i+256,id,fx,fy);
-    __syncthreads();
-    for(int n=128;n;n>>=1){
-        if(i<n) sums[i]+=sums[i+n];
-        __syncthreads();
-    }
-    if(!i) cost[id]=sums[0];
-}
-#endif
-__device__ int rankShift(const int* costs,int i){
-    int x=i%65-32,y=i/65-32;
-    return costs[i]*4096+x*x+y*y;
-}
-__device__ void selectShift(const int* costs,int id,int* shift){
-    // Reject weak evidence and unrelated frames. Preserve one previous shift.
-    int best=costs[id],zero=costs[2112];
-    bool ok=best<512*16 && best*10+512<zero*9;
+__device__ void acceptGlobal(short2 v,int moving,int stationary,float* shift){
+    float dx=v.x/32.f,dy=v.y/32.f;
+    bool good=moving<512*20 && moving<=stationary+512 && fabsf(dx)<=96 && fabsf(dy)<=96;
     shift[2]=shift[0];shift[3]=shift[1];
-    shift[0]=ok?id%65-32:0; shift[1]=ok?id/65-32:0;
-    shift[4]=best<512*16;
+    shift[0]=good?dx:0;shift[1]=good?dy:0;
+    shift[4]=good?1.f:0.f;
 }
 #ifndef CPU_TEST
-extern "C" __global__ void choose(const int* costs,int* shift){
-    __shared__ int ids[256];
-    int i=threadIdx.x,best=2112;
-    for(int j=i;j<4225;j+=256) if(rankShift(costs,j)<rankShift(costs,best)) best=j;
-    ids[i]=best;
+extern "C" __global__ void validateGlobal(const short2* vector,const Gray* prev,const Gray* cur,
+        int w,int h,int pitch,float fx,float fy,float* shift){
+    __shared__ int motion[256],still[256];
+    int i=threadIdx.x;
+    short2 v=vector[0];
+    int a=0,b=0;
+    for(int n=i;n<512;n+=256){
+        a+=checkSample(prev,cur,w,h,pitch,n,v.x/32.f,v.y/32.f,fx,fy);
+        b+=checkSample(prev,cur,w,h,pitch,n,0,0,0,0);
+    }
+    motion[i]=a;still[i]=b;
     __syncthreads();
-    for(int n=128;n;n>>=1){
-        if(i<n&&rankShift(costs,ids[i+n])<rankShift(costs,ids[i])) ids[i]=ids[i+n];
+    for(int k=128;k;k>>=1){
+        if(i<k){motion[i]+=motion[i+k];still[i]+=still[i+k];}
         __syncthreads();
     }
-    if(!i) selectShift(costs,ids[0],shift);
+    if(!i)acceptGlobal(v,motion[0],still[0],shift);
 }
 #endif
 // Compare a fixed screen sample to the one predicted by the camera.
 // Each thread owns its history byte. A second pass reads only completed history.
 extern "C" __global__ void classify(const Gray* cur,const Gray* prev,Gray* history,
-    int w,int h,const int* shift,float fx,float fy,int reset){
+    int w,int h,const float* shift,float fx,float fy,int reset,int pitch){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
     int i=y*w+x;
     int last=reset?0:history[i];
     if(!shift[4]){history[i]=0;return;}
-    int fixedErr=abs(int(cur[i])-prev[i]);
+    int pos=y*pitch+x;
+    int fixedErr=abs(int(cur[pos])-prev[pos]);
     if(!shift[0]&&!shift[1]){
         history[i]=fixedErr<=5?last:max(0,last-96);
         return;
@@ -90,8 +80,8 @@ extern "C" __global__ void classify(const Gray* cur,const Gray* prev,Gray* histo
         history[i]=fixedErr<=4?last:0;
         return;
     }
-    int j=int(sy+.5f)*w+int(sx+.5f);
-    int movingErr=abs(int(cur[i])-prev[j]);
+    int j=int(sy+.5f)*pitch+int(sx+.5f);
+    int movingErr=abs(int(cur[pos])-prev[j]);
     int advantage=movingErr-fixedErr;
     if(fixedErr<=2&&advantage>=10) last=min(255,last+160);
     else if(fixedErr<=10&&advantage>12)last=min(255,last+72);
@@ -119,10 +109,10 @@ __device__ Gray mix4(int a,int b,int c,int d,float u,float v,float gain){
     return (Gray)__float2int_rn(fminf(255.f,fmaxf(0.f,p+v*(q-p)+gain)));
 }
 extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,int w,int h,
-    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,const Gray* mask,float fx,float fy){
+    float t,const float* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,const Gray* mask,float fx,float fy,int pitch){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
-    int i=y*w+x,dx=shift[0],dy=shift[1];
+    int i=y*w+x;float dx=shift[0],dy=shift[1];
     uchar4 here=color[y*stride+x];
     if(!shift[4]||(mask&&mask[i]==255)||(!local&&!dx&&!dy)){
         dst[i]=here;return;
@@ -142,9 +132,9 @@ extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,in
     float gain=0;
     if(local){
         // Predict only consistent brightness changes at camera-aligned positions.
-        int u=l-dx,v=a-dy,U=u-shift[2],V=v-shift[3];
+        int u=l-__float2int_rn(dx),v=a-__float2int_rn(dy),U=u-__float2int_rn(shift[2]),V=v-__float2int_rn(shift[3]);
         if(u>=0&&v>=0&&u<w&&v<h&&U>=0&&V>=0&&U<w&&V<h){
-            int d=int(cur[a*w+l])-prev[v*w+u],e=int(prev[v*w+u])-older[V*w+U];
+            int d=int(cur[a*pitch+l])-prev[v*pitch+u],e=int(prev[v*pitch+u])-older[V*pitch+U];
             if(d*e>0&&abs(d-e)<8&&abs(d)<=16) gain=t*.5f*d;
         }
     }
