@@ -128,6 +128,8 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
         Measurements m;
         int current=0,output=0;
         bool admitted=false,guardCounted=false,measuredPair=false;
+        bool analysisWanted=false,wasWide=false;
+        double currentStamp=clockSec(),preparedStamp=0,pairInterval=0;
         double guardAfter=0;
         auto countGuard=[&](double time){
             if(guardAfter>0&&!guardCounted&&time>=guardAfter){++m.avoided;guardCounted=true;}
@@ -142,13 +144,57 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             pace.observeCancelled(gpu);
             return true;
         };
+        // No millisecond-scale blocking wait: recheck the mailbox on every miss.
         auto admit=[&]{
             if(admitted)return true;
-            DWORD rc=WaitForSingleObject(display.available,8);
-            if(rc==WAIT_TIMEOUT)return false;
+            DWORD rc=WaitForSingleObject(display.available,0);
+            if(rc==WAIT_TIMEOUT){
+                ++m.dxgiMiss;
+                timer.idle(clockSec()+.00020,pump.wake.h);
+                return false;
+            }
             if(rc!=WAIT_OBJECT_0)throw std::runtime_error("DXGI wait failed");
             admitted=true;
             return true;
+        };
+        auto collectAnalysis=[&]{
+            if(!analysis.pending)return true;
+            if(!analysis.ready())return false;
+            double elapsed=analysis.take();
+            if(measuredPair){
+                m.analysis.add(elapsed);
+                if(!flow.result[4])++m.rejected;
+                else if(!flow.result[0]&&!flow.result[1])++m.stationary;
+                // Widen next pair after a rejection or near the old search edge.
+                // Alternate normal/wide on repeated failures to bound GPU load.
+                int edge=std::max(std::abs(flow.result[0]),std::abs(flow.result[1]));
+                flow.recover=!wasWide&&(!flow.result[4]||(edge>=28&&edge<=32));
+            }
+            return true;
+        };
+        auto prepareLatest=[&]{
+            if(!analysisWanted||analysis.pending||interrupt())return;
+            if(pace.saturated()){analysisWanted=false;return;}
+            bool reference=pace.atTarget();
+            if(reference)++m.reference;
+            double gap=currentStamp-preparedStamp;
+            bool continuous=!reference&&preparedStamp>0&&gap>.0005&&gap<=.100;
+            measuredPair=continuous&&flow.valid>0;
+            if(!continuous)flow.recover=false;
+            // A skipped capture is not a scene reset. Use the actual luma-pair
+            // interval instead of the latest capture-to-capture interval.
+            pairInterval=measuredPair?gap:0;
+            wasWide=measuredPair&&flow.recover;
+            if(wasWide)++m.wide;
+            analysis.start(flow.stream);
+            flow.prepare(cap.color[current],continuous);
+            analysis.finish(flow.stream);
+            preparedStamp=currentStamp;
+            analysisWanted=false;
+        };
+        auto amountAt=[&](double t){
+            if(!pace.fraction(t)||pairInterval<=0||preparedStamp!=currentStamp)return 0.f;
+            return float(std::clamp((t-currentStamp)/pairInterval,0.,1.5));
         };
         auto showReal=[&]{
             auto& src=display.raw[current];
@@ -170,24 +216,11 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             // producer waits for reusable[current] before writing this slot.
             cap.color[current]=src.map(flow.stream);
             collectDropped();
-            if(analysis.pending&&analysis.ready()){
-                double elapsed=analysis.take();
-                if(measuredPair)m.analysis.add(elapsed);
-            }
-            if(analysis.pending||interrupt()||pace.saturated()){
-                // Bound compute backlog. Do not pair nonconsecutive images.
-                flow.valid=0;
-                ++m.unprepared;
-                return;
-            }
-            // With no gap to fill, retain this image for a potential FPS dip
-            // without running motion search or updating HUD on unused pairs.
-            bool reference=pace.atTarget();
-            if(reference)++m.reference;
-            measuredPair=pace.interval>0&&!reference&&flow.valid>0;
-            analysis.start(flow.stream);
-            flow.prepare(cap.color[current],pace.interval>0&&!reference);
-            analysis.finish(flow.stream);
+            collectAnalysis();
+            analysisWanted=!pace.saturated();
+            prepareLatest();
+            if(analysisWanted||pace.saturated())++m.unprepared;
+
         };
         SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_ABOVE_NORMAL);
         m.epoch=clockSec();
@@ -206,14 +239,23 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 check(cuEventRecord(pump.reusable[current],flow.stream));
                 current=pump.mailbox.exchange(current)&3;
                 countGuard(pump.stamp[current]);
-                pace.accept(pump.stamp[current]);
+                currentStamp=pump.stamp[current];
+                pace.accept(currentStamp);
                 showReal();
                 if(!fresh())m.publish(statsData,clockSec());
                 continue;
             }
             double now=clockSec();
-            if(flow.valid<2||!pace.fraction(now)){
-                if(!fresh())WaitForSingleObject(pump.wake.h,10);
+            if(!collectAnalysis()){
+                timer.idle(now+.00010,pump.wake.h);
+                continue;
+            }
+            prepareLatest();
+            if(analysis.pending)continue;
+            bool moving=flow.result[0]||flow.result[1];
+            // Do not count unchanged copies as successfully generated motion.
+            if(flow.valid<2||!amountAt(now)||!flow.result[4]||(!moving&&!(flow.local&&flow.valid>=3))){
+                if(!fresh())WaitForSingleObject(pump.wake.h,2);
                 continue;
             }
             // Never overwrite the events of an in-flight discarded launch.
@@ -229,9 +271,9 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             if(!admit()||interrupt())continue;
             now=clockSec();
             plan=pace.plan(now);
-            if(plan.held||!pace.fraction(plan.show)) {
+            if(plan.held||!amountAt(plan.show)) {
                 // Wait interruptibly even when a prediction would expire before its target.
-                if(!plan.held&&!fresh())WaitForSingleObject(pump.wake.h,8);
+                if(!plan.held&&!fresh())WaitForSingleObject(pump.wake.h,1);
                 continue;
             }
             auto& dst=display.synthetic[output];
@@ -240,7 +282,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             if(interrupt())continue;
             double start=clockSec();
             double at=std::max(plan.show,start);
-            float amount=pace.fraction(at);
+            float amount=amountAt(at);
             if(!amount||pace.plan(start).held)continue;
             pred.start(flow.stream);
             flow.generate(cap.color[current],dest,amount);
@@ -263,13 +305,13 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             }
             if(interrupt()||!done){++m.cancelled;continue;}
             double due=clockSec();
-            if(!pace.fraction(due)||pace.reserved(due)){
+            if(!amountAt(due)||pace.reserved(due)){
                 ++m.cancelled;
                 continue;
             }
             dst.release(flow.stream);
             double sent=clockSec();
-            if(interrupt()||!pace.fraction(sent)||pace.reserved(sent)){++m.cancelled;continue;}
+            if(interrupt()||!amountAt(sent)||pace.reserved(sent)){++m.cancelled;continue;}
             display.present(dst,true);
             admitted=false;
             output^=1;
@@ -362,7 +404,7 @@ void toggle(HWND ui){
     readyToShow=false;
     stop=false;
     failure.clear();
-    runSettings=L"FG Global V11 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
+    runSettings=L"FG Global V12 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
         L" | HUD "+(IsDlgButtonChecked(ui,18)==BST_CHECKED?L"on":L"off")+
         L" | Local "+((mode<=2&&IsDlgButtonChecked(ui,14)==BST_CHECKED)?L"on":L"off");
     if(mode==5)runSettings+=L" | HFOV "+std::to_wstring(fov);
@@ -412,7 +454,11 @@ void copyMetrics(HWND w){
         L" | Dropped prediction p95 "+durationLabel(d.dropped95.load())+
         L"\r\nGaps guarded "+std::to_wstring(d.avoided.load())+L" | Predictions dropped "+std::to_wstring(d.cancelled.load())+
         L" | Analysis skipped "+std::to_wstring(d.unprepared.load())+
-        L" | Reference only "+std::to_wstring(d.reference.load());
+        L" | Reference only "+std::to_wstring(d.reference.load())+
+        L"\r\nRejected motion pairs "+std::to_wstring(d.rejected.load())+
+        L" | Stationary pairs "+std::to_wstring(d.stationary.load())+
+        L" | Wide searches "+std::to_wstring(d.wide.load())+
+        L" | DXGI admission polls missed "+std::to_wstring(d.dxgiMiss.load());
     size_t bytes=(data.size()+1)*sizeof(wchar_t);
     HGLOBAL mem=GlobalAlloc(GMEM_MOVEABLE,bytes);
     if(!mem)return;
@@ -435,7 +481,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
             SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
             return child;
         };
-        add(L"STATIC",L"NvFBC PID   /   CUDA   /   Global fixed search",0,16,15,360,20,0);
+        add(L"STATIC",L"NvFBC PID   /   CUDA   /   Adaptive global search",0,16,15,360,20,0);
         picker=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,42,300,340,10);
         add(L"BUTTON",L"Refresh",0,325,40,76,25,12);
         add(L"STATIC",L"Dynamic target FPS",0,16,88,123,24,0);
@@ -513,7 +559,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V11",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V12",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,462,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

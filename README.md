@@ -1,8 +1,8 @@
-# FG Global V11 | Windows x64
+# FG Global V12 | Windows x64
 
 ## Run
 
-1. Extract the whole archive to a new folder. Run FG.exe directly.
+1. Extract the whole archive to a new folder. Run FG.exe directly if included. For source-only archives, build.cmd requires Visual Studio C++ x64, CUDA supporting sm_120 and Python 3.
 2. Use a windowed or borderless SDR game on the NVIDIA GPU. Select the
    match window, check the active profile and set the output target.
 3. Press Start or F8. Stop with F8 before changing options or resolution.
@@ -25,7 +25,7 @@ can reduce what reaches the screen.
 Requires the NVIDIA driver, NvFBC64.dll, nvcuda.dll and working NvFBC PID
 capture. Protected or unavailable capture stops. The app is external and
 does not inject into the game or send input. No optical flow, NVOFA, alternate
-search engine or exhaustive fallback. No toolkit or Python needed to run.
+search engine. The same global estimator expands its search window selectively. No toolkit or Python needed to run after a successful Windows build. Building requires Visual Studio C++ x64 tools, a CUDA toolkit supporting sm_120, and Python 3.
 
 ## Profiles
 
@@ -79,7 +79,7 @@ Check-GPU.cmd runs an optional CUDA-only check on CUDA device 0. It uses a
 HUD sample, then displays GPU timings. It does not open the capture driver.
 It cannot confirm live game performance or compatibility.
 
-## How V11 adapts
+## How V12 adapts
 
 * For each capture the scheduler estimates the next arrival from recent
   gaps, discarding the shortest and longest once it has seven. It checks
@@ -90,9 +90,18 @@ It cannot confirm live game performance or compatibility.
   overhead and GPU time, including work discarded before presentation.
 * At the output target, the app can retain the latest luma reference and
   skip camera search and HUD work. At higher rates or under a backlog it
-  can skip analysis and rebuild from a fresh pair.
-* V10's native-resolution presentation, global camera estimator, sampling,
-  profile choices and automatic HUD protection are unchanged.
+  can defer analysis while retaining the previous luma reference. Motion uses the actual interval between the prepared images, and a long discontinuity still resets history.
+* Normal motion search uses the original 17x17 coarse / 99 fine candidates. After rejection or near the original range boundary, the next pair can use a 33x33 coarse / 171 fine window spanning up to ±128 pixels. Successful large shifts guide the next normal search. Repeated failure alternates normal and wide search to limit work.
+* The integer match is refined using neighboring costs where available (Q8 fractional offsets). Perspective predictions use the existing bounded 1.5-interval host horizon rather than freezing at one interval. This does not reconstruct newly exposed pixels or independent object motion.
+* A completed CUDA analysis publishes its result via a small pinned-memory snapshot. Rejected or stationary pairs are counted separately; with local brightness off, no unchanged synthetic frame is submitted for those pairs. Stationary output therefore may report a lower generated FPS; the monitor can repeat its last image.
+* DXGI admission checks no longer wait for up to 8 ms in one call. A miss polls again after a short interruptible timer wait. The actual DXGI Present call and CUDA-D3D interop calls can still block.
+* Native-resolution presentation, NvFBC capture, profiles, optional local brightness and automatic HUD protection remain. No new artificial buffering, optical flow, NVOFA, AI or input injection.
+
+## V12 validation and limitations
+
+CPU tests passed on Linux (g++ C++20): existing motion/HUD emulation, 15 expanded-search translation cases, subpixel helper checks, metrics unit tests and the unchanged pacing simulation across 87,616 steady input/target combinations and 296 jitter traces. The pacing CSV describes the scheduler model, not the new Windows/DXGI admission loop. Check the Windows build workflow for MSVC/NVCC compile and build-time tests. CUDA kernel execution, actual GPU latency and game compatibility remain unverified. Wider search may cost more on rejected pairs; this version is not a measured latency improvement over V11. No independent velocity/acceleration model or new HUD algorithm is implemented. The existing HUD mask remains integer-aligned while output motion can be fractional. Global motion cannot recover hidden surfaces or independent object movement.
+
+The Copy timings output adds rejected motion pairs, stationary pairs, wide searches and DXGI admission poll misses (not necessarily missed display slots). Compare against V11 at the same game FPS and settings. Local brightness is experimental and may still submit unchanged pixels.
 
 ## Reading Pacing-Simulation.csv
 

@@ -65,7 +65,7 @@ void testScene(int w,int h,int mode){
         for(int y=0;y<h/4;y++)for(int x=0;x<w/4;x++)
             quarter(plane.data(),small[k].data(),w,h,x,y);
     }
-    int anchor=2112,shift[5]{};
+    int anchor=origin,shift[5]{};
     float fx=mode==3?w*.5f:0,fy=mode==3?h*(2.f/3.f):0;
     for(int stage=0;stage<2;stage++){
         int best=2147483647,select=0,cost[289]{};
@@ -82,8 +82,46 @@ void testScene(int w,int h,int mode){
     tiled(cur.data(),prev.data(),old.data(),history.data(),mask.data(),w,h,shift,fx,fy,1);
     assert(mask[(h/2)*w+w/2]==255);
 }
+// Exercise the same candidate scoring and selection with the recovery window.
+void verifyWide(){
+    const int w=1024,h=768;
+    std::vector<Gray> prev(w*h),cur(w*h),a(w*h/16),b(w*h/16);
+    // Natural-ish low-frequency texture, so quarter-scale samples retain structure.
+    std::mt19937 rng(198);
+    std::vector<int> seed((w/8+2)*(h/8+2));
+    for(auto& v:seed)v=rng()%256;
+    int pitch=w/8+2;
+    for(int y=0;y<h;y++)for(int x=0;x<w;x++){
+        int i=(y/8)*pitch+x/8,u=x%8,v=y%8;
+        prev[y*w+x]=Gray(((8-v)*((8-u)*seed[i]+u*seed[i+1])+v*((8-u)*seed[i+pitch]+u*seed[i+pitch+1])+32)/64);
+    }
+    for(int y=0;y<h/4;y++)for(int x=0;x<w/4;x++)quarter(prev.data(),a.data(),w,h,x,y);
+    for(int dx:{-120,-71,43,92,128})for(int dy:{-55,0,67}){
+        for(int y=0;y<h;y++)for(int x=0;x<w;x++)
+            cur[y*w+x]=prev[((y-dy+h)%h)*w+(x-dx+w)%w];
+        for(int y=0;y<h/4;y++)for(int x=0;x<w/4;x++)quarter(cur.data(),b.data(),w,h,x,y);
+        int shift[5]{},anchor=origin;
+        for(int stage=0;stage<2;stage++){
+            int count=stage?171:1089,best=2147483647,selected=0;
+            std::vector<int> costs(count);
+            for(int j=0;j<count;j++){
+                for(int i=0;i<256;i++)costs[j]+=evaluate(stage?prev.data():a.data(),stage?cur.data():b.data(),w,h,0,0,shift,stage,j,i,anchor,1);
+                int rank=rankShift(costs[j],candidate(j,stage,shift,anchor,1));
+                if(rank<best){best=rank;selected=j;}
+            }
+            int id=candidate(selected,stage,shift,anchor,1);
+            if(stage)selectShift(costs[selected],costs.back(),id,shift);else anchor=id;
+        }
+        assert(shift[4]&&shift[0]==dx&&shift[1]==dy);
+    }
+    assert(subpixel(300,100,200)>.16f&&subpixel(300,100,200)<.17f);
+    assert(subpixel(100,100,100)==0&&subpixel(-1,100,200)==0);
+    int d[5]{};selectShift(8000,8300,encode(22,0),d);assert(!d[4]);
+    selectShift(100,100,origin,d);assert(d[4]&&!d[0]&&!d[1]);
+}
 int main(){
     verifyTiles();
+    verifyWide();
     testScene(1920,1080,2);
     testScene(1280,960,3);
     const int w=641,h=369,stride=w+7;
@@ -99,7 +137,7 @@ int main(){
             quarter(prev.data(),left.data(),w,h,x,y);
             quarter(cur.data(),right.data(),w,h,x,y);
         }
-        int anchor=2112;
+        int anchor=origin;
         for(int stage=0;stage<2;stage++){
             int ranks[256],slots[256],cost[289]{};
             for(int i=0;i<256;i++){
@@ -108,7 +146,7 @@ int main(){
                     for(int n=0;n<256;n++)
                         cost[j]+=evaluate(stage?prev.data():left.data(),stage?cur.data():right.data(),w,h,fx,fy,shift,stage,j,n,anchor);
                     int id=candidate(j,stage,shift,anchor);
-                    assert(id>=0&&id<65*65);
+                    assert(id>=0&&id<side*side);
                     int r=rankShift(cost[j],id);
                     if(r<ranks[i]){ranks[i]=r;slots[i]=j;}
                 }
@@ -128,7 +166,7 @@ int main(){
     };
     auto draw=[&](int x,int y,int local){
         blockIdx={x/32,y/8};threadIdx={x%32,y%8};
-        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),local,mask.data(),0,0);
+        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),local,mask.data(),0,0,nullptr);
         return out[y*w+x].x;
     };
     for(int dx:{-32,-8,0,4,32}) for(int dy:{-16,0,12}){
@@ -185,7 +223,7 @@ int main(){
             populate(fx,fy,1);populate(fx,fy,0);
             for(int x:{140,320,490}){
                 blockIdx={x/32,23};threadIdx={x%32,0};
-                predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,mask.data(),fx,fy);
+                predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,mask.data(),fx,fy,nullptr);
                 if(x==320)assert(abs(int(out[184*w+x].x)-cur[184*w+x])<=12);
                 else{
                     float sx,sy;sourceXY(float(x),184,w,h,dx*.5f,dy*.5f,fx,fy,sx,sy);
@@ -209,7 +247,7 @@ int main(){
         assert(draw(pos+40,132,0)==cur[132*w+pos+34]);
         assert(mask[132*w+pos-1]>0&&mask[132*w+pos-1]<255);
         threadIdx={pos%32,4};blockIdx={pos/32,16};
-        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0);
+        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0,nullptr);
         assert(out[132*w+pos].x!=255);
         populate(0,0,0);assert(history[132*w+pos]==255);
         cur[132*w+pos]=prev[132*w+pos-12];
@@ -229,7 +267,7 @@ int main(){
             Gray c=cur[j];raw[(j/w)*stride+j%w]={c,c,c,255};
         }
         blockIdx={x/32,y/8};threadIdx={x%32,y%8};
-        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0);
+        predict(raw.data(),stride,out.data(),w,h,.5f,shift,cur.data(),prev.data(),old.data(),0,nullptr,0,0,nullptr);
         assert(out[y*w+x].x==std::nearbyint((cur[i]+cur[i+1]+cur[i+w]+cur[i+w+1])*.25f));
     }
     return 0;

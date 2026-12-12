@@ -26,15 +26,18 @@ struct Distribution {
 struct Published {
     std::atomic<int> submit50{-1},submit95{-1},returned95{-1},analyze95{-1},prediction95{-1};
     std::atomic<int> real{},gen{},avoided{},cancelled{},unprepared{},samples{},reference{},dropped95{-1};
+    std::atomic<int> rejected{},stationary{},wide{},dxgiMiss{};
     void clear(){
         submit50=submit95=returned95=analyze95=prediction95=-1;
         real=gen=avoided=cancelled=unprepared=samples=reference=0;
         dropped95=-1;
+        rejected=stationary=wide=dxgiMiss=0;
     }
 };
 struct Measurements {
     Distribution submitted,returned,analysis,warp,dropped;
     int real{},gen{},avoided{},cancelled{},unprepared{},reference{};
+    int rejected{},stationary{},wide{},dxgiMiss{};
     double epoch{};
     void publish(Published& pub,double now,bool final=false){
         double dt=now-epoch;
@@ -46,6 +49,7 @@ struct Measurements {
         pub.avoided=avoided;pub.cancelled=cancelled;pub.unprepared=unprepared;
         pub.dropped95=dropped.quantile(95);
         pub.reference=reference;
+        pub.rejected=rejected;pub.stationary=stationary;pub.wide=wide;pub.dxgiMiss=dxgiMiss;
         pub.submit50=submitted.quantile(50);pub.submit95=submitted.quantile(95);
         pub.returned95=returned.quantile(95);
         pub.analyze95=analysis.quantile(95);pub.prediction95=warp.quantile(95);

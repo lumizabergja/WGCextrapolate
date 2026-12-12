@@ -37,49 +37,69 @@ extern "C" __global__ void prepare(const uchar4* color,int stride,Gray* plane,Gr
     }
 }
 #endif
+// V12: one camera estimator, normal and expanded search windows.
+constexpr int radius=128, side=257, origin=radius*side+radius;
+constexpr int costAnchor=1089;
+__device__ int encode(int x,int y){return (y+radius)*side+x+radius;}
+__device__ int dxOf(int id){return id%side-radius;}
+__device__ int dyOf(int id){return id/side-radius;}
+__device__ int clampMotion(int v){return min(radius,max(-radius,v));}
 __device__ int sampleCost(const Gray* prev,const Gray* cur,int w,int h,int n,int id,float fx=0,float fy=0){
     int x=w/8+((n%32)*3*w)/128+(n*13%7);
     int y=h/8+((n/32)*5*h)/128+(n*17%11);
     int i=y*w+x;
     float sx,sy;
-    sourceXY(float(x),float(y),w,h,float(id%65-32),float(id/65-32),fx,fy,sx,sy);
+    sourceXY(float(x),float(y),w,h,float(dxOf(id)),float(dyOf(id)),fx,fy,sx,sy);
     if(sx<0||sy<0||sx>w-1||sy>h-1) return 32;
     int delta=int(cur[i])-prev[int(sy+.5f)*w+int(sx+.5f)];
     return min(32,delta<0?-delta:delta);
 }
-// Stage zero evaluates 17x17 translations of 4x4 box averages.
-// Stage one always checks two 7x7 neighborhoods plus stationary.
-__device__ int candidate(int slot,int stage,const int* shift,int anchor){
-    if(!stage)return (slot/17*4)*65+slot%17*4;
-    if(slot==98)return 2112;
-    int x=slot<49?anchor%65-32:shift[0];
-    int y=slot<49?anchor/65-32:shift[1];
-    return min(64,max(0,y+slot%49/7+29))*65+min(64,max(0,x+slot%7+29));
+__device__ int candidate(int slot,int stage,const int* shift,int anchor,int wide=0){
+    if(!stage){
+        int n=wide?33:17,step=wide?8:4;
+        // Normal search tracks a reliable large previous displacement.
+        int cx=!wide&&shift[4]&&abs(shift[0])>32?min(96,max(-96,(shift[0]/4)*4)):0;
+        int cy=!wide&&shift[4]&&abs(shift[1])>32?min(96,max(-96,(shift[1]/4)*4)):0;
+        return encode(cx+(slot%n-n/2)*step,cy+(slot/n-n/2)*step);
+    }
+    int n=wide?11:7,count=n*n;
+    if(slot==count+49)return origin;
+    int x=slot<count?dxOf(anchor):shift[0],y=slot<count?dyOf(anchor):shift[1];
+    int j=slot<count?slot:slot-count,k=slot<count?n:7;
+    return encode(clampMotion(x+j%k-k/2),clampMotion(y+j/k-k/2));
 }
 __device__ int rankShift(int scoreValue,int id){
-    int x=id%65-32,y=id/65-32;
-    return scoreValue*4096+x*x+y*y;
+    int x=dxOf(id),y=dyOf(id);
+    return scoreValue*65536+x*x+y*y;
 }
 __device__ void selectShift(int best,int zero,int id,int* shift){
     bool ok=best<512*16 && best*10+512<zero*9;
+    // A genuinely low residual at zero motion is different from failed alignment.
     shift[2]=shift[0];shift[3]=shift[1];
-    shift[0]=ok?id%65-32:0;shift[1]=ok?id/65-32:0;
-    shift[4]=best<512*16;
+    shift[0]=ok?dxOf(id):0;shift[1]=ok?dyOf(id):0;
+    shift[4]=ok||zero<=512*8;
 }
-__device__ int evaluate(const Gray* prev,const Gray* cur,int w,int h,float fx,float fy,const int* shift,int stage,int slot,int i,int anchor){
-    int id=candidate(slot,stage,shift,anchor);
+__device__ int evaluate(const Gray* prev,const Gray* cur,int w,int h,float fx,float fy,const int* shift,int stage,int slot,int i,int anchor,int wide=0){
+    int id=candidate(slot,stage,shift,anchor,wide);
     if(!stage){
-        id=(slot/17+24)*65+slot%17+24;
+        id=encode(dxOf(id)/4,dyOf(id)/4);
         w/=4;h/=4;fx*=.25f;fy*=.25f;
     }
     return stage?sampleCost(prev,cur,w,h,i,id,fx,fy)+sampleCost(prev,cur,w,h,i+256,id,fx,fy)
                  :sampleCost(prev,cur,w,h,i*2+(i/16%2),id,fx,fy);
 }
+// Conservative parabola fit; do not invent motion in a stationary scene.
+__device__ float subpixel(int left,int center,int right){
+    if(left<0||right<0||left<center||right<center)return 0;
+    int curvature=left+right-2*center;
+    if(curvature<128)return 0;
+    return fminf(.5f,fmaxf(-.5f,.5f*(left-right)/curvature));
+}
 #ifndef CPU_TEST
-extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy,int* shift,int stage){
+extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,int* cost,float fx,float fy,int* shift,int stage,int wide){
     __shared__ int sums[8];
     int i=threadIdx.x,slot=blockIdx.x;
-    int v=evaluate(prev,cur,w,h,fx,fy,shift,stage,slot,i,stage?cost[289]:2112);
+    int v=evaluate(prev,cur,w,h,fx,fy,shift,stage,slot,i,stage?cost[costAnchor]:origin,wide);
     #pragma unroll
     for(int d=16;d;d>>=1)v+=__shfl_down_sync(0xffffffffu,v,d);
     if((i&31)==0)sums[i/32]=v;
@@ -91,17 +111,17 @@ extern "C" __global__ void score(const Gray* prev,const Gray* cur,int w,int h,in
         if(!i)cost[slot]=v;
     }
 }
-extern "C" __global__ void choose(int* cost,int* shift,int stage){
+extern "C" __global__ void choose(int* cost,int* shift,int stage,int wide){
     __shared__ int ranks[256],slots[256];
     int i=threadIdx.x,best=2147483647,slot=0;
-    int anchor=stage?cost[289]:2112;
-    for(int j=i;j<(stage?99:289);j+=256){
-        int r=rankShift(cost[j],candidate(j,stage,shift,anchor));
+    int anchor=stage?cost[costAnchor]:origin;
+    int count=stage?(wide?171:99):(wide?1089:289);
+    for(int j=i;j<count;j+=256){
+        int r=rankShift(cost[j],candidate(j,stage,shift,anchor,wide));
         if(r<best){best=r;slot=j;}
     }
     ranks[i]=best;slots[i]=slot;
     __syncthreads();
-    // Keep the exact tie order of the original descending-stride reduction.
     for(int n=128;n>=32;n>>=1){
         if(i<n&&ranks[i+n]<ranks[i]){ranks[i]=ranks[i+n];slots[i]=slots[i+n];}
         __syncthreads();
@@ -115,9 +135,25 @@ extern "C" __global__ void choose(int* cost,int* shift,int stage){
             if(i<d&&r<best){best=r;slot=s;}
         }
         if(!i){
-            int id=candidate(slot,stage,shift,anchor);
-            if(stage)selectShift(cost[slot],cost[98],id,shift);
-            else cost[289]=id;
+            int id=candidate(slot,stage,shift,anchor,wide);
+            if(stage){
+                int x=dxOf(id),y=dyOf(id),l=-1,r=-1,u=-1,d=-1;
+                // Neighbor costs are adjacent in the winning search neighborhood.
+                // Avoid a serial scan through every candidate on the fast path.
+                int n=wide?11:7,base=0;
+                if(slot>=n*n){base=n*n;n=7;}
+                int j=slot-base;
+                if(slot<count-1){
+                    if(j%n>0&&candidate(slot-1,stage,shift,anchor,wide)==encode(x-1,y))l=cost[slot-1];
+                    if(j%n<n-1&&candidate(slot+1,stage,shift,anchor,wide)==encode(x+1,y))r=cost[slot+1];
+                    if(j/n>0&&candidate(slot-n,stage,shift,anchor,wide)==encode(x,y-1))u=cost[slot-n];
+                    if(j/n<n-1&&candidate(slot+n,stage,shift,anchor,wide)==encode(x,y+1))d=cost[slot+n];
+                }
+                selectShift(cost[slot],cost[count-1],id,shift);
+                bool moving=shift[4]&&(shift[0]||shift[1]);
+                shift[5]=moving?__float2int_rn(256*subpixel(l,cost[slot],r)):0;
+                shift[6]=moving?__float2int_rn(256*subpixel(u,cost[slot],d)):0;
+            }else cost[costAnchor]=id;
         }
     }
 }
@@ -185,7 +221,7 @@ __device__ Gray mix4(int a,int b,int c,int d,float u,float v,float gain){
     return (Gray)__float2int_rn(fminf(255.f,fmaxf(0.f,p+v*(q-p)+gain)));
 }
 extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,int w,int h,
-    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,const Gray* mask,float fx,float fy){
+    float t,const int* shift,const Gray* cur,const Gray* prev,const Gray* older,int local,const Gray* mask,float fx,float fy,const int* refined){
     int x=blockIdx.x*blockDim.x+threadIdx.x,y=blockIdx.y*blockDim.y+threadIdx.y;
     if(x>=w||y>=h)return;
     int i=y*w+x,dx=shift[0],dy=shift[1];
@@ -194,8 +230,9 @@ extern "C" __global__ void predict(const uchar4* color,int stride,uchar4* dst,in
         dst[i]=here;return;
     }
     float sx,sy;
-    if(fx>0)t=fminf(t,1.f);
-    sourceXY(float(x),float(y),w,h,t*dx,t*dy,fx,fy,sx,sy);
+    // Extend only within the bounded host horizon.
+    float mx=dx+(refined?refined[0]/256.f:0.f),my=dy+(refined?refined[1]/256.f:0.f);
+    sourceXY(float(x),float(y),w,h,t*mx,t*my,fx,fy,sx,sy);
     if(sx<0||sy<0||sx>w-1||sy>h-1){dst[i]=here;return;}
     int l=int(sx),r=min(w-1,l+1),a=int(sy),b=min(h-1,a+1);
     int keep=0;
