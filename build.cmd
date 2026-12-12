@@ -1,9 +1,6 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-if not exist OpticalFlow\NvOFInterface\nvOpticalFlowCuda.h (
- git clone --depth 1 https://github.com/mbucchia/Optical-Flow-SDK.git OpticalFlow || exit /b 1
-)
 if not defined CUDA_PATH exit /b 1
 set "PATH=%CUDA_PATH%\bin;%PATH%"
 nvcc -O3 -arch=compute_75 -ptx kernels.cu -o kernels.ptx || exit /b 1
@@ -13,7 +10,7 @@ cl /nologo /EHsc /O2 /MT /std:c++20 tests.cpp /Fe:tests.exe || exit /b 1
 tests.exe || exit /b 1
 cl /nologo /EHsc /O2 /MT /std:c++20 kernel_test.cpp /Fe:kernel_test.exe || exit /b 1
 kernel_test.exe || exit /b 1
-cl /nologo /EHsc /O2 /MT /std:c++20 /DUNICODE /D_UNICODE /I"%CUDA_PATH%\include" /IOpticalFlow\NvOFInterface main.cpp /Fe:FG.exe /link /SUBSYSTEM:WINDOWS /DELAYLOAD:nvcuda.dll delayimp.lib /LIBPATH:"%CUDA_PATH%\lib\x64" cuda.lib d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib || exit /b 1
+cl /nologo /EHsc /O2 /MT /std:c++20 /DUNICODE /D_UNICODE /I"%CUDA_PATH%\include" main.cpp /Fe:FG.exe /link /SUBSYSTEM:WINDOWS /DELAYLOAD:nvcuda.dll delayimp.lib /LIBPATH:"%CUDA_PATH%\lib\x64" cuda.lib d3d11.lib dxgi.lib d3dcompiler.lib user32.lib gdi32.lib || exit /b 1
 start "" /wait FG.exe --test
 if errorlevel 1 (
  type shader-error.txt

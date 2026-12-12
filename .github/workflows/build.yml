@@ -1,7 +1,7 @@
-name: FG League V4
+name: FG League V5
 on:
   push:
-    branches: [fg-league-cuda4-v4]
+    branches: [fg-league-cuda4-v5]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,13 +30,12 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-League-CUDA4-V4-Windows-x64
+          name: FG-League-CUDA4-V5-Windows-x64
           path: |
             FG.exe
             README.md
             *.h
             *.cpp
             kernels.cu
-            train.py
             build.cmd
             !ptx.h

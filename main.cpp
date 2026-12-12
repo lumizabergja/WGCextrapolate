@@ -84,13 +84,13 @@ std::atomic<bool> stop{},readyToShow{};
 std::atomic<int> realRate{},generatedRate{},submitUs{};
 std::string failure;
 constexpr UINT finished=WM_APP+1;
-void run(HWND ui,HWND overlay,DWORD pid,int target){
+void run(HWND ui,HWND overlay,DWORD pid,int target,bool local){
     try{
         Capture cap;
         cap.open(pid);
         Display display;
         display.init(cap);
-        Flow flow;
+        Global flow; flow.local=local;
         flow.init(cap);
         display.attach(overlay,cap);
         Pump pump(cap);
@@ -105,10 +105,10 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
             if(pace.anchor>0){totalDelay+=clockSec()-pace.anchor; ++samples;}
             display.present(src,false);
             ++real;
-            // Submit flow before CUDA waits for the real frame draw to retire.
-            if(pace.interval>0) flow.estimate();
+            // Submit global search before CUDA waits for the real frame draw to retire.
+            if(pace.interval>0) flow.estimate(); else flow.valid=0;
             // Keep the new pointer for CUDA predictions and future capture.
-            // Let D3D retirement and optical flow overlap where supported.
+            // Let D3D retirement and camera estimation overlap where supported.
             cap.color[current]=src.map(flow.remap);
             check(cuEventRecord(flow.mapped,flow.remap));
             check(cuStreamWaitEvent(flow.stream,flow.mapped,0));
@@ -170,7 +170,14 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
                 if(pump.mailbox.load()&4) continue;
                 amount=pace.fraction(clockSec());
                 if(!amount) continue;
-                flow.generate(cap.color[current],dest,amount);
+                POINT pt{};
+                RECT box{};
+                int mx=-100,my=-100;
+                if(GetCursorPos(&pt)&&GetWindowRect(overlay,&box)&&box.right>box.left&&box.bottom>box.top){
+                    mx=(pt.x-box.left)*flow.w/(box.right-box.left);
+                    my=(pt.y-box.top)*flow.h/(box.bottom-box.top);
+                }
+                flow.generate(cap.color[current],dest,amount,mx,my);
                 dst.release(flow.stream);
                 // Keep DXGI admission when replacing a prediction before Present.
                 if(pump.mailbox.load()&4) continue;
@@ -241,7 +248,8 @@ void toggle(HWND ui){
     ShowWindow(game,IsIconic(game)?SW_RESTORE:SW_SHOW);
     SetForegroundWindow(game);
     SetTimer(ui,1,100,nullptr);
-    render=std::thread(run,ui,overlay,pid,target);
+    EnableWindow(GetDlgItem(ui,14),FALSE);
+    render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED);
 }
 LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
     switch(m){
@@ -251,12 +259,13 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
             SendMessageW(child,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),TRUE);
             return child;
         };
-        add(L"STATIC",L"NvFBC PID   /   CUDA   /   NVOFA 4 x 4 FAST",0,16,15,360,20,0);
+        add(L"STATIC",L"NvFBC PID   /   CUDA   /   Global camera motion",0,16,15,360,20,0);
         picker=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,42,300,340,10);
         add(L"BUTTON",L"Refresh",0,325,40,76,25,12);
         add(L"STATIC",L"Dynamic target FPS",0,16,88,123,24,0);
         fps=add(L"EDIT",L"320",ES_NUMBER|WS_BORDER|ES_CENTER,146,84,70,24,11);
         button=add(L"BUTTON",L"Start",0,249,78,152,34,13);
+        add(L"BUTTON",L"Local brightness prediction (experimental)",BS_AUTOCHECKBOX,16,188,390,22,14);
         stats=add(L"STATIC",L"Ready",0,16,131,390,24,0);
         add(L"STATIC",RegisterHotKey(w,1,MOD_NOREPEAT,VK_F8)?L"F8   Start / stop":L"F8 unavailable. Use Start / Stop.",0,16,159,370,22,0);
         refresh();
@@ -276,6 +285,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         KillTimer(w,1);
         render.join();
         DestroyWindow(overlay);
+        EnableWindow(GetDlgItem(w,14),TRUE);
         EnableWindow(picker,TRUE);
         EnableWindow(fps,TRUE);
         EnableWindow(GetDlgItem(w,12),TRUE);
@@ -308,8 +318,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  League V4",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,235,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  League V5 Global",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,265,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;
