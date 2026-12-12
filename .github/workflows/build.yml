@@ -1,7 +1,7 @@
-name: FG CUDA Dynamic V3
+name: FG CUDA Dynamic V4
 on:
   push:
-    branches: [fg-dynamic-cuda4-v3]
+    branches: [fg-dynamic-cuda4-v4]
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,7 +30,7 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Dynamic-CUDA4-V3-Windows-x64
+          name: FG-Dynamic-CUDA4-V4-Windows-x64
           path: |
             FG.exe
             README.md

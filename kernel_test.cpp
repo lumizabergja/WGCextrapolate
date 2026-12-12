@@ -36,7 +36,7 @@ int main(){
     auto c=correction({0,0},{10,10},{20,0},1.5f,.005,.001);
     assert(c.x>c.oldX && c.y<0 && c.oldY>0);
     assert(correction({},{},{uint32_t(-1),0},1.5f,.005,0).x<0);
-    assert(correction({},{},{99999,0},1.5f,.005,0).x==.065f);
+    assert(correction({},{},{99999,0},1.5f,.005,0).x==.35f);
     for(int h:{720,960,1080,1440}){
         int w=h*4/3;
         assert(protect(w/2,h/2,w,h,2,20)==1);
@@ -72,4 +72,19 @@ int main(){
     assert(sample(720,540,0,.01f,0)==rgb[540*w+727].x);
     std::fill(vec.begin(),vec.end(),short2{320,0});
     assert(sample(720,540,0,5.f/720,10.f/720)==rgb[540*w+725].x);
+
+    // Single frozen capture with neither previous image nor optical flow.
+    auto frozen=[&](int x,int y,float yaw,float tilt,unsigned mask){
+        blockIdx={x/32,y/8};threadIdx={x%32,y%8};
+        predict(rgb.data(),w,nullptr,0,out.data(),w,h,0,mask,20,
+                yaw,tilt,0,0,nullptr,0);
+        return int(out[y*w+x].x);
+    };
+    assert(std::abs(frozen(720,540,.1f,0,0)-int(rgb[540*w+792].x))<=1);
+    assert(std::abs(frozen(720,540,-.1f,0,0)-int(rgb[540*w+648].x))<=1);
+    assert(frozen(720,540,.1f,.02f,7)==rgb[540*w+720].x);
+    assert(frozen(720,420,.01f,0,7)!=rgb[420*w+720].x);
+    assert(frozen(720,420,0,0,7)==rgb[420*w+720].x);
+    for(int x:{0,w-1}) for(int y:{0,h-1}) frozen(x,y,-.35f,.35f,7);
+    assert(cameraMotion(720,540,1440,1080,0,.01f).y>7.f);
 }

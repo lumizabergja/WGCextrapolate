@@ -49,15 +49,27 @@ __device__ float protect(float px,float py,int w,int h,unsigned mask,int radius)
 __device__ float2 cameraMotion(float x,float y,int w,int h,float yaw,float pitch){
     float f=.66666667f*h;
     float u=(x+.5f-.5f*w)/f,v=(y+.5f-.5f*h)/f;
-    // First-order inverse rotation in an unscoped 4:3 90-degree projection.
-    return make_float2(f*((1+u*u)*yaw+u*v*pitch),f*((1+v*v)*pitch+u*v*yaw));
+    // Inverse perspective projection of a rotated camera ray.
+    float sy=sinf(yaw),cy=cosf(yaw),sp=sinf(pitch),cp=cosf(pitch);
+    float z=cp-v*sp;
+    float scale=f/fmaxf(.08f,cy*z-u*sy);
+    return make_float2((cy*u+sy*z)*scale-f*u,(cp*v+sp)*scale-f*v);
 }
 __device__ int luma(uchar4 p){return (29*p.x+150*p.y+77*p.z+128)>>8;}
 __device__ float selective(int x,int y,int w,int h,unsigned mask,int radius,
     const uchar4* color,int stride,const unsigned char* prev,int prevPitch,
     const short2* field,int pitch){
     float region=protect(x,y,w,h,mask,radius);
-    if(region<=0 || (mask&16) || !prev) return region;
+    if(region<=0 || (mask&16)) return region;
+    if(!prev || !field){
+        // No temporal evidence. Keep the center exact and emphasize HUD edges.
+        float fixedCenter=(mask&2)?protect(x,y,w,h,2,radius):0.f;
+        int g=luma(color[y*stride+x]);
+        float edge=fmaxf(fabsf(float(g)-luma(color[y*stride+min(w-1,x+2)])),
+                          fabsf(float(g)-luma(color[min(h-1,y+2)*stride+x])));
+        float model=(mask&4)?protect(x,y,w,h,mask&12,radius):0.f;
+        return fmaxf(fixedCenter,region*fmaxf(model,1.f-coverage(edge-18.f,45.f)));
+    }
     float center=(mask&2)?protect(x,y,w,h,2,radius):0.f;
     if(center>=1.f) return 1.f;
     // Sparse cross in the current and previous real captures. Flat surfaces
@@ -93,7 +105,8 @@ extern "C" __global__ void predict(const uchar4* color,int stride,const short2* 
     if(keep>=1.f){dst[i]=color[y*stride+x];return;}
     float gx=fmaxf(0.f,(x-1.5f)*.25f),gy=fmaxf(0.f,(y-1.5f)*.25f);
     int a=int(gx),b=int(gy),c=min(a+1,(w-1)/4),d=min(b+1,(h-1)/4);
-    float2 v=blend(blend(motion(field,pitch,a,b),motion(field,pitch,c,b),gx-a),
+    float2 v=make_float2(0,0);
+    if(field) v=blend(blend(motion(field,pitch,a,b),motion(field,pitch,c,b),gx-a),
                    blend(motion(field,pitch,a,d),motion(field,pitch,c,d),gx-a),gy-b);
     if(yaw!=0 || tilt!=0 || oldYaw!=0 || oldPitch!=0){
         float2 old=cameraMotion(x,y,w,h,oldYaw,oldPitch);

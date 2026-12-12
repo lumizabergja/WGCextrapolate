@@ -1,3 +1,4 @@
+#include "camera.h"
 #include "pacing.h"
 #include <cassert>
 int main(){
@@ -49,4 +50,28 @@ int main(){
         }
         assert(count>=3194 && count<=3201);
     }
+
+    Pacing single(320);
+    single.deadline=1+single.step;
+    MouseClock m;
+    assert(!m.pending({}));
+    assert(m.pending({1,0}) && m.due(single.deadline,single.step)<=1.001);
+    int draws=0;
+    for(int i=1;i<=1000;++i){
+        double now=1+i*.001;
+        Counts live{unsigned(i),0};
+        assert(single.fraction(now)==0);
+        if(m.pending(live) && now>=std::min(single.wakeTime(false),m.due(single.deadline,single.step))){
+            m.sent(live,now,false);
+            assert(!m.pending(live));
+            single.advance(now);
+            ++draws;
+        }
+    }
+    assert(draws>=319 && draws<=321);
+    assert(m.pending({0,0}));
+    m.sent({},2.1,true);
+    assert(m.pending({}));
+    m.sent({},2.11,false);
+    assert(!m.pending({}));
 }

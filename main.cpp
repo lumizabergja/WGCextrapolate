@@ -38,6 +38,7 @@ struct Event {
 };
 
 HWND game{};
+HANDLE inputWake{};
 std::atomic<Counts> mouseCounts{};
 std::atomic<double> lastMotion{};
 std::atomic<long long> blank{},period{};
@@ -119,10 +120,17 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
         display.init(cap);
         Flow flow;
         flow.init(cap);
+        Counts initial=mouseCounts.load();
+        double initialTime=clockSec();
         display.attach(overlay,cap);
         Pump pump(cap);
         Pacing pace(target);
-        Counts base{},prev{};
+        Counts base=initial,prev=initial;
+        MouseClock mouse;
+        mouse.shown=base;
+        auto wantsMouse=[&]{
+            return opt.mouse && mouse.pending(mouseCounts.load()) && GetForegroundWindow()==game;
+        };
         int current=0,output=0,real=0,generated=0;
         double lastReport=clockSec(),totalDelay=0; int samples=0;
         auto showReal=[&]{
@@ -158,7 +166,10 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
                 lastReport=now;
             }
             bool fresh=(pump.mailbox.load()&4)!=0;
-            double left=pace.wakeTime(fresh)-now;
+            bool input=wantsMouse();
+            double wake=pace.wakeTime(fresh);
+            if(input && !fresh) wake=std::min(wake,mouse.due(pace.deadline,pace.step));
+            double left=wake-now;
             if(left>0){
                 // A real frame can take the next slot early, once per slot.
                 bool interruptible=!fresh;
@@ -166,14 +177,15 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
                     LARGE_INTEGER due{};
                     due.QuadPart=-LONGLONG((left-.00012)*1e7);
                     if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
-                        HANDLE waits[]={timer,pump.wake.h};
-                        WaitForMultipleObjects(interruptible?2:1,waits,FALSE,20);
+                        HANDLE waits[]={timer,pump.wake.h,inputWake};
+                        WaitForMultipleObjects(interruptible?(opt.mouse&&!input?3:2):1,waits,FALSE,20);
                     }
                 }else YieldProcessor();
                 continue;
             }
-            if(!(pump.mailbox.load()&4)&&!pace.fraction(now)){
-                WaitForSingleObject(pump.wake.h,10);
+            if(!(pump.mailbox.load()&4)&&!pace.fraction(now)&&!input){
+                HANDLE events[]={pump.wake.h,inputWake};
+                WaitForMultipleObjects(opt.mouse?2:1,events,FALSE,10);
                 continue;
             }
             if(!admitted){
@@ -188,27 +200,38 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,Options opt){
                 check(cuEventRecord(pump.reusable[current],flow.stream));
                 current=pump.mailbox.exchange(current)&3;
                 prev=base; base=pump.counts[current];
+                mouse.shown=base;
+                mouse.settle=false;
                 pace.accept(pump.stamp[current]);
                 showReal();
-            }else if(float amount=pace.fraction(now)){
+            }else{
                 auto& dst=display.synthetic[output^=1];
                 auto dest=dst.map(flow.stream);
-                if(pump.mailbox.load()&4) continue;
-                amount=pace.fraction(clockSec());
-                if(!amount) continue;
+                if((pump.mailbox.load()&4) && !wantsMouse()) continue;
+                float amount=pace.fraction(clockSec());
+                bool direct=wantsMouse();
+                if(!amount && !direct) continue;
+                Counts live=base;
+                double lead=0;
                 Correction c{};
                 if(opt.mouse && GetForegroundWindow()==game){
                     double t=clockSec();
-                    double lead=(t-lastMotion.load()<.002)?leadTime(pace.step):0;
-                    c=correction(prev,base,mouseCounts.load(),opt.sens,t-pace.anchor,lead);
+                    live=mouseCounts.load();
+                    lead=(amount>0 && t-lastMotion.load()<.002)?leadTime(pace.step):0;
+                    c=correction(prev,base,live,opt.sens,t-(pace.anchor?pace.anchor:initialTime),lead);
                 }
                 flow.generate(cap.color[current],dest,amount,opt,c);
                 dst.release(flow.stream);
-                // Keep DXGI admission when replacing a prediction before Present.
-                if(pump.mailbox.load()&4) continue;
+                // Finish an in-flight mouse update even if capture completed meanwhile.
+                if((pump.mailbox.load()&4) && !direct) continue;
                 display.present(dst,true);
+                if(opt.mouse){
+                    if(direct && now-mouse.lastDraw>2*pace.step && now<pace.deadline)
+                        pace.deadline=now;
+                    mouse.sent(live,now,lead>0 && (live.x!=base.x || live.y!=base.y));
+                }
                 ++generated;
-            }else continue;
+            }
             admitted=false;
             pace.advance(now,isReal);
         }
@@ -323,7 +346,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
                 if(d.lLastX||d.lLastY){
                     auto v=mouseCounts.load();
                     v.x+=d.lLastX; v.y+=d.lLastY;
-                    mouseCounts.store(v); lastMotion=clockSec();
+                    mouseCounts.store(v); lastMotion=clockSec(); SetEvent(inputWake);
                 }
             }
         }
@@ -346,7 +369,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
             add(L"BUTTON",label,BS_AUTOCHECKBOX|WS_TABSTOP,x,y,width,22,id);
             CheckDlgButton(w,id,initial?BST_CHECKED:BST_UNCHECKED);
         };
-        checkBox(L"Mouse-driven prediction (CS2)",16,125,206,20,false);
+        checkBox(L"Direct mouse rotation (CS2)",16,125,206,20,true);
         add(L"STATIC",L"Sensitivity",0,237,129,82,20,0);
         add(L"EDIT",L"1.5",ES_CENTER|WS_BORDER|WS_TABSTOP,324,124,76,24,25);
         add(L"STATIC",L"CS2 protection   /   generated frames",0,16,166,375,20,0);
@@ -404,6 +427,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
         MessageBoxW(nullptr,L"NVIDIA CUDA driver missing.",L"FG",MB_ICONERROR);
         return 1;
     }
+    Event motionEvent; inputWake=motionEvent.h;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     WNDCLASSW wc{};
     wc.lpfnWndProc=windowProc;
@@ -412,7 +436,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V3",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V4",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,424,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

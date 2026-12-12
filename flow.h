@@ -80,8 +80,10 @@ struct Flow {
     void generate(CUdeviceptr color,CUdeviceptr dest,float fraction,Options opt,Correction c){
         int pitch=vectors.bytes/4;
         auto& prev=inputs[index^1];
-        void* args[]={&color,&stride,&vectors.ptr,&pitch,&dest,&w,&h,&fraction,
-                      &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prev.ptr,&prev.bytes};
+        // Null for a lone or stale anchor. Never read uninitialized NVOFA data.
+        CUdeviceptr mv=fraction>0?vectors.ptr:0, prior=fraction>0?prev.ptr:0;
+        void* args[]={&color,&stride,&mv,&pitch,&dest,&w,&h,&fraction,
+                      &opt.mask,&opt.radius,&c.x,&c.y,&c.oldX,&c.oldY,&prior,&prev.bytes};
         launch(warp,args);
     }
     void launch(CUfunction fn,void** args){

@@ -1,4 +1,4 @@
-# FG Dynamic V3 for Windows x64
+# FG Dynamic V4 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -16,13 +16,24 @@ Stop FG before changing settings. For a V2 comparison, clear mouse prediction,
 HUD, crosshair and gun/hands. Protections work independently of mouse mode.
 For other games start with everything unchecked. Settings reset on launch.
 
-Mouse-driven prediction starts off. Match sensitivity to CS2 (default 1.5).
+Direct mouse rotation starts ON. Clear the checkbox for flow-only extrapolation.
+Once the first capture exists, mouse input wakes the presenter independently.
+With no flow pair or during a capture gap the latest raw image is sampled
+directly with perspective rotation. The output still follows the target
+budget and DXGI availability. Inputs may be coalesced. Optical flow stops
+when stale. A capture that arrives during a mouse draw no longer cancels it.
+Without temporal data, selective masks rely on edges and estimated regions.
+Real frames re-anchor rotation at grab time, which may cause a visible jump
+if their input is older. Unseen edges clamp to the image border. This only
+changes the displayed view, never the game camera, simulation or aim.
+
+ Match sensitivity to CS2 (default 1.5).
 This experimental mode reads relative Windows Raw Input while the game is
 foreground. It uses the device polling rate and does not change game input.
 It estimates unscoped 4:3 camera rotation with .022 degrees/count at sens 1.
 Mouse motion since capture adjusts generated frames only. Previous motion
 aligned with optical flow is discounted to reduce double movement. Correction
-is limited to .065 radians per axis. Recent movement gets up to 3 ms of
+is limited to .35 radians per axis. With valid flow, movement gets up to 3 ms of
 estimated lead (35% max) based on DWM refresh timing, falling back to half
 a target tick capped at 3 ms. Use a single fixed-refresh monitor and set the
 target to its Hz. DWM timing is an estimate. This does not lock to scanout.
