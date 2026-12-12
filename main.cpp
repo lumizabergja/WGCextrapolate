@@ -128,6 +128,10 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
         Measurements m;
         int current=0,output=0;
         bool admitted=false,guardCounted=false;
+        double guardAfter=0;
+        auto countGuard=[&](double time){
+            if(guardAfter>0&&!guardCounted&&time>=guardAfter){++m.avoided;guardCounted=true;}
+        };
         auto fresh=[&]{return (pump.mailbox.load()&4)!=0;};
         auto interrupt=[&]{return fresh()||pump.failed.load()||stop.load();};
         auto admit=[&]{
@@ -151,7 +155,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 m.returned.add(clockSec()-pace.anchor);
             }
             ++m.real;
-            guardCounted=false;
+            guardCounted=false;guardAfter=0;
             // Mapping after the draw orders the next CUDA read. The capture
             // producer waits for reusable[current] before writing this slot.
             cap.color[current]=src.map(flow.stream);
@@ -182,6 +186,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 // Publish the old resource only after fencing its last GPU read.
                 check(cuEventRecord(pump.reusable[current],flow.stream));
                 current=pump.mailbox.exchange(current)&3;
+                countGuard(pump.stamp[current]);
                 pace.accept(pump.stamp[current]);
                 double accepted=clockSec();
                 showReal();
@@ -195,10 +200,8 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 continue;
             }
             auto plan=pace.plan(now);
-            if(plan.held&&!guardCounted&&now>=pace.wakeTime(false)-pace.lead()){
-                ++m.avoided;
-                guardCounted=true;
-            }
+            if(plan.held)guardAfter=pace.wakeTime(false)-pace.lead();
+            countGuard(now);
             if(plan.issue>now){timer.idle(plan.issue,pump.wake.h);continue;}
             if(!admit()||interrupt())continue;
             now=clockSec();

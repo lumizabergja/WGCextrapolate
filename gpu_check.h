@@ -40,15 +40,15 @@ inline void runCase(std::wostringstream& report,int w,int h,int mode){
     int shift[5]{};
     check(cuMemcpyDtoH(shift,g.shift,sizeof shift));
     if(shift[0]!=8||shift[1]!=4||!shift[4])throw std::runtime_error("GPU motion validation failed");
-    std::vector<unsigned char> gray(pixels),small(pixels/16);
+    std::vector<unsigned char> gray(pixels),reduced(pixels/16);
     check(cuMemcpyDtoH(gray.data(),g.planes[0],pixels));
-    check(cuMemcpyDtoH(small.data(),g.smallPlanes[0],small.size()));
+    check(cuMemcpyDtoH(reduced.data(),g.smallPlanes[0],reduced.size()));
     for(int y=0;y<h;y++)for(int x=0;x<w;x++){
         if(gray[y*w+x]!=(image[y*stride+x]&255))throw std::runtime_error("GPU luma mismatch");
         if(x%4==0&&y%4==0){
             int sum=0;
             for(int j=0;j<4;j++)for(int k=0;k<4;k++)sum+=gray[(y+j)*w+x+k];
-            if(small[(y/4)*(w/4)+x/4]!=(sum+8)/16)throw std::runtime_error("GPU downsample mismatch");
+            if(reduced[(y/4)*(w/4)+x/4]!=(sum+8)/16)throw std::runtime_error("GPU downsample mismatch");
         }
     }
     unsigned center=0;

@@ -126,7 +126,7 @@ struct Display {
         hr(dev->CreatePixelShader(pixel->GetBufferPointer(),pixel->GetBufferSize(),nullptr,&ps));
         for(int i=0;i<2;++i){
             synthetic[i].init(dev.Get(),w*h*4);
-            check(cuGraphicsResourceSetMapFlags(synthetic[i].resource,CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITEDISCARD));
+            check(cuGraphicsResourceSetMapFlags(synthetic[i].resource,CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD));
             UINT image[]={i?w:cap.stride,w,h,0};
             D3D11_SUBRESOURCE_DATA data{image};
             D3D11_BUFFER_DESC cb{};
