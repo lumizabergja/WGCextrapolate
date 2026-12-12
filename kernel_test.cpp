@@ -4,6 +4,8 @@
 #include <cmath>
 #include <vector>
 using std::min;
+using std::max;
+#define __constant__
 #define __global__
 #define __device__
 struct uchar4 { unsigned char x,y,z,w; };
@@ -15,6 +17,10 @@ int __float2int_rn(float x){return int(std::nearbyint(x));}
 struct Coord {int x,y;} blockIdx{},blockDim{32,8},threadIdx{};
 #include "kernels.cu"
 int main(){
+    short2 src[12]{},dst[12]{};
+    src[4]={1,0}; src[5]={12,-12}; threadIdx={1,1}; refine(src,dst,4,3,3);
+    assert(dst[5].x<12 && dst[5].y>-12);
+    threadIdx={0,1}; refine(src,dst,4,3,3); assert(dst[4].x==1);
     for(int w=1;w<=65;w++) for(int h=1;h<=17;h++){
         int stride=w+7,pitch=(w+3)/4+1;
         std::vector<uchar4> color(stride*h),out(w*h);

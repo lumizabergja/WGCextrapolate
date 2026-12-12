@@ -308,7 +308,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  League V3",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  League V4",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,235,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

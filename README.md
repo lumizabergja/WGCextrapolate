@@ -1,4 +1,4 @@
-# FG League V3 for Windows x64
+# FG League V4 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -48,3 +48,16 @@ Python 3 and Git. Run build.cmd. This fetches optical flow headers, compiles
 embedded PTX, checks Blackwell assembly, runs CPU pacing tests and compiles
 the presenter shaders. For the portable CPU kernel test use a C++20 compiler
 on kernel_test.cpp. No live game or GPU benchmark is included.
+
+## V4 experimental learned filter
+
+V4 keeps the V3 capture and pacing path. Once per accepted frame pair a CUDA
+kernel refines the NVOFA grid before the existing warp. It reads four neighbors
+and uses bounded least-squares gains only for small disagreements. Border,
+zero, exact neighbor matches and uniform neighborhoods pass through unchanged.
+The 64-entry table has four active bins. The remaining bins disable corrections.
+No Surge code or weights are included. This adds GPU work and may soften motion
+or increase latency. Compare with V3 at the same game FPS and output target.
+Run python train.py with NumPy to reproduce weights.h and synthetic endpoint
+errors in pixels (seed, raw, corrected). These simulated motion fields are
+not measurements of NVOFA, gameplay, image quality or latency.

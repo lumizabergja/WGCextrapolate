@@ -17,7 +17,8 @@ struct Flow {
     NV_OF_CUDA_API_FUNCTION_LIST api{};
     NvOFHandle session{};
     CUmodule module{};
-    CUfunction gray{},warp{};
+    CUfunction gray{},warp{},filterMotion{};
+    CUdeviceptr refined{};
     CUstream stream{},remap{};
     CUevent mapped{};
     Plane inputs[2],vectors;
@@ -45,6 +46,7 @@ struct Flow {
         check(cuModuleLoadData(&module,ptx));
         check(cuModuleGetFunction(&gray,module,"luminance"));
         check(cuModuleGetFunction(&warp,module,"predict"));
+        check(cuModuleGetFunction(&filterMotion,module,"refine"));
         lib=LoadLibraryExW(L"nvofapi64.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
         using Factory=NV_OF_STATUS(NVOFAPI*)(uint32_t,NV_OF_CUDA_API_FUNCTION_LIST*);
         ofCheck(symbol<Factory>(lib,"NvOFAPICreateInstanceCuda")(NV_OF_API_VERSION,&api),"NVOFA API");
@@ -64,6 +66,7 @@ struct Flow {
         ofCheck(api.nvOFInit(session,&opts),"NVOFA 4x4 FAST");
         for(auto& p:inputs) allocate(p,false);
         allocate(vectors,true);
+        check(cuMemAlloc(&refined,size_t(vectors.bytes)*((h+3)/4)));
     }
     void convert(CUdeviceptr color){
         index^=1;
@@ -79,10 +82,13 @@ struct Flow {
         NV_OF_EXECUTE_OUTPUT_PARAMS out{};
         out.outputBuffer=vectors.handle;
         ofCheck(api.nvOFExecute(session,&in,&out),"NVOFA execute");
+        int pitch=vectors.bytes/4,gw=(w+3)/4,gh=(h+3)/4;
+        void* args[]={&vectors.ptr,&refined,&pitch,&gw,&gh};
+        check(cuLaunchKernel(filterMotion,(gw+31)/32,(gh+7)/8,1,32,8,1,0,stream,args,nullptr));
     }
     void generate(CUdeviceptr color,CUdeviceptr dest,float fraction){
         int pitch=vectors.bytes/4;
-        void* args[]={&color,&stride,&vectors.ptr,&pitch,&dest,&w,&h,&fraction};
+        void* args[]={&color,&stride,&refined,&pitch,&dest,&w,&h,&fraction};
         launch(warp,args);
     }
     void launch(CUfunction fn,void** args){
@@ -91,6 +97,7 @@ struct Flow {
     ~Flow(){
         if(remap) cuStreamSynchronize(remap);
         if(stream) cuStreamSynchronize(stream);
+        if(refined) cuMemFree(refined);
         for(auto p:{inputs[0],inputs[1],vectors})
             if(p.handle) api.nvOFDestroyGPUBufferCuda(p.handle);
         if(session) api.nvOFDestroy(session);

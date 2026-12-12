@@ -34,3 +34,24 @@ extern "C" __global__ void predict(const uchar4* color,int stride,const short2* 
     #define SAMPLE(k) channel(A.k,B.k,C.k,D.k,sx-l,sy-t)
     dst[i]=make_uchar4(SAMPLE(x),SAMPLE(y),SAMPLE(z),255);
 }
+
+#include "weights.h"
+// In S10.5 units, estimate the correction toward the axial neighborhood.
+extern "C" __global__ void refine(const short2* src,short2* dst,int pitch,int w,int h){
+    int x=blockIdx.x*blockDim.x+threadIdx.x, y=blockIdx.y*blockDim.y+threadIdx.y;
+    if(x>=w||y>=h) return;
+    int i=y*pitch+x;
+    short2 v=src[i];
+    if((v.x==0&&v.y==0)||!x||!y||x==w-1||y==h-1){dst[i]=v;return;}
+    short2 a=src[i-1],b=src[i+1],c=src[i-pitch],d=src[i+pitch];
+    if((a.x==v.x&&a.y==v.y)||(b.x==v.x&&b.y==v.y)||
+       (c.x==v.x&&c.y==v.y)||(d.x==v.x&&d.y==v.y)){dst[i]=v;return;}
+    float dx=(a.x+b.x+c.x+d.x)*.25f-v.x,dy=(a.y+b.y+c.y+d.y)*.25f-v.y;
+    int sx=max(max(int(a.x),int(b.x)),max(int(c.x),int(d.x)))-min(min(int(a.x),int(b.x)),min(int(c.x),int(d.x)));
+    int sy=max(max(int(a.y),int(b.y)),max(int(c.y),int(d.y)))-min(min(int(a.y),int(b.y)),min(int(c.y),int(d.y)));
+    int bucket=min(7,int(fabsf(dx)+fabsf(dy))/16)*8+min(7,(sx+sy)/32);
+    float k=(sx+sy)==0?0.f:gain[bucket];
+    v.x=__float2int_rn(fmaf(k,dx,v.x));
+    v.y=__float2int_rn(fmaf(k,dy,v.y));
+    dst[i]=v;
+}
