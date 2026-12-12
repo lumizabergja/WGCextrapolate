@@ -5,7 +5,7 @@ int main(){
     p.deadline=1+p.step;
     assert(!p.due(1.001,false) && p.due(1.001,true));
     p.advance(1.001);
-    assert(!p.due(1.002,true));
+    assert(p.due(1.002,true));
     assert(p.due(1.004,true) && !p.due(1.004,false));
     assert(p.due(1.007,false));
     int real=0,generated=0;
@@ -26,6 +26,13 @@ int main(){
     p.advance(3);
     assert(p.deadline>3 && p.deadline<3.004);
 
+    Pacing stall(320);
+    stall.accept(1);
+    stall.accept(1.016);
+    assert(stall.fraction(1.036)>1.24f);
+    assert(stall.fraction(1.041)==0);
+    stall.deadline=1.05;
+    assert(stall.due(1.042,true) && !stall.due(1.042,false));
     for(int hz:{60,64,80,100,120,160,240,320,400}){
         Pacing q(320);
         q.deadline=1+q.step;
@@ -47,6 +54,8 @@ int main(){
             last=t;
             ++count;
         }
-        assert(count>=3194 && count<=3201);
+        assert(n==hz*10);
+        if(hz>320) assert(count==hz*10);
+        else assert(count>=3194 && count<=3201);
     }
 }

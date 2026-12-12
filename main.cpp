@@ -108,7 +108,10 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
             // Submit flow before CUDA waits for the real frame draw to retire.
             if(pace.interval>0) flow.estimate();
             // Keep the new pointer for CUDA predictions and future capture.
-            cap.color[current]=src.map(flow.stream);
+            // Let D3D retirement and optical flow overlap where supported.
+            cap.color[current]=src.map(flow.remap);
+            check(cuEventRecord(flow.mapped,flow.remap));
+            check(cuStreamWaitEvent(flow.stream,flow.mapped,0));
         };
         showReal();
         readyToShow=true;
@@ -132,14 +135,14 @@ void run(HWND ui,HWND overlay,DWORD pid,int target){
             bool fresh=(pump.mailbox.load()&4)!=0;
             double left=pace.wakeTime(fresh)-now;
             if(left>0){
-                // A real frame can take the next slot early, once per slot.
-                bool interruptible=!fresh;
+                // Only predictions use the timer.
+
                 if(timer && left>.00025){
                     LARGE_INTEGER due{};
                     due.QuadPart=-LONGLONG((left-.00012)*1e7);
                     if(SetWaitableTimer(timer,&due,0,nullptr,nullptr,FALSE)){
                         HANDLE waits[]={timer,pump.wake.h};
-                        WaitForMultipleObjects(interruptible?2:1,waits,FALSE,20);
+                        WaitForMultipleObjects(2,waits,FALSE,20);
                     }
                 }else YieldProcessor();
                 continue;
@@ -305,7 +308,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Dynamic V2",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  League V3",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
         CW_USEDEFAULT,CW_USEDEFAULT,436,235,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);

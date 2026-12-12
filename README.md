@@ -1,4 +1,4 @@
-# FG Dynamic V2 for Windows x64
+# FG League V3 for Windows x64
 
 Run FG.exe with the game in borderless or windowed SDR mode on the NVIDIA GPU.
 Select its window, enter a target (default 320 FPS) and press Start.
@@ -10,9 +10,13 @@ The driver must supply NvFBC64.dll, nvcuda.dll and nvofapi64.dll and permit
 NvFBC CUDA PID capture. No CUDA toolkit or separate runtime is required to run.
 A protected or unavailable session stops the app. There is no capture fallback.
 
-## V2 timing
+## V3 timing
 
-Fresh captures can wake the timer and take the next output slot early.
+Fresh captures bypass the prediction timer. Real FPS above target can exceed the target.
+Use the League match window, not the launcher. Try 120 or 160 game FPS at 320 target.
+Predictions stop after 1.5 source intervals or 50 ms, whichever comes first.
+The CUDA buffer remap uses a separate stream with an event before reuse.
+Cursor handling is unchanged. No mouse input is synthesized.
 Predictions are spaced using the last source interval. Uneven source rates
 can still produce uneven gaps. DXGI must
 still admit each frame. Pending predictions can be dropped until submission.

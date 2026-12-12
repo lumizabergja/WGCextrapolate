@@ -18,7 +18,8 @@ struct Flow {
     NvOFHandle session{};
     CUmodule module{};
     CUfunction gray{},warp{};
-    CUstream stream{};
+    CUstream stream{},remap{};
+    CUevent mapped{};
     Plane inputs[2],vectors;
     int w{},h{},stride{},index{};
 
@@ -39,6 +40,8 @@ struct Flow {
     void init(const Capture& src){
         w=src.width; h=src.height; stride=src.stride;
         check(cuStreamCreate(&stream,CU_STREAM_NON_BLOCKING));
+        check(cuStreamCreate(&remap,CU_STREAM_NON_BLOCKING));
+        check(cuEventCreate(&mapped,CU_EVENT_DISABLE_TIMING));
         check(cuModuleLoadData(&module,ptx));
         check(cuModuleGetFunction(&gray,module,"luminance"));
         check(cuModuleGetFunction(&warp,module,"predict"));
@@ -86,12 +89,15 @@ struct Flow {
         check(cuLaunchKernel(fn,(w+31)/32,(h+7)/8,1,32,8,1,0,stream,args,nullptr));
     }
     ~Flow(){
+        if(remap) cuStreamSynchronize(remap);
         if(stream) cuStreamSynchronize(stream);
         for(auto p:{inputs[0],inputs[1],vectors})
             if(p.handle) api.nvOFDestroyGPUBufferCuda(p.handle);
         if(session) api.nvOFDestroy(session);
         if(lib) FreeLibrary(lib);
         if(module) cuModuleUnload(module);
+        if(mapped) cuEventDestroy(mapped);
+        if(remap) cuStreamDestroy(remap);
         if(stream) cuStreamDestroy(stream);
     }
 };

@@ -13,14 +13,14 @@ struct Pacing {
     }
     float fraction(double now) const {
         double age=now-anchor;
-        if(interval<=0||age<=0||age>std::min(0.050,interval*1.15)) return 0;
-        return float(std::min(1.0,age/interval));
+        if(interval<=0||age<=0||age>std::min(0.050,interval*1.5)) return 0;
+        return float(std::min(1.5,age/interval));
     }
     // Preserve the long-term slot budget while smoothing the gap after an early real.
     double nextPrediction{}, spacing{};
     int remaining{};
     double wakeTime(bool fresh) const {
-        if(fresh) return deadline-step;
+        if(fresh) return 0;
         return nextPrediction>0 ? nextPrediction : deadline;
     }
     bool due(double now,bool fresh) const {
@@ -41,7 +41,8 @@ struct Pacing {
             remaining=0;
             nextPrediction=0;
         }
-        deadline+=step;
+        // Bound slot debt when real captures arrive faster than the target.
+        deadline=std::min(deadline+step,now+2*step);
         if(deadline<=now){
             deadline=now+step;
             remaining=0;
