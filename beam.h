@@ -22,7 +22,7 @@ struct Beam {
         log.open("Beam-Status.txt",std::ios::trunc);
         if(!tearing){log<<"No DXGI tearing support; normal V13 pacing.\n";return;}
         MONITORINFOEXW mi{};mi.cbSize=sizeof mi;
-        if(!GetMonitorInfoW(MonitorFromWindow(game,MONITOR_DEFAULTTONEAREST),&mi)){
+        if(!GetMonitorInfoW(MonitorFromWindow(game,MONITOR_DEFAULTTONEAREST),reinterpret_cast<MONITORINFO*>(&mi))){
             log<<"Monitor lookup failed.\n";return;
         }
         DEVMODEW dm{};dm.dmSize=sizeof dm;
