@@ -32,6 +32,7 @@ void check(CUresult r){
 double clockSec();
 #include "reflex.h"
 #include "display.h"
+#include "beam.h"
 
 double clockSec(){
     using namespace std::chrono;
@@ -112,7 +113,7 @@ std::atomic<bool> stop{},readyToShow{};
 Published statsData;
 std::string failure;
 constexpr UINT finished=WM_APP+1;
-void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,bool protect){
+void run(HWND ui,HWND overlay,HWND gameWindow,DWORD pid,int target,bool local,int mode,int fov,bool protect,bool beamEnabled){
     try{
         Capture cap;
         cap.open(pid);
@@ -125,7 +126,12 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
         analysis.init();pred.init();
         Timer timer;
         Pump pump(cap);
-        Pacing pace(target);
+        Beam beam;beam.init(gameWindow,beamEnabled,display.flags!=0);
+        Pacing pace(beam.target(target));
+        auto syncRate=[&](double now){
+            double step=1.0/beam.target(target);
+            if(pace.step!=step){pace.step=step;pace.deadline=now;pace.nextPrediction=0;pace.remaining=0;}
+        };
         Measurements m;
         int current=0,output=0;
         bool admitted=false,guardCounted=false,measuredPair=false;
@@ -268,13 +274,22 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
                 timer.idle(now+.00020,pump.wake.h);
                 continue;
             }
+            syncRate(now);
             auto plan=pace.plan(now);
+            bool rasterPlan=false;
+            if(beam.active&&!plan.held&&plan.issue<=now+pace.step){
+                double rasterShow=0;
+                if(beam.align(plan.show,rasterShow)){
+                    if(pace.reserved(rasterShow))plan={pace.resume(),pace.resume(),true};
+                    else {plan={rasterShow-pace.lead(),rasterShow,false};rasterPlan=true;}
+                }
+            }
             if(plan.held)guardAfter=pace.wakeTime(false)-pace.lead();
             countGuard(now);
             if(plan.issue>now){timer.idle(plan.issue,pump.wake.h);continue;}
             if(!admit()||interrupt())continue;
             now=clockSec();
-            plan=pace.plan(now);
+            if(!rasterPlan)plan=pace.plan(now);
             if(plan.held||!amountAt(plan.show)) {
                 // Wait interruptibly even when a prediction would expire before its target.
                 if(!plan.held&&!fresh())WaitForSingleObject(pump.wake.h,1);
@@ -324,6 +339,7 @@ void run(HWND ui,HWND overlay,DWORD pid,int target,bool local,int mode,int fov,b
             double gpu=pred.take();
             m.warp.add(gpu);
             pace.observe(gpu,completed-mappedAt);
+            if(beamEnabled)beam.observe(std::max(gpu,completed-mappedAt),clockSec()-sent);
             if(!fresh())m.publish(statsData,clockSec());
         }
         m.publish(statsData,clockSec(),true);
@@ -408,10 +424,12 @@ void toggle(HWND ui){
     readyToShow=false;
     stop=false;
     failure.clear();
-    runSettings=L"FG Global V13 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
+    runSettings=L"FG Global V14 | "+std::wstring(modes[mode])+L" | Target "+std::to_wstring(target)+
         L" | HUD "+(IsDlgButtonChecked(ui,18)==BST_CHECKED?L"on":L"off")+
         L" | Local "+((mode<=2&&IsDlgButtonChecked(ui,14)==BST_CHECKED)?L"on":L"off");
     if(mode==5)runSettings+=L" | HFOV "+std::to_wstring(fov);
+    bool beamEnabled=IsDlgButtonChecked(ui,23)==BST_CHECKED;
+    runSettings+=beamEnabled?L" | Beam experimental":L" | Beam off";
     statsData.clear();
     SetDlgItemTextW(ui,22,L"Copy timings");
     SetDlgItemTextW(ui,19,L"Collecting latency samples...");
@@ -428,7 +446,8 @@ void toggle(HWND ui){
     EnableWindow(GetDlgItem(ui,15),FALSE);
     EnableWindow(GetDlgItem(ui,16),FALSE);
     EnableWindow(GetDlgItem(ui,18),FALSE);
-    render=std::thread(run,ui,overlay,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED,mode,fov,IsDlgButtonChecked(ui,18)==BST_CHECKED);
+    EnableWindow(GetDlgItem(ui,23),FALSE);
+    render=std::thread(run,ui,overlay,game,pid,target,IsDlgButtonChecked(ui,14)==BST_CHECKED,mode,fov,IsDlgButtonChecked(ui,18)==BST_CHECKED,beamEnabled);
 }
 std::wstring durationLabel(int us){
     return us<0?L"--":std::to_wstring(us)+L" us";
@@ -500,6 +519,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         add(L"STATIC",L"Timing samples appear while running.",0,16,335,396,22,19);
         add(L"STATIC",L"",0,16,360,396,22,20);
         add(L"STATIC",L"",0,16,385,396,22,21);
+        add(L"BUTTON",L"Raster beam racing (experimental, 2-4 bands)",BS_AUTOCHECKBOX,16,412,396,22,23);
         HWND profiles=add(L"COMBOBOX",L"",CBS_DROPDOWNLIST|WS_VSCROLL,16,225,245,240,15);
         for(auto item:modes) SendMessageW(profiles,CB_ADDSTRING,0,(LPARAM)item);
         SendMessageW(profiles,CB_SETCURSEL,0,0);
@@ -528,6 +548,7 @@ LRESULT CALLBACK windowProc(HWND w,UINT m,WPARAM a,LPARAM b){
         updateStats(w,true);
         DestroyWindow(overlay);
         EnableWindow(GetDlgItem(w,18),TRUE);
+        EnableWindow(GetDlgItem(w,23),TRUE);
         EnableWindow(GetDlgItem(w,15),TRUE);
         updateMode(w);
         EnableWindow(picker,TRUE);
@@ -563,8 +584,8 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int show){
     wc.hCursor=LoadCursor(nullptr,IDC_ARROW);
     wc.hbrBackground=(HBRUSH)(COLOR_BTNFACE+1);
     RegisterClassW(&wc);
-    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V13",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
-        CW_USEDEFAULT,CW_USEDEFAULT,436,462,nullptr,nullptr,instance,nullptr);
+    HWND ui=CreateWindowW(wc.lpszClassName,L"FG  |  Global V14 Beam",WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU|WS_MINIMIZEBOX,
+        CW_USEDEFAULT,CW_USEDEFAULT,436,490,nullptr,nullptr,instance,nullptr);
     if(!ui) return 1;
     ShowWindow(ui,show);
     MSG msg;

@@ -144,3 +144,7 @@ CUDA 12.9 and Python 3. It embeds native sm_120 and portable PTX in the
 same CUDA module. Tests cover timing, CPU reference math, tiled mask edges,
 synthetic motion and shader compilation. The optional GPU check requires
 a CUDA-capable PC. The Windows build is not a hardware latency benchmark.
+
+## V14 experimental raster beam racing
+
+The checkbox is off by default: unchecked preserves V13 pacing. Enable before Start. Use a fixed-refresh borderless game on the target monitor and disable VRR for initial testing. This mode queries the current scanline via public D3DKMT APIs and schedules full-frame tearing presents toward four active-scanout bands per refresh, reducing to two bands if the measured workload exceeds the budget. At 320 Hz the nominal output target is 1280 (or 640) presents/s, not guaranteed displayed frames. Real captures retain priority. No changes to V13 capture, CUDA prediction, HUD protection or Reflex/Boost. This does NOT render directly into a front buffer, implement per-slice mouse input, or verify Independent Flip. DWM may discard or compose intermediate presents; use PresentMon and a high-speed camera to validate actual scanout and latency. Read Beam-Status.txt after Stop for probe status, aligned plans and submitted predictions. If tearing or raster queries are unavailable the normal target is used. Fixed-refresh and a stationary output are required for meaningful testing. The scanline timing estimate is approximate; no hardware testing has been performed.

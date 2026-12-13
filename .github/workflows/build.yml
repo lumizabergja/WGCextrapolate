@@ -1,7 +1,7 @@
-name: FG Global V13
+name: FG Global V14 Beam
 on:
   push:
-    branches: [fg-global-v13-reflex]
+    branches: [fg-global-v14-beam]
   workflow_dispatch:
 permissions:
   contents: read
@@ -35,7 +35,7 @@ jobs:
         run: call build.cmd
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-Global-V13-Windows-x64
+          name: FG-Global-V14-Beam-Windows-x64
           path: |
             FG.exe
             README.md
