@@ -13,6 +13,13 @@ with zipfile.ZipFile(root/"V3-source.zip") as z:
         if edits is not None:
             lines=data.splitlines(keepends=True)
             data=b"".join(b"".join(lines[x[0]:x[1]]) if isinstance(x,list) else x.encode("ascii") for x in edits)
+        if name == "controls.inl":
+            lines = data.splitlines(keepends=True)
+            assert len(lines) == 282, "Unexpected controls.inl revision"
+            lines[37] = b"    InvalidateRect(ui,nullptr,FALSE);\n"
+            lines[243] = b'    auto w=CreateWindowExW(0,wc.lpszClassName,L"FG   |   Frame extrapolation   V2",style,\n'
+            data = b"".join(lines)
+            assert zlib.crc32(data) == 0xd3ee0a50, "Controls CRC mismatch"
         (source/name).write_bytes(data)
         digest.update(name.encode()+b"\0"+data)
 actual=digest.hexdigest()
