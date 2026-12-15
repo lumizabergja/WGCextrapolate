@@ -1,0 +1,83 @@
+name: FG CUDA V3 Adaptive Warp Weapon
+on:
+  push:
+    branches: [fg-cuda-v3-adaptive-warp-weapon]
+    paths: ['V3-source.zip', 'adaptive-warp.delta.b64', 'reconstruct-adaptive.py', '.github/workflows/cuda-v3-adaptive-warp.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Reconstruct and verify exact V3 source
+        run: python reconstruct-adaptive.py
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA-RTX/Streamline
+          ref: v2.12.0
+          path: streamline-sdk
+          sparse-checkout: external/ngx-sdk
+          lfs: true
+      - name: Install CUDA 12.9.1 compiler and headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($name in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$name.'windows-x86_64'
+            if (!$info.relative_path) { throw "CUDA component missing: $name" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$name.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$name.zip").Hash -ne $info.sha256) { throw "CUDA download/hash failed: $name" }
+            Expand-Archive "$name.zip" -DestinationPath "$name-extracted" -Force
+            $dir = Get-ChildItem "$name-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $nvrtc = Get-ChildItem $sdk -Recurse -Filter 'nvrtc64_12*.dll' | Select-Object -First 1
+          if (!$nvrtc) { throw 'NVRTC not found' }
+          $bin = Join-Path $sdk 'bin'
+          if ($nvrtc.DirectoryName -ne $bin) {
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            Copy-Item "$($nvrtc.DirectoryName)/*.dll" $bin -Force
+          }
+          # NVRTC dynamically loads its builtins via the Windows DLL search path.
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object {
+            if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force }
+          }
+          Get-ChildItem $bin -Filter 'nvrtc*.dll' | Select-Object Name,Length | Format-Table
+          if (!(Test-Path (Join-Path $bin 'nvrtc-builtins64_129.dll'))) { throw 'NVRTC regular builtins DLL missing' }
+          if (!(Test-Path (Join-Path $bin 'nvrtc64_120_0.dll'))) { throw 'NVRTC regular compiler DLL missing' }
+          # The source compiler selects a wildcard match. Exclude the alternate DLL, which has no matching builtins in this redist.
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
+          $bin >> $env:GITHUB_PATH
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+          "NGX_PATH=$pwd/streamline-sdk/external/ngx-sdk" >> $env:GITHUB_ENV
+      - name: Compile Blackwell kernels, NGX loader and Windows executable
+        shell: cmd
+        working-directory: adaptive/Source
+        run: call build.cmd
+      - name: Prepare executable artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out/Warp | Out-Null
+          Copy-Item adaptive/Source/FG.exe out/FG.exe
+          Copy-Item adaptive/Source/Warp/FGWarp.dll out/Warp/FGWarp.dll
+          Get-FileHash out/FG.exe,out/Warp/FGWarp.dll | Out-File out/BUILD-HASH.txt
+          'Replace FG.exe and Warp/FGWarp.dll in a copy of your original V2 portable folder. Keep all other original NVIDIA runtime files. Live GPU validation not performed.' | Out-File out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V3-Adaptive-Warp-Weapon-Windows-x64
+          path: out/
+          if-no-files-found: error
