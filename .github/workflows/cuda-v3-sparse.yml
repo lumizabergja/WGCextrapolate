@@ -1,0 +1,78 @@
+name: FG CUDA V3 Adaptive Sparse
+on:
+  push:
+    branches: [fg-cuda-v3-adaptive-sparse]
+    paths: ['V3-source.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and unpack exact V3 source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path V3-source.zip)) { throw 'Upload V3-source.zip to this branch first' }
+          if ((Get-FileHash V3-source.zip -Algorithm SHA256).Hash -ne 'd4f357a1dde39d8aaaca0d0fd5e9c40598e68be775c8bb09ff79f82e91de0e34') { throw 'V3 source hash mismatch' }
+          Expand-Archive V3-source.zip -DestinationPath v3 -Force
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA-RTX/Streamline
+          ref: v2.12.0
+          path: streamline-sdk
+          sparse-checkout: external/ngx-sdk/include
+      - name: Install CUDA 12.9.1 compiler and headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($name in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$name.'windows-x86_64'
+            if (!$info.relative_path) { throw "CUDA component missing: $name" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$name.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$name.zip").Hash -ne $info.sha256) { throw "CUDA download/hash failed: $name" }
+            Expand-Archive "$name.zip" -DestinationPath "$name-extracted" -Force
+            $dir = Get-ChildItem "$name-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $nvrtc = Get-ChildItem $sdk -Recurse -Filter 'nvrtc64_12*.dll' | Select-Object -First 1
+          if (!$nvrtc) { throw 'NVRTC not found' }
+          $bin = Join-Path $sdk 'bin'
+          if ($nvrtc.DirectoryName -ne $bin) {
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            Copy-Item "$($nvrtc.DirectoryName)/*.dll" $bin -Force
+          }
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+          "NGX_PATH=$pwd/streamline-sdk/external/ngx-sdk" >> $env:GITHUB_ENV
+      - name: Compile Blackwell kernels and Windows executable
+        shell: cmd
+        working-directory: v3/FG
+        run: call Build-V3.cmd
+      - name: Prepare executable artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path v3/FG/FG.exe)) { throw 'Executable missing' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item v3/FG/FG.exe out/FG.exe -Force
+          Copy-Item v3/FG/Run-*.cmd,v3/FG/Check-*.cmd out/
+          Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
+          'Windows compiled executable. Copy into your original V3 FG folder to retain local Warp and Runtime3102 files. No live GPU latency validation.' | Out-File out/README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-CUDA-V3-Adaptive-Sparse-Windows-x64
+          path: out/
+          if-no-files-found: error
