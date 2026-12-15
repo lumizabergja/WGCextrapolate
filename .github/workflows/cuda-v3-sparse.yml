@@ -2,7 +2,7 @@ name: FG CUDA V3 Adaptive Sparse
 on:
   push:
     branches: [fg-cuda-v3-adaptive-sparse]
-    paths: ['V3-source.zip']
+    paths: ['V3-source.zip', '.github/workflows/cuda-v3-sparse.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -55,6 +55,13 @@ jobs:
             New-Item -ItemType Directory -Force $bin | Out-Null
             Copy-Item "$($nvrtc.DirectoryName)/*.dll" $bin -Force
           }
+          # NVRTC dynamically loads its builtins via the Windows DLL search path.
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object {
+            if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force }
+          }
+          Get-ChildItem $bin -Filter 'nvrtc*.dll' | Select-Object Name,Length | Format-Table
+          if (!(Test-Path (Join-Path $bin 'nvrtc-builtins.alt64_129.dll'))) { throw 'NVRTC alt builtins DLL missing from the extracted CUDA SDK' }
+          $bin >> $env:GITHUB_PATH
           "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
           "NGX_PATH=$pwd/streamline-sdk/external/ngx-sdk" >> $env:GITHUB_ENV
       - name: Compile Blackwell kernels and Windows executable
