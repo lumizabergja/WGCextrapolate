@@ -1,0 +1,58 @@
+name: FG Universal V14 Windows CUDA
+on:
+  push:
+    branches: [fg-universal-v14]
+    paths: ['FG-Universal-V14-CI-source.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract exact V14 source
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'FG-Universal-V14-CI-source.zip')) { throw 'Upload FG-Universal-V14-CI-source.zip to this branch first.' }
+          Expand-Archive -LiteralPath 'FG-Universal-V14-CI-source.zip' -DestinationPath 'v14' -Force
+          if (!(Test-Path 'v14/FG-Universal-V14/Source/nvofa.h')) { throw 'V14 source missing.' }
+      - name: Checkout official NGX SDK with Git LFS
+        shell: pwsh
+        run: |
+          $env:GIT_LFS_SKIP_SMUDGE='1'
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/NVIDIA-RTX/Streamline.git streamline-sdk
+          if ($LASTEXITCODE) { throw 'Streamline clone failed' }
+          git -C streamline-sdk sparse-checkout set external/ngx-sdk
+          if ($LASTEXITCODE) { throw 'NGX sparse checkout failed' }
+          Remove-Item Env:GIT_LFS_SKIP_SMUDGE
+          git -C streamline-sdk lfs pull --include='external/ngx-sdk/lib/Windows_x86_64/*'
+          if ($LASTEXITCODE) { throw 'NGX LFS pull failed' }
+          $ngx = Join-Path $PWD 'streamline-sdk/external/ngx-sdk'
+          if ((Get-Item "$ngx/lib/Windows_x86_64/nvsdk_ngx_d.lib").Length -lt 1024) { throw 'NGX LFS library not downloaded' }
+          "NGX_PATH=$ngx" >> $env:GITHUB_ENV
+      - name: Compile exact Universal V14 and run Windows tests
+        shell: pwsh
+        working-directory: v14/FG-Universal-V14
+        run: |
+          & ./Auto-Compile-V14.ps1
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path FG.exe)) { throw 'Windows CUDA build failed' }
+      - name: Package executable and VC runtime
+        shell: pwsh
+        run: |
+          $p = 'v14/FG-Universal-V14'
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "$p/FG.exe","$p/START-HERE.txt","$p/Check-GPU.cmd","$p/Check-Scanline.cmd","$p/Check-WarpLab.cmd","$p/WARP-LAB-LICENSE.txt" dist/
+          $vs = & "${env:ProgramFiles(x86)}/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $crt = Get-ChildItem "$vs/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1
+          if ($crt) { Copy-Item "$($crt.FullName)/*.dll" dist/ }
+          'Optional Warp Lab: copy your existing licensed Runtime3102 folder next to FG.exe. The default 2x2 FAST path does not require it. Live NVIDIA GPU tests must be run on the target machine.' | Set-Content dist/CI-NOTES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Universal-V14-Windows-x64
+          path: dist/
+          if-no-files-found: error
