@@ -60,7 +60,10 @@ jobs:
             if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force }
           }
           Get-ChildItem $bin -Filter 'nvrtc*.dll' | Select-Object Name,Length | Format-Table
-          if (!(Test-Path (Join-Path $bin 'nvrtc-builtins.alt64_129.dll'))) { throw 'NVRTC alt builtins DLL missing from the extracted CUDA SDK' }
+          if (!(Test-Path (Join-Path $bin 'nvrtc-builtins64_129.dll'))) { throw 'NVRTC regular builtins DLL missing' }
+          if (!(Test-Path (Join-Path $bin 'nvrtc64_120_0.dll'))) { throw 'NVRTC regular compiler DLL missing' }
+          # The source compiler selects a wildcard match. Exclude the alternate DLL, which has no matching builtins in this redist.
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
           $bin >> $env:GITHUB_PATH
           "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
           "NGX_PATH=$pwd/streamline-sdk/external/ngx-sdk" >> $env:GITHUB_ENV
