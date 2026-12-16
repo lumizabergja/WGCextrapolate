@@ -24,7 +24,31 @@ jobs:
       - name: Apply and verify exact motion pacing source changes
         shell: pwsh
         run: |
-          git apply --unidiff-zero FG-Round1005-motion.patch
+          @'
+          from pathlib import Path
+          import re
+          patch=Path('FG-Round1005-motion.patch').read_bytes().replace(b'\r\n',b'\n')
+          lines=patch.splitlines(keepends=True)
+          i=0
+          while i<len(lines):
+              assert lines[i].startswith(b'--- a/'), lines[i]
+              p=Path(lines[i][6:].decode().strip()); i+=2
+              src=p.read_bytes().splitlines(keepends=True); offset=0
+              while i<len(lines) and lines[i].startswith(b'@@ '):
+                  m=re.match(rb'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@',lines[i]); assert m
+                  start=int(m[1]); count=int(m[2] or b'1'); i+=1
+                  old=[]; new=[]
+                  while i<len(lines) and not lines[i].startswith((b'@@ ',b'--- a/')):
+                      line=lines[i]; i+=1
+                      assert line[:1] in (b'+',b'-',b' '),line
+                      if line[:1]!=b'+': old.append(line[1:])
+                      if line[:1]!=b'-': new.append(line[1:])
+                  pos=start-(count!=0)+offset
+                  assert len(old)==count and src[pos:pos+count]==old,(p,start,src[pos:pos+count],old)
+                  src[pos:pos+count]=new; offset+=len(new)-count
+              p.write_bytes(b''.join(src))
+              print(p)
+          '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Motion patch failed' }
           $expected = @{
             'compile_gpu.py' = '21b7fac5caa90f355ba94ce9c482d2d140021241770fe4e8e9e3728920681494'
