@@ -1,0 +1,73 @@
+name: FG V1 Native Exact Split
+on:
+  push:
+    branches: [fg-v1-native-exact-split]
+    paths: ['native-split/**', '.github/workflows/fg-v1-native-exact-split.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Restore and minimally patch original V1 source
+        run: python native-split/prepare.py
+      - name: Download official CUDA SDK components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($component in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$component.'windows-x86_64'
+            if (!$info.relative_path) { throw "Missing CUDA component $component" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$component.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$component.zip").Hash -ne $info.sha256) { throw "CUDA archive verification failed: $component" }
+            Expand-Archive "$component.zip" -DestinationPath "$component-extracted" -Force
+            $dir = Get-ChildItem "$component-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $bin = Join-Path $sdk 'bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object { if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force } }
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+          $bin >> $env:GITHUB_PATH
+      - name: Compile original V1 row copy only
+        working-directory: native-split
+        run: python compile_gpu.py
+      - name: Compile and test V1 controller and separate presenter
+        working-directory: native-split
+        shell: cmd
+        run: |
+          mkdir out
+          rc /nologo /foapp.res app.rc
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /MT /O2 /std:c++20 /DNDEBUG /I"%CUDA_PATH%\include" main.cpp app.res /Fe:out\Capture.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO d3d12.lib dxgi.lib dxguid.lib dwmapi.lib gdiplus.lib comctl32.lib gdi32.lib user32.lib shell32.lib ole32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /MT /O2 /std:c++20 /DNDEBUG /DPRESENTER_ONLY /I"%CUDA_PATH%\include" main.cpp app.res /Fe:out\Presenter.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO d3d12.lib dxgi.lib dxguid.lib dwmapi.lib gdiplus.lib comctl32.lib gdi32.lib user32.lib shell32.lib ole32.lib uuid.lib
+          if errorlevel 1 exit /b 1
+          start "" /wait out\Capture.exe --ui-test
+          if errorlevel 1 exit /b 1
+          copy README.md out\README.md
+      - name: Record build hashes
+        shell: pwsh
+        run: |
+          if (!(Test-Path native-split/out/Capture.exe) -or !(Test-Path native-split/out/Presenter.exe)) { throw 'Executable missing' }
+          Get-FileHash native-split/out/*.exe | Out-File native-split/out/BUILD-HASH.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V1-Native-Exact-Split-Windows-x64
+          path: native-split/out/
+          if-no-files-found: error

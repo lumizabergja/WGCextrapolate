@@ -1,0 +1,7 @@
+# FG V1 Native Split
+
+This branch reconstructs the verified recovered V1 source rather than extending the previous split implementation. V1's original capture.h, original overlay window worker (layered click-through, foreground and client-rectangle tracking, render thread), original DPI-aware control UI and original display.h BGRA CopyTextureRegion blits are retained. The source is the V1 backend inside the recovered Round 10 archive, not a separately verified standalone V1 binary.
+
+Only real frames are presented. The original V1 latest-frame mailbox is moved into shared process memory, GPU resources/fences are shared by name, and the original alignRows CUDA copy kernel is compiled alone. No motion estimation, extrapolation, warp, generated buffers or neural weights. The original controller starts a fresh Presenter.exe and a Capture.exe worker on Start; Stop terminates the session. F8 toggles the session. Presenter.exe alone does not select a game; it is launched by Capture.exe. This preserves the original V1 overlay owner and message thread rather than an independently polled full-monitor overlay.
+
+Close previous Capture.exe and Presenter.exe processes, extract into a fresh directory, test clean without ReShade first. Windows compilation does not verify real GPU output or click-through. On failure inspect the original UI error and Logs/Last-run.csv. ReShade/XPAR may change window styles or presentation behavior; not tested here.
