@@ -1,0 +1,65 @@
+name: FG V1 Split CUDA DX12
+on:
+  push:
+    branches: [fg-v1-split-cuda-dx12]
+    paths: ['split-dx12/**', '.github/workflows/fg-v1-split-dx12.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Extract recovered V1 capture headers
+        shell: pwsh
+        run: |
+          python -c "import base64,hashlib,zipfile,io,pathlib; data=base64.b64decode(pathlib.Path('FG-V1-Round10-CI-payload.txt').read_text()); assert hashlib.sha256(data).hexdigest()=='80dfdb36de93e00660282a9da29efede2449cdde61be2a35f49276a74673a69b'; z=zipfile.ZipFile(io.BytesIO(data)); assert z.testzip() is None; [pathlib.Path('split-dx12',n).write_bytes(z.read('FG/Source/'+n)) for n in ['capture.h','driver.h']]"
+          if ($LASTEXITCODE -ne 0) { throw 'V1 source verification failed' }
+      - name: Download official CUDA headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($component in 'cuda_cudart','cuda_cccl','cuda_nvcc') {
+            $info = $index.$component.'windows-x86_64'
+            if (!$info.relative_path) { throw "Missing CUDA component $component" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$component.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$component.zip").Hash -ne $info.sha256) { throw "CUDA archive verification failed: $component" }
+            Expand-Archive "$component.zip" -DestinationPath "$component-extracted" -Force
+            $dir = Get-ChildItem "$component-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          if (!(Test-Path "$sdk/include/cuda.h")) { throw 'cuda.h missing' }
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+      - name: Compile independent executables
+        shell: cmd
+        working-directory: split-dx12
+        run: |
+          mkdir out
+          cl /nologo /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE /I"%CUDA_PATH%\include" capture.cpp /Fe:out\Capture.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d12.lib dxgi.lib
+          if errorlevel 1 exit /b 1
+          cl /nologo /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE presenter.cpp /Fe:out\Presenter.exe /link /SUBSYSTEM:WINDOWS user32.lib d3d12.lib dxgi.lib d3dcompiler.lib winmm.lib
+          if errorlevel 1 exit /b 1
+          copy README.md out\README.md
+      - name: Verify executable outputs
+        shell: pwsh
+        working-directory: split-dx12
+        run: |
+          if (!(Test-Path out/Capture.exe) -or !(Test-Path out/Presenter.exe)) { throw 'Executable missing' }
+          Get-FileHash out/*.exe | Out-File out/BUILD-HASH.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V1-Split-CUDA-DX12-Windows-x64
+          path: split-dx12/out/
+          if-no-files-found: error
