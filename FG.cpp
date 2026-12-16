@@ -165,7 +165,7 @@ void start(){
  D3D11_BUFFER_DESC bd{};bd.ByteWidth=sizeof(CB);bd.BindFlags=D3D11_BIND_CONSTANT_BUFFER;check_hresult(dev->CreateBuffer(&bd,nullptr,cb.put()));
  D3D11_SAMPLER_DESC sp{};sp.Filter=D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;sp.AddressU=sp.AddressV=sp.AddressW=D3D11_TEXTURE_ADDRESS_CLAMP;sp.MaxLOD=D3D11_FLOAT32_MAX;sp.ComparisonFunc=D3D11_COMPARISON_NEVER;check_hresult(dev->CreateSamplerState(&sp,sampler.put()));
  MONITORINFOEXW mi{};mi.cbSize=sizeof(mi);DEVMODEW dm{};dm.dmSize=sizeof(dm);refresh=320;
- if(GetMonitorInfoW(MonitorFromWindow(target,MONITOR_DEFAULTTONEAREST),&mi)&&EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm)&&dm.dmDisplayFrequency>1)refresh=dm.dmDisplayFrequency;
+ if(GetMonitorInfoW(MonitorFromWindow(target,MONITOR_DEFAULTTONEAREST),reinterpret_cast<MONITORINFO*>(&mi))&&EnumDisplaySettingsW(mi.szDevice,ENUM_CURRENT_SETTINGS,&dm)&&dm.dmDisplayFrequency>1)refresh=dm.dmDisplayFrequency;
  frames=capCount=outCount=0;current=0;last=0;interval=1./60.;next=statTime=now();mouseX=mouseY=0;
  session.StartCapture();running=true;SetForegroundWindow(target);status(L"Running (experimental WGC / DX11)");
 }
