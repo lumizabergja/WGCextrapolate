@@ -38,8 +38,8 @@ s = s[:start] + """            // Strict prediction: the only generated output p
                 timer.idle(std::min(latestIssue,secondsNow()+.00007),pump.wake.value);
             bool ready=readyAnalysis()&&flow.valid>=2&&gap>0;
             bool full=readyEndpoint()&&endpointValid;
-            // Use the capture timebase. No saturated horizon can count as a novel frame.
-            float amount=ready?float((deadline-stamp)/gap):0.f;
+            // Use the presented-anchor timebase; no saturated horizon counts as novel.
+            float amount=ready?float((deadline-shownAt)/gap):0.f;
             if(ready&&renderMode<0)renderMode=full?1:0;
             // Stop rather than invent unbounded motion after a capture stall.
             bool validHorizon=std::isfinite(amount)&&amount>0.f&&amount<=2.f&&amount>lastAmount+1e-6f;
