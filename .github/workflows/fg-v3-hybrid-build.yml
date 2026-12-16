@@ -2,39 +2,101 @@ name: FG V3 Hybrid Windows build
 on:
   push:
     branches: [fg-cuda-v3-hybrid]
-    paths: ['FG-V3-Hybrid-Automated-Build.zip']
+    paths: ['rebuild-hybrid.py', '.github/workflows/fg-v3-hybrid-build.yml']
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: windows-2022
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-          architecture: x64
-      - name: Extract exact V3 source package
-        shell: powershell
+          python-version: '3.11'
+      - uses: actions/checkout@v4
+        with:
+          ref: fg-cuda-v3-adaptive-warp-weapon
+          path: base
+      - name: Reconstruct checked V2 and apply hybrid implementation
+        shell: pwsh
         run: |
-          if (!(Test-Path FG-V3-Hybrid-Automated-Build.zip)) { throw 'Upload the exact automated build ZIP to this branch first.' }
-          Expand-Archive -LiteralPath FG-V3-Hybrid-Automated-Build.zip -DestinationPath v3-build -Force
-      - name: Compile FG V3
-        shell: powershell
-        run: ./v3-build/FG/Build-V3.ps1
-      - name: Package executable and runtime
-        shell: powershell
+          python base/reconstruct-adaptive.py
+          if ($LASTEXITCODE -ne 0) { throw 'Base reconstruction failed' }
+          python rebuild-hybrid.py
+          if ($LASTEXITCODE -ne 0) { throw 'Hybrid source patch failed' }
+      - uses: actions/checkout@v4
+        with:
+          repository: mbucchia/Optical-Flow-SDK
+          path: optical-flow-sdk
+          sparse-checkout: NvOFInterface
+      - name: Set Optical Flow SDK path
+        shell: pwsh
         run: |
-          $fg = 'v3-build/FG'
-          if (!(Test-Path "$fg/FG.exe")) { throw 'Missing V3 executable' }
-          Compress-Archive -Path "$fg/FG.exe","$fg/Warp","$fg/Runtime3102","$fg/Notices","$fg/START-HERE.txt","$fg/Check-GPU.cmd","$fg/Check-WarpLab.cmd" -DestinationPath FG-V3-Windows-x64.zip
+          if (!(Test-Path optical-flow-sdk/NvOFInterface/nvOpticalFlowCuda.h)) { throw 'Missing Optical Flow SDK header' }
+          "NVOF_PATH=$pwd/optical-flow-sdk/NvOFInterface" >> $env:GITHUB_ENV
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA-RTX/Streamline
+          ref: v2.12.0
+          path: streamline-sdk
+          sparse-checkout: external/ngx-sdk
+          lfs: true
+      - name: Install CUDA 12.9.1 compiler and headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($name in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$name.'windows-x86_64'
+            if (!$info.relative_path) { throw "CUDA component missing: $name" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$name.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$name.zip").Hash -ne $info.sha256) { throw "CUDA download/hash failed: $name" }
+            Expand-Archive "$name.zip" -DestinationPath "$name-extracted" -Force
+            $dir = Get-ChildItem "$name-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $nvrtc = Get-ChildItem $sdk -Recurse -Filter 'nvrtc64_12*.dll' | Select-Object -First 1
+          if (!$nvrtc) { throw 'NVRTC not found' }
+          $bin = Join-Path $sdk 'bin'
+          if ($nvrtc.DirectoryName -ne $bin) {
+            New-Item -ItemType Directory -Force $bin | Out-Null
+            Copy-Item "$($nvrtc.DirectoryName)/*.dll" $bin -Force
+          }
+          # NVRTC dynamically loads its builtins via the Windows DLL search path.
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object {
+            if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force }
+          }
+          Get-ChildItem $bin -Filter 'nvrtc*.dll' | Select-Object Name,Length | Format-Table
+          if (!(Test-Path (Join-Path $bin 'nvrtc-builtins64_129.dll'))) { throw 'NVRTC regular builtins DLL missing' }
+          if (!(Test-Path (Join-Path $bin 'nvrtc64_120_0.dll'))) { throw 'NVRTC regular compiler DLL missing' }
+          # The source compiler selects a wildcard match. Exclude the alternate DLL, which has no matching builtins in this redist.
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
+          $bin >> $env:GITHUB_PATH
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+          "NGX_PATH=$pwd/streamline-sdk/external/ngx-sdk" >> $env:GITHUB_ENV
+      - name: Compile Blackwell kernels, NGX loader and Windows executable
+        shell: cmd
+        working-directory: base/adaptive/Source
+        run: call build-hybrid.cmd
+      - name: Prepare executable artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force out/Warp | Out-Null
+          Copy-Item base/adaptive/Source/FG.exe out/FG.exe
+          Copy-Item base/adaptive/Source/Warp/FGWarp.dll out/Warp/FGWarp.dll
+          Get-FileHash out/FG.exe,out/Warp/FGWarp.dll | Out-File out/BUILD-HASH.txt
+          'Hybrid rebuild: 2x2 FAST NVOFA, synthetic-trained CUDA motion predictor and fixed 320 Hz scheduler with Frame Warp off. Replace FG.exe and Warp/FGWarp.dll in a copy of your original V2 portable folder. Live GPU validation not performed.' | Out-File out/README.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V3-Windows-x64
-          path: FG-V3-Windows-x64.zip
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: FG-V3-build-log
-          path: v3-build/FG/Build-V3.log
+          name: FG-V3-Hybrid-Windows-x64
+          path: out/
+          if-no-files-found: error
