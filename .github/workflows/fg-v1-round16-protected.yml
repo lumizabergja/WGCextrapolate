@@ -1,0 +1,93 @@
+name: FG V1 Round 16 Protected Learning
+on:
+  push:
+    branches: [fg-v1-round16-protected]
+    paths: ['FG-Round16-Protected-CI-delta.txt', 'FG-V1-Round16-CI-delta.txt', 'FG-V1-Round15-CI-delta.txt', 'FG-V1-Round11-CI-payload.txt', '.github/workflows/fg-v1-round16-protected.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify and reconstruct exact Round 11 source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -c "import base64,hashlib,zipfile,io,pathlib; data=base64.b64decode(pathlib.Path('FG-V1-Round11-CI-payload.txt').read_text()); assert hashlib.sha256(data).hexdigest()=='0cddb3f8fecf1375a9bf3a99c25fcf5ed2e8749026fe8a4049725c5318103d89'; z=zipfile.ZipFile(io.BytesIO(data)); assert z.testzip() is None; z.extractall('.'); print('Exact source archive hash verified')"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact source verification failed' }
+      - name: Verify and overlay exact Round 15 delta
+        shell: pwsh
+        run: |
+          python -c "import base64,hashlib,zipfile,io,pathlib; data=base64.b64decode(pathlib.Path('FG-V1-Round15-CI-delta.txt').read_text()); assert hashlib.sha256(data).hexdigest()=='42a4a31ee12cd090f652e73e48d728eb63e220a788a7d0f6a989fd1f85a2cdd8'; z=zipfile.ZipFile(io.BytesIO(data)); assert z.testzip() is None; z.extractall('.'); print('Exact Round 15 delta hash verified')"
+          if ($LASTEXITCODE -ne 0) { throw 'Round 15 delta verification failed' }
+      - name: Verify and overlay exact Round 16 live learning delta
+        shell: pwsh
+        run: |
+          python -c "import base64,hashlib,zipfile,io,pathlib; data=base64.b64decode(pathlib.Path('FG-V1-Round16-CI-delta.txt').read_text()); assert hashlib.sha256(data).hexdigest()=='3db5fe0ac6d6875881b4517b6690deffe3931311c04c19daab62da7775f046d8'; z=zipfile.ZipFile(io.BytesIO(data)); assert z.testzip() is None; z.extractall('.'); print('Exact Round 16 delta hash verified')"
+          if ($LASTEXITCODE -ne 0) { throw 'Round 16 delta verification failed' }
+      - name: Verify and overlay exact protected learning delta
+        shell: pwsh
+        run: |
+          python -c "import base64,hashlib,zipfile,io,pathlib; data=base64.b64decode(pathlib.Path('FG-Round16-Protected-CI-delta.txt').read_text()); assert hashlib.sha256(data).hexdigest()=='5345474823b73a0d8d1f51f2287da82005f0905555b5a475aa228ca3f348987c'; z=zipfile.ZipFile(io.BytesIO(data)); assert z.testzip() is None; z.extractall('.'); print('Exact protected learning delta verified')"
+          if ($LASTEXITCODE -ne 0) { throw 'Protected delta verification failed' }
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch official CUDA 12.9.1 components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($name in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$name.'windows-x86_64'
+            if (!$info.relative_path) { throw "CUDA component missing: $name" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$name.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$name.zip").Hash -ne $info.sha256) { throw "CUDA download/hash failed: $name" }
+            Expand-Archive "$name.zip" -DestinationPath "$name-extracted" -Force
+            $dir = Get-ChildItem "$name-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $bin = Join-Path $sdk 'bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object { if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force } }
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
+          if (!(Test-Path "$bin/nvrtc64_120_0.dll") -or !(Test-Path "$bin/nvrtc-builtins64_129.dll")) { throw 'NVRTC components missing' }
+          $bin >> $env:GITHUB_PATH
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+      - name: Verify exported model on host
+        working-directory: FG/Source
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /std:c++20 neural_test.cpp /Fe:neural_test.exe || exit /b 1
+          neural_test.exe ..\Tests\neural-fixture.bgra ..\Tests\neural-reference.f32 neural-output.f32 || exit /b 1
+      - name: Compile Windows executable and SM120 CUDA kernels
+        working-directory: FG/Source
+        shell: cmd
+        run: call build.cmd --kernels
+      - name: Assemble portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path FG/Source/FG.exe)) { throw 'FG.exe missing' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item FG/Source/FG.exe out/FG.exe
+          Copy-Item FG/START-HERE.txt,FG/Check-GPU.cmd,FG/Round16-validation.bin out/
+          Copy-Item FG/Notices out/Notices -Recurse
+          Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
+          'Compiled on Windows CI. No live GPU performance or gameplay validation. Round 16 real CS2 weights; protected online learning with fixed validation bank; fixed 64x48 neural motion; repeat counter; 320 FPS target; original V1 retained.' | Out-File out/BUILD-STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V1-Round16-Protected-Learning-Windows-x64
+          path: out/
+          if-no-files-found: error
+
