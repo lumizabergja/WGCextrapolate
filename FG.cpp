@@ -21,9 +21,9 @@
 #include <cstring>
 #include <cwchar>
 using namespace winrt;
-using namespace Windows::Graphics::Capture;
-using namespace Windows::Graphics::DirectX;
-using namespace Windows::Graphics::DirectX::Direct3D11;
+using namespace winrt::Windows::Graphics::Capture;
+using namespace winrt::Windows::Graphics::DirectX;
+using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
 using Clock=std::chrono::steady_clock;
 double now(){return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();}
 const char* shader=R"HLSL(
@@ -94,7 +94,7 @@ HWND ui{},overlay{},combo{},warpCheck{},scaleEdit{},statusLabel{},target{};
 std::vector<HWND> windows;
 bool running=false; long mouseX=0,mouseY=0;
 com_ptr<ID3D11Device> dev;com_ptr<ID3D11DeviceContext> ctx;
-com_ptr<IDXGISwapChain1> swap;com_ptr<ID3D11RenderTargetView> rtv;
+com_ptr<IDXGISwapChain1> presentSwap;com_ptr<ID3D11RenderTargetView> rtv;
 com_ptr<ID3D11Texture2D> images[2],gt,lt;
 com_ptr<ID3D11ShaderResourceView> views[2],gs,ls;
 com_ptr<ID3D11UnorderedAccessView> gu,lu;
@@ -125,7 +125,7 @@ void stop(){
  if(session){session.Close();session=nullptr;}if(pool){pool.Close();pool=nullptr;}item=nullptr;
  if(ctx){ctx->ClearState();ctx->Flush();}
  if(latency){CloseHandle(latency);latency=nullptr;}
- rtv=nullptr;swap=nullptr;for(int i=0;i<2;i++){views[i]=nullptr;images[i]=nullptr;}
+ rtv=nullptr;presentSwap=nullptr;for(int i=0;i<2;i++){views[i]=nullptr;images[i]=nullptr;}
  gu=nullptr;lu=nullptr;gs=nullptr;ls=nullptr;gt=nullptr;lt=nullptr;
  gc=nullptr;lc=nullptr;vs=nullptr;ps=nullptr;cb=nullptr;sampler=nullptr;
  rtdev=nullptr;ctx=nullptr;dev=nullptr;target=nullptr;status(L"Stopped");
@@ -140,7 +140,7 @@ void start(){
  if(!GraphicsCaptureSession::IsSupported())throw hresult_error(E_NOTIMPL);
  D3D_FEATURE_LEVEL level;
  check_hresult(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,D3D11_SDK_VERSION,dev.put(),&level,ctx.put()));
- auto dx=dev.as<IDXGIDevice>();com_ptr<IInspectable> inspect;
+ auto dx=dev.as<IDXGIDevice>();com_ptr<::IInspectable> inspect;
  check_hresult(CreateDirect3D11DeviceFromDXGIDevice(dx.get(),inspect.put()));rtdev=inspect.as<IDirect3DDevice>();
  auto interop=get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
  check_hresult(interop->CreateForWindow(target,guid_of<GraphicsCaptureItem>(),put_abi(item)));
@@ -152,9 +152,9 @@ void start(){
  tearing=false;auto f5=factory.try_as<IDXGIFactory5>();BOOL allow=FALSE;
  if(f5&&SUCCEEDED(f5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING,&allow,sizeof(allow))))tearing=allow!=FALSE;
  DXGI_SWAP_CHAIN_DESC1 sd{};sd.Width=W;sd.Height=H;sd.Format=DXGI_FORMAT_B8G8R8A8_UNORM;sd.SampleDesc.Count=1;sd.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;sd.BufferCount=2;sd.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;sd.Scaling=DXGI_SCALING_STRETCH;sd.Flags=DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT|(tearing?DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING:0);
- check_hresult(factory->CreateSwapChainForHwnd(dev.get(),overlay,&sd,nullptr,nullptr,swap.put()));
- auto sc2=swap.as<IDXGISwapChain2>();check_hresult(sc2->SetMaximumFrameLatency(1));latency=sc2->GetFrameLatencyWaitableObject();
- com_ptr<ID3D11Texture2D> back;check_hresult(swap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));check_hresult(dev->CreateRenderTargetView(back.get(),nullptr,rtv.put()));
+ check_hresult(factory->CreateSwapChainForHwnd(dev.get(),overlay,&sd,nullptr,nullptr,presentSwap.put()));
+ auto sc2=presentSwap.as<IDXGISwapChain2>();check_hresult(sc2->SetMaximumFrameLatency(1));latency=sc2->GetFrameLatencyWaitableObject();
+ com_ptr<ID3D11Texture2D> back;check_hresult(presentSwap->GetBuffer(0,__uuidof(ID3D11Texture2D),back.put_void()));check_hresult(dev->CreateRenderTargetView(back.get(),nullptr,rtv.put()));
  D3D11_TEXTURE2D_DESC td{};td.Width=W;td.Height=H;td.MipLevels=td.ArraySize=1;td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;td.SampleDesc.Count=1;td.BindFlags=D3D11_BIND_SHADER_RESOURCE;
  for(int i=0;i<2;i++){check_hresult(dev->CreateTexture2D(&td,nullptr,images[i].put()));check_hresult(dev->CreateShaderResourceView(images[i].get(),nullptr,views[i].put()));}
  flowTexture(1,1,gt,gs,gu);flowTexture((W+15)/16,(H+15)/16,lt,ls,lu);
@@ -199,7 +199,7 @@ void tick(){
  ID3D11ShaderResourceView* s[]={views[current].get(),nullptr,gs.get(),ls.get()};ctx->PSSetShaderResources(0,4,s);ID3D11SamplerState* sam=sampler.get();ctx->PSSetSamplers(0,1,&sam);
  ID3D11RenderTargetView* rt=rtv.get();ctx->OMSetRenderTargets(1,&rt,nullptr);D3D11_VIEWPORT vp{0,0,float(W),float(H),0,1};ctx->RSSetViewports(1,&vp);
  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);ctx->VSSetShader(vs.get(),nullptr,0);ctx->PSSetShader(ps.get(),nullptr,0);ctx->Draw(3,0);clearBindings();
- HRESULT hr=swap->Present(0,tearing?DXGI_PRESENT_ALLOW_TEARING:0);if(FAILED(hr))check_hresult(hr);outCount++;
+ HRESULT hr=presentSwap->Present(0,tearing?DXGI_PRESENT_ALLOW_TEARING:0);if(FAILED(hr))check_hresult(hr);outCount++;
  if(t-statTime>=1.){wchar_t str[128];swprintf_s(str,L"Capture %.0f / submitted %.0f FPS | target %.0f Hz",capCount/(t-statTime),outCount/(t-statTime),refresh);status(str);capCount=outCount=0;statTime=t;}
 }
 BOOL CALLBACK enumerate(HWND h,LPARAM){
