@@ -49,7 +49,7 @@ jobs:
           mkdir out
           cl /nologo /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE /I"%CUDA_PATH%\include" capture.cpp /Fe:out\Capture.exe /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib d3d12.lib dxgi.lib
           if errorlevel 1 exit /b 1
-          cl /nologo /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE presenter.cpp /Fe:out\Presenter.exe /link /SUBSYSTEM:WINDOWS user32.lib d3d12.lib dxgi.lib d3dcompiler.lib winmm.lib
+          cl /nologo /O2 /MT /EHsc /std:c++17 /DUNICODE /D_UNICODE presenter.cpp /Fe:out\Presenter.exe /link /SUBSYSTEM:WINDOWS user32.lib d3d12.lib dxgi.lib winmm.lib
           if errorlevel 1 exit /b 1
           copy README.md out\README.md
       - name: Verify executable outputs
@@ -60,6 +60,6 @@ jobs:
           Get-FileHash out/*.exe | Out-File out/BUILD-HASH.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Split-CUDA-DX12-Windows-x64
+          name: FG-V1-Native-Copy-Split-DX12-Windows-x64
           path: split-dx12/out/
           if-no-files-found: error

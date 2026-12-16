@@ -2,6 +2,7 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include <algorithm>
 #include "driver.h"
 #include "capture.h"
 struct Export {
@@ -84,10 +85,24 @@ static void capture(HWND game,DWORD pid){
         check(cuDeviceGetLuid(reinterpret_cast<char*>(&luid),&node,gpuId));
         ComPtr<IDXGIFactory4> factory;auto dev=makeDevice(luid,factory);
         LARGE_INTEGER t{};QueryPerformanceCounter(&t);gen=t.QuadPart;
+        // Probe the original NvFBC pitch before publishing a session. V1 copies
+        // aligned rows directly; only non-256-byte-aligned pitches need a GPU repack.
+        struct Scratch {CUdeviceptr ptr{};~Scratch(){if(ptr){cuCtxSynchronize();cuMemFree(ptr);}}} scratch;
+        check(cuMemAlloc(&scratch.ptr,cap.capacity));
+        cap.color[0]=scratch.ptr;cap.grab(0);check(cuEventSynchronize(cap.ready[0]));
+        const bool repack=(cap.stride%64)!=0;
+        const UINT pitch=repack?((cap.width+63)&~63u):cap.stride;
+        const UINT64 capacity=std::max<UINT64>(cap.capacity,UINT64(pitch)*cap.height*4);
+        using Copy2D=CUresult (CUDAAPI *)(const CUDA_MEMCPY2D*);
+        Copy2D copy2D=nullptr;
+        if(repack){
+            copy2D=reinterpret_cast<Copy2D>(GetProcAddress(GetModuleHandleW(L"nvcuda.dll"),"cuMemcpy2DUnaligned_v2"));
+            require(copy2D!=nullptr,"CUDA GPU row-repack API unavailable");
+        }else{check(cuMemFree(scratch.ptr));scratch.ptr=0;}
         Mapping<Session> session;session.open(name(gen,L"session"),true);auto& m=*session.p;
-        ZeroMemory(&m,sizeof m);m.version=1;m.owner=GetCurrentProcessId();m.pid=pid;m.hwnd=reinterpret_cast<UINT64>(game);m.adapter=luid;m.capacity=cap.capacity;
+        ZeroMemory(&m,sizeof m);m.version=1;m.owner=GetCurrentProcessId();m.pid=pid;m.hwnd=reinterpret_cast<UINT64>(game);m.adapter=luid;m.capacity=capacity;
         Handle wake;wake.h=CreateEventW(nullptr,FALSE,FALSE,name(gen,L"wake").c_str());require(wake.h!=nullptr,"Frame event creation failed");
-        Export buf[slots];for(int i=0;i<slots;i++){buf[i].init(dev.Get(),cap.capacity,gen,i);cap.color[i]=buf[i].ptr;}
+        Export buf[slots];for(int i=0;i<slots;i++){buf[i].init(dev.Get(),capacity,gen,i);cap.color[i]=repack?scratch.ptr:buf[i].ptr;}
         bool published=false;LONG64 sequence=0;int cursor=0;
         struct Unpublish{~Unpublish(){InterlockedExchange64(&directory.p->generation,0);}} guard;
         while(running.load()&&IsWindow(game)){
@@ -106,9 +121,15 @@ static void capture(HWND game,DWORD pid){
             UINT64 prior=UINT64(load64(&s.point));
             if(old==FREE&&prior)b.acquire(prior+1);
             cap.grab(chosen);
+            if(repack){
+                check(cuEventSynchronize(cap.ready[chosen]));
+                CUDA_MEMCPY2D cp{};cp.srcMemoryType=CU_MEMORYTYPE_DEVICE;cp.srcDevice=scratch.ptr;cp.srcPitch=size_t(cap.stride)*4;
+                cp.dstMemoryType=CU_MEMORYTYPE_DEVICE;cp.dstDevice=b.ptr;cp.dstPitch=size_t(pitch)*4;
+                cp.WidthInBytes=size_t(cap.width)*4;cp.Height=cap.height;check(copy2D(&cp));
+            }
             UINT64 next=prior?prior+2:1;
             b.publish(next);
-            if(!published){m.width=cap.width;m.height=cap.height;m.stride=cap.stride;}
+            if(!published){m.width=cap.width;m.height=cap.height;m.stride=pitch;}
             InterlockedExchange64(&s.point,next);InterlockedExchange64(&s.seq,++sequence);
             InterlockedExchange(&s.state,READY);
             if(!published){InterlockedExchange64(&directory.p->generation,gen);published=true;report("Capturing - DX12 presenter auto-started");}
