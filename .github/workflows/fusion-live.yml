@@ -1,0 +1,22 @@
+name: FG Fusion live Windows prototype
+on:
+  push:
+    branches: [fg-fusion-v1-live-prototype]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile x64
+        shell: cmd
+        run: |
+          mkdir package
+          cl /nologo /std:c++17 /EHsc /O2 /MT /DUNICODE /D_UNICODE FG.cpp /Fe:package\FG.exe /link /SUBSYSTEM:WINDOWS d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib windowsapp.lib user32.lib gdi32.lib winmm.lib
+          if errorlevel 1 exit /b 1
+          copy README.md package\README.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-Fusion-V1-live-Windows-x64
+          path: package/
