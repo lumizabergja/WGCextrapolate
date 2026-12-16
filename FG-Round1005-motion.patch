@@ -1,0 +1,198 @@
+--- a/FG/Source/compile_gpu.py
++++ b/FG/Source/compile_gpu.py
+@@ -40 +40 @@
+-for name in ['prepare','score','choose','protectHud','predict','alignRows','nnDown','nnCost','nnBox','nnMatch','nnRefineFeatures','nnConv','nnRefineAdd','nnTemporal','nnCandidates','nnRecovery','nnResidual','nnFinal','nnLearnCache','nnLearnUpdate','nnNative','nnHud']:
++for name in ['prepare','score','choose','protectHud','predict','alignRows','nnDown','nnCost','nnBox','nnMatch','nnRefineFeatures','nnConv','nnRefineAdd','nnTemporal','nnCandidates','nnRecovery','nnResidual','nnFinal','nnLearnCache','nnLearnUpdate','nnNative','nnNativeScaled','nnHud']:
+--- a/FG/Source/engine.h
++++ b/FG/Source/engine.h
+@@ -92,2 +92,2 @@
+-    GpuSpan analysis,pred;
+-    analysis.init(flow.neural!=nullptr);pred.init(true);
++    GpuSpan analysis,pred,endpoint;
++    analysis.init(flow.neural!=nullptr);pred.init(true);if(flow.neural)endpoint.init(true);
+@@ -97 +97 @@
+-    if(flow.neural)neuralLoop(state,cap,display,flow,analysis,pred,alignedRead);
++    if(flow.neural)neuralLoop(state,cap,display,flow,analysis,pred,endpoint,alignedRead);
+--- a/FG/Source/neural.cuh
++++ b/FG/Source/neural.cuh
+@@ -174 +174,19 @@
+-#undef NDEV
++
++// Reuse one endpoint forecast per captured frame. When that forecast is still
++// running, use the already-refined local motion field, never a global warp.
++NK void nnNativeScaled(const uchar4* color,int stride,uchar4* dst,int pitch,int W,int H,const float* cur,const float* pred,const float* disp,const float* flow,const unsigned char* mask,int w,int h,float t,int endpoint){
++ int i=ni();if(i>=W*H)return;int x=i%W,y=i/W;uchar4 here=color[y*stride+x];
++ float lx=(x+.5f)*w/W-.5f,ly=(y+.5f)*h/H-.5f;
++ float vx=endpoint?ns(disp,2,w,h,lx,ly,0):ns(flow,3,w,h,lx,ly,0);
++ float vy=endpoint?ns(disp,2,w,h,lx,ly,1):ns(flow,3,w,h,lx,ly,1);
++ float dx=vx*t,dy=vy*t,sx=x+dx*W/w,sy=y+dy*H/h;
++ float keep=mask?nf((int(mask[i])-48)/160.f,0,1):0.f;
++ if(sx<0||sy<0||sx>W-1||sy>H-1)keep=fmaxf(keep,.5f);
++ int rgb[3];for(int k=0;k<3;k++){
++  float detail=npx(color,stride,W,H,sx,sy,k),corr=0;
++  if(endpoint){float low=ns(cur,3,w,h,lx+vx,ly+vy,k);float future=ns(pred,3,w,h,lx,ly,k);corr=nf(future-low,-.15f,.15f)*fminf(t,1.f);}
++  float original=(k==0?here.z:k==1?here.y:here.x)/255.f;
++  rgb[k]=int(nf((detail+corr)*(1-keep)+original*keep,0,1)*255+.5f);
++ }dst[y*pitch+x]=make_uchar4(rgb[2],rgb[1],rgb[0],255);
++}
++
+@@ -175,0 +194 @@
++#undef NDEV
+--- a/FG/Source/neural.h
++++ b/FG/Source/neural.h
+@@ -7 +7 @@
+-    CUfunction down{},costFn{},box{},matchFn{},refineFeatures{},conv{},add{},temporalFn{},candidates{},recovery{},residual{},finalFn{},native{},hud{};
++    CUfunction down{},costFn{},box{},matchFn{},refineFeatures{},conv{},add{},temporalFn{},candidates{},recovery{},residual{},finalFn{},native{},scaled{},hud{};
+@@ -73 +73 @@
+-        get(down,"nnDown");get(costFn,"nnCost");get(box,"nnBox");get(matchFn,"nnMatch");get(refineFeatures,"nnRefineFeatures");get(conv,"nnConv");get(add,"nnRefineAdd");get(temporalFn,"nnTemporal");get(candidates,"nnCandidates");get(recovery,"nnRecovery");get(residual,"nnResidual");get(finalFn,"nnFinal");get(native,"nnNative");get(hud,"nnHud");
++        get(down,"nnDown");get(costFn,"nnCost");get(box,"nnBox");get(matchFn,"nnMatch");get(refineFeatures,"nnRefineFeatures");get(conv,"nnConv");get(add,"nnRefineAdd");get(temporalFn,"nnTemporal");get(candidates,"nnCandidates");get(recovery,"nnRecovery");get(residual,"nnResidual");get(finalFn,"nnFinal");get(native,"nnNative");get(scaled,"nnNativeScaled");get(hud,"nnHud");
+@@ -108,3 +108,2 @@
+-    void generate(CUdeviceptr color,CUdeviceptr dest,float fraction){
+-        int enabled=valid>=3&&fraction>0;
+-        if(enabled){
++    void predictEndpoint(float fraction){
++        if(valid>=3&&fraction>0){
+@@ -118,0 +118,4 @@
++    }
++    void generate(CUdeviceptr color,CUdeviceptr dest,float fraction){
++        int enabled=valid>=3&&fraction>0;
++        if(enabled)predictEndpoint(fraction);
+@@ -119,0 +123,5 @@
++    }
++    void renderScaled(CUdeviceptr color,CUdeviceptr dest,float t,bool cached,CUstream output){
++        int endpoint=cached?1:0;
++        void* f[]={&color,&stride,&dest,&pitch,&W,&H,&frames[0],&finalImage,&disp,&flows[0],&mask,&w,&h,&t,&endpoint};
++        check(cuLaunchKernel(scaled,(W*H+127)/128,1,1,128,1,1,0,output,f,nullptr));
+--- a/FG/Source/neural_clock.h
++++ b/FG/Source/neural_clock.h
+@@ -5 +5 @@
+-// Absolute timebase: no phase drift and no catch-up bursts after overload.
++// Absolute timebase with late-admission phase correction; no catch-up bursts.
+@@ -7 +7 @@
+-    static constexpr double step=1./320., grace=.00065;
++    static constexpr double step=1./320., grace=.00120;
+@@ -11,0 +12,5 @@
++    void follow(double submitted){
++        // If admission is persistently late, follow the observed present phase
++        // rather than repeatedly losing every other slot.
++        if(submitted>target()+.00035)epoch+=submitted-target();
++    }
+@@ -20 +25 @@
+-    double lead=.00065,tail=.00065,pauseUntil{},probeAt{};
++    double lead=.00065,tail=.00065,pauseUntil{},probeAt{};unsigned slow{};
+@@ -22 +27 @@
+-    void reset(double now){lead=tail=.00065;healthy=0;pauseUntil=now+.5;probeAt=now;}
++    void reset(double now){lead=tail=.00065;healthy=0;slow=0;pauseUntil=now+.5;probeAt=now;}
+@@ -26 +31 @@
+-        if(std::max(gpu,wall)>NeuralClock::step-.00020){probeAt=now+.10;pressure(now);}
++        if(std::max(gpu,wall)>NeuralClock::step-.00020){pressure(now);if(++slow>=2)probeAt=now+.010;}else slow=0;
+--- a/FG/Source/neural_loop.h
++++ b/FG/Source/neural_loop.h
+@@ -6 +6 @@
+-inline void neuralLoop(Shared& state,Capture& cap,Display& display,Global& flow,GpuSpan& analysis,GpuSpan& pred,CUevent alignedRead){
++inline void neuralLoop(Shared& state,Capture& cap,Display& display,Global& flow,GpuSpan& analysis,GpuSpan& pred,GpuSpan& endpoint,CUevent alignedRead){
+@@ -11 +11,4 @@
+-    NeuralClock clock;NeuralBudget budget;int cached=-1;float cachedAmount=-1;
++    NeuralClock clock;NeuralBudget budget;int renderMode=-1;float lastAmount=-1;double shownAt=0,endpointCost=0,nextProbe=0;bool endpointValid=false;
++    Distribution analysisTimes,endpointTimes,renderTimes,spacingTimes;
++    unsigned long long realTotal=0,cachedTotal=0,fastTotal=0,repeatTotal=0,missedTotal=0;double lastSubmit=0;
++    auto recordSubmit=[&](double t){if(lastSubmit>0)spacingTimes.add(t-lastSubmit);lastSubmit=t;};
+@@ -14 +17,2 @@
+-    auto readyAnalysis=[&](){if(analysis.pending&&analysis.ready()){double cost=analysis.take();if(cost>.0020)budget.pressure(secondsNow());}return !analysis.pending;};
++    auto readyAnalysis=[&](){if(analysis.pending&&analysis.ready()){double cost=analysis.take();analysisTimes.add(cost);if(cost>.0020)budget.pressure(secondsNow());}return !analysis.pending;};
++    auto readyEndpoint=[&](){if(endpoint.pending&&endpoint.ready()){endpointCost=endpoint.take();endpointTimes.add(endpointCost);}return !endpoint.pending;};
+@@ -29 +33 @@
+-        if(!active){active=true;have=false;broken=true;cached=-1;cachedAmount=-1;stamp=previousStamp=gap=priorGap=0;focusAfter=secondsNow();clock.reset(focusAfter);budget.reset(focusAfter);stats=Stats{};stats.since=focusAfter;stats.baseDrops=pump.mailbox.replaced.load();}
++        if(!active){active=true;have=false;broken=true;renderMode=-1;lastAmount=-1;shownAt=0;endpointValid=false;stamp=previousStamp=gap=priorGap=0;focusAfter=secondsNow();lastSubmit=0;clock.reset(focusAfter);budget.reset(focusAfter);stats=Stats{};stats.since=focusAfter;stats.baseDrops=pump.mailbox.replaced.load();}
+@@ -38 +42 @@
+-            bool analysisReady=readyAnalysis();
++            bool analysisReady=readyAnalysis()&&readyEndpoint();
+@@ -40 +44 @@
+-            cached=-1;cachedAmount=-1;
++            renderMode=-1;lastAmount=-1;endpointValid=false;
+@@ -48 +52 @@
+-            if(ok){++stats.data.real;stats.submit.add(submitted-stamp);}
++            if(ok){clock.follow(submitted);recordSubmit(submitted);++realTotal;++stats.data.real;stats.submit.add(submitted-stamp);shownAt=submitted;}else shownAt=deadline;
+@@ -52 +56 @@
+-            if(!analysisReady)analysisReady=readyAnalysis();
++            if(!analysisReady)analysisReady=readyAnalysis()&&readyEndpoint();
+@@ -57,0 +62,6 @@
++                if(flow.valid>=3&&gap>NeuralClock::step*1.02&&(endpointCost<gap*.55||secondsNow()>=nextProbe)){
++                    endpointValid=true;nextProbe=secondsNow()+.25;
++                    endpoint.start(flow.stream);flow.neural->predictEndpoint(1.f);
++                    if(budget.learning(secondsNow()))flow.neural->captureForecast(stamp+gap,secondsNow());
++                    endpoint.finish(flow.stream);
++                }
+@@ -64,6 +74,9 @@
+-            bool ready=readyAnalysis()&&flow.valid>=3&&gap>0;
+-            float amount=ready?float(std::clamp((deadline-stamp)/gap,0.,1.25)):0.f;
+-            bool novel=ready&&amount>0&&budget.predicting(secondsNow())&&(cached<0||amount>cachedAmount+1e-6f);
+-            bool reuse=ready&&amount>0&&!novel&&cached>=0;
+-            int index=reuse?cached:out;
+-            auto& dst=display.generated[index];auto work=novel?flow.stream:flow.direct;
++            bool ready=readyAnalysis()&&flow.valid>=2&&gap>0;
++            bool full=readyEndpoint()&&endpointValid;
++            // Time is measured from the last real presentation, not the grab:
++            // otherwise a delayed real submission starts the motion too far ahead.
++            float amount=ready?float(std::clamp((deadline-shownAt)/gap,0.,1.25)):0.f;
++            if(ready&&renderMode<0)renderMode=full?1:0;
++            bool rendering=ready&&amount>0&&budget.predicting(secondsNow());
++            bool novel=rendering&&amount>lastAmount+1e-6f;
++            auto& dst=display.generated[out];auto work=flow.direct;
+@@ -71,4 +84,3 @@
+-            if(novel){
+-                flow.generate(cap.color[current],ptr,amount);
+-                if(budget.learning(issued)&&amount<1.25f)flow.neural->captureForecast(deadline,issued);
+-            }else if(!reuse){
++            if(rendering){
++                flow.neural->renderScaled(cap.color[current],ptr,amount,renderMode==1,work);
++            }else{
+@@ -76 +88 @@
+-                if(!ready||!budget.predicting(issued))budget.pressure(issued);
++                if(!ready||!rendering)budget.pressure(issued);
+@@ -79 +90,0 @@
+-            // Wait only for this output, not for the entire GPU/context.
+@@ -82,3 +93,2 @@
+-            if(novel){budget.observe(cost,finished-issued,finished);cached=index;cachedAmount=amount;}
+-            else if(!reuse&&index==cached){cached=-1;cachedAmount=-1;}
+-            if(!reuse)out^=1;
++            if(novel){budget.observe(cost,finished-issued,finished);renderTimes.add(cost);}
++            out^=1;
+@@ -86,2 +96 @@
+-            if(ok){if(novel)++stats.data.extra;else ++stats.data.bypass;stats.kernel.add(cost);}
+-            else flow.neural->discardForecast();
++            if(ok){clock.follow(submitted);recordSubmit(submitted);if(novel){++stats.data.extra;lastAmount=amount;if(renderMode==1)++cachedTotal;else ++fastTotal;}else{++stats.data.bypass;++repeatTotal;}stats.kernel.add(cost);}
+@@ -90,2 +99,2 @@
+-        stats.data.cancelled+=skipped+(!ok?1:0);
+-        if(!ok||skipped){budget.pressure(now);flow.neural->discardForecast();}else budget.delivered();
++        stats.data.cancelled+=skipped+(!ok?1:0);missedTotal+=skipped+(!ok?1:0);
++        if(!ok||skipped){budget.pressure(now);}else budget.delivered();
+@@ -95,0 +105,12 @@
++#ifdef _WIN32
++    // One diagnostic write on exit; no file I/O in the render hot path.
++    wchar_t dir[32768]{};DWORD len=GetEnvironmentVariableW(L"LOCALAPPDATA",dir,DWORD(sizeof(dir)/sizeof(*dir)));
++    if(len&&len<sizeof(dir)/sizeof(*dir)){
++        std::wstring folder=std::wstring(dir)+L"\\FG-Neural";CreateDirectoryW(folder.c_str(),nullptr);
++        if(FILE* f=_wfopen((folder+L"\\Round1005-motion-pacing.log.txt").c_str(),L"w")){
++            fprintf(f,"Real submissions: %llu\nCached neural reconstructions: %llu\nFast local motion reconstructions: %llu\nRepeated submissions: %llu\nMissed slots: %llu\n",realTotal,cachedTotal,fastTotal,repeatTotal,missedTotal);
++            fprintf(f,"Recent GPU p95 microseconds: analysis %d, full endpoint %d, native reconstruction %d\nRecent submission spacing p50/p95 microseconds: %d / %d\n",analysisTimes.percentile(95),endpointTimes.percentile(95),renderTimes.percentile(95),spacingTimes.percentile(50),spacingTimes.percentile(95));
++            fclose(f);
++        }
++    }
++#endif
+--- a/FG/Source/neural_test.cpp
++++ b/FG/Source/neural_test.cpp
+@@ -27 +27 @@
+- B(nnDown) B(nnCost) B(nnBox) B(nnMatch) B(nnRefineFeatures) B(nnConv) B(nnRefineAdd) B(nnTemporal) B(nnCandidates) B(nnRecovery) B(nnResidual) B(nnFinal) B(nnNative) B(nnHud)
++ B(nnDown) B(nnCost) B(nnBox) B(nnMatch) B(nnRefineFeatures) B(nnConv) B(nnRefineAdd) B(nnTemporal) B(nnCandidates) B(nnRecovery) B(nnResidual) B(nnFinal) B(nnNative) B(nnNativeScaled) B(nnHud)
+@@ -49,0 +50,10 @@
++ // At t=1 cached reconstruction must match the original full endpoint.
++ vector<uchar4> endpoint(n),cached(n),half(n),fast(n);
++ model.generate((uintptr_t)(frames.data()+2*n),(uintptr_t)endpoint.data(),1.f);
++ model.renderScaled((uintptr_t)(frames.data()+2*n),(uintptr_t)cached.data(),1.f,true,0);
++ model.renderScaled((uintptr_t)(frames.data()+2*n),(uintptr_t)half.data(),.5f,true,0);
++ model.renderScaled((uintptr_t)(frames.data()+2*n),(uintptr_t)fast.data(),.5f,false,0);
++ int maxdiff=0;auto* aa=(unsigned char*)endpoint.data();auto* bb=(unsigned char*)cached.data();
++ for(int i=0;i<n*4;i++)maxdiff=max(maxdiff,abs(int(aa[i])-int(bb[i])));
++ cout<<"Cached endpoint max byte difference: "<<maxdiff<<"\n";
++ if(maxdiff>1||!memcmp(half.data(),cached.data(),n*4)||!memcmp(fast.data(),frames.data()+2*n,n*4))return 1;
