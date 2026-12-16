@@ -40,7 +40,7 @@ struct BackgroundInput {
         PostMessageW(overlay,msg,MAKEWPARAM(WORD(buttons()),x),clientPosition());
     }
     void key(UINT vk,bool down,USHORT scan=0,bool ext=false){
-        if(vk==0||vk>=255||vk==VK_F6||vk==VK_F8)return;
+        if(vk==0||vk>=255||vk==VK_F6||vk==VK_F8||vk==VK_HOME)return;
         // Only ordinary message copies to our own HWND. ReShade's message pump
         // can recognize these even though it ignores background WM_INPUT.
         const bool was=held[vk];

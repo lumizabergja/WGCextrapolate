@@ -115,26 +115,102 @@ def session(s):
     UnmapViewOfFile(s);return result;''')
     return s
 edit('session.h',session)
-# Background raw input is a presenter-local feature, not part of capture or IPC.
+# Presenter-only interactive menu mode. Normal gameplay retains V1 click-through.
 def presenter_input(s):
     s=once(s,'#pragma once\n','#pragma once\n#include "background_input.h"\n')
+    s=once(s,'inline bool visibleRect(HWND game,RECT& r){','inline bool visibleRect(HWND game,RECT& r,bool requireFocus=true){')
+    s=once(s,'GetForegroundWindow()!=game||','(requireFocus&&GetForegroundWindow()!=game)||')
+    s=once(s,'    if(m==WM_NCHITTEST)return HTTRANSPARENT;\n    if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;','''    const bool menu=presenterConfig.load(std::memory_order_acquire);
+    if(m==WM_NCHITTEST)return menu?HTCLIENT:HTTRANSPARENT;
+    if(m==WM_MOUSEACTIVATE)return menu?MA_ACTIVATE:MA_NOACTIVATE;''')
+    s=once(s,'// The worker owns the capture API and overlay.','''// Keep the same layered window and swap chain; only change input hit-testing.
+inline void menuInput(HWND overlay,HWND game,bool enabled,bool restoreFocus=true){
+    auto style=GetWindowLongPtrW(overlay,GWL_EXSTYLE);
+    presenterConfig.store(enabled,std::memory_order_release);
+    if(enabled){
+        style&=~LONG_PTR(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE);
+        SetWindowLongPtrW(overlay,GWL_EXSTYLE,style);
+        SetWindowPos(overlay,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_FRAMECHANGED|SWP_SHOWWINDOW);
+        SetForegroundWindow(overlay);
+        if(GetForegroundWindow()==overlay){SetFocus(overlay);ClipCursor(nullptr);}
+    }else{
+        style|=WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
+        SetWindowLongPtrW(overlay,GWL_EXSTYLE,style);
+        SetWindowPos(overlay,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_FRAMECHANGED|SWP_NOACTIVATE);
+        if(restoreFocus&&IsWindow(game))SetForegroundWindow(game);
+    }
+}
+// The worker owns the capture API and overlay.''')
     s=once(s,'        std::atomic<bool> ended{};','''        BackgroundInput input(overlay,game);
-        const bool rawHotkey=RegisterHotKey(overlay,6,MOD_NOREPEAT,VK_F6)!=FALSE;
-        struct HotkeyCleanup{HWND w;bool registered;~HotkeyCleanup(){if(registered)UnregisterHotKey(w,6);}} hotkeyCleanup{overlay,rawHotkey};
+        const bool manualHotkey=RegisterHotKey(overlay,6,MOD_NOREPEAT,VK_F6)!=FALSE;
+        if(!manualHotkey)OutputDebugStringW(L"FG: F6 menu hotkey unavailable.\\n");
+        bool homeRegistered=false;
+        bool automatic=false;
+        uint64_t releaseHomeAt=0,closeAt=0;
+        auto homeRegistration=[&](bool wanted){
+            if(wanted&&!homeRegistered)homeRegistered=RegisterHotKey(overlay,7,MOD_NOREPEAT,VK_HOME)!=FALSE;
+            else if(!wanted&&homeRegistered){UnregisterHotKey(overlay,7);homeRegistered=false;}
+        };
+        auto enterMenu=[&](bool autoMode){
+            input.stop();automatic=autoMode;menuInput(overlay,game,true);
+            if(!autoMode)homeRegistration(false);
+        };
+        auto exitMenu=[&](bool restore=true){
+            releaseHomeAt=closeAt=0;automatic=false;menuInput(overlay,game,false,restore);
+        };
+        auto postHome=[&]{
+            LPARAM scan=LPARAM(MapVirtualKeyW(VK_HOME,MAPVK_VK_TO_VSC)&0xff)<<16;
+            PostMessageW(overlay,WM_KEYDOWN,VK_HOME,1|scan|(LPARAM(1)<<24));
+            releaseHomeAt=GetTickCount64()+100;
+        };
+        struct HotkeyCleanup{HWND w;bool manual;~HotkeyCleanup(){if(manual)UnregisterHotKey(w,6);UnregisterHotKey(w,7);}} hotkeyCleanup{overlay,manualHotkey};
         std::atomic<bool> ended{};''')
-    s=once(s,'                TranslateMessage(&msg);DispatchMessageW(&msg);\n            }\n            uint64_t now=', '''                if(msg.message==WM_HOTKEY&&msg.wParam==6){input.toggle();continue;}
-                input.message(msg);
-                // Drop only our locally posted input if focus has since changed.
-                if(msg.hwnd==overlay&&!input.active()&&
-                    ((msg.message>=WM_KEYFIRST&&msg.message<=WM_KEYLAST)||
-                     (msg.message>=WM_MOUSEFIRST&&msg.message<=WM_MOUSELAST)))continue;
+    s=once(s,'                TranslateMessage(&msg);DispatchMessageW(&msg);\n            }\n            uint64_t now=', '''                if(msg.message==WM_HOTKEY&&msg.wParam==6){
+                    if(presenterConfig.load(std::memory_order_acquire))exitMenu();
+                    else if(shown&&s->heartbeat.load()&&!s->stop)enterMenu(false);
+                    continue;
+                }
+                if(msg.message==WM_HOTKEY&&msg.wParam==7){
+                    if(!s->stop&&shown&&!closeAt&&!releaseHomeAt){
+                        if(!presenterConfig.load(std::memory_order_acquire)){
+                            if(GetForegroundWindow()==game){enterMenu(true);postHome();}
+                        }else if(automatic){
+                            postHome();closeAt=GetTickCount64()+250;
+                        }
+                    }
+                    continue;
+                }
+                if(!presenterConfig.load(std::memory_order_acquire))input.message(msg);
                 TranslateMessage(&msg);DispatchMessageW(&msg);
             }
             uint64_t now=''')
-    s=once(s,'            if(s->stop){\n                if(!stopping)stopping=now;', '''            if(s->stop)input.stop();else input.update();
+    s=once(s,'''            bool active=!s->stop&&visibleRect(game,r);
+            s->focus=active;
+            uint64_t beat=s->heartbeat.load();
+            bool live=active&&!s->native&&beat&&(beat>now||now-beat<200);''','''            bool active=!s->stop&&visibleRect(game,r);
+            bool configuring=presenterConfig.load(std::memory_order_acquire);
+            if(configuring){
+                HWND foreground=GetForegroundWindow();
+                if(s->stop||!visibleRect(game,r,false)||(foreground!=overlay&&foreground!=game)){
+                    exitMenu(false);configuring=false;
+                }else if(closeAt&&now>=closeAt){
+                    exitMenu();configuring=false;
+                }
+            }
+            if(releaseHomeAt&&now>=releaseHomeAt){
+                LPARAM scan=LPARAM(MapVirtualKeyW(VK_HOME,MAPVK_VK_TO_VSC)&0xff)<<16;
+                PostMessageW(overlay,WM_KEYUP,VK_HOME,1|scan|(LPARAM(1)<<24)|(LPARAM(1)<<30)|(LPARAM(1)<<31));
+                releaseHomeAt=0;
+            }
+            if(configuring&&GetForegroundWindow()==overlay)active=false;
+            s->focus=active;
+            uint64_t beat=s->heartbeat.load();
+            bool live=!s->stop&&((active&&!s->native&&beat&&(beat>now||now-beat<200))||configuring);''')
+    s=once(s,'            if(s->stop){\n                if(!stopping)stopping=now;', '''            homeRegistration(!s->stop&&((configuring&&automatic)||(active&&shown&&!configuring)));
+            if(s->stop||configuring)input.stop();else input.update();
             if(s->stop){
                 if(!stopping)stopping=now;''')
-    s=once(s,'        render.join();','        input.stop();\n        render.join();')
+    s=once(s,'        render.join();','        if(presenterConfig.load(std::memory_order_acquire))exitMenu(false);\n        input.stop();\n        render.join();')
     return s
 edit('session.h',presenter_input)
 def controls(s):
