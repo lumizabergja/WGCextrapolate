@@ -106,6 +106,8 @@ inline int grabMain(HANDLE map){
     }catch(...){if(!s->stop){std::snprintf(s->captureError,sizeof(s->captureError),"Unexpected capture error");result=1;}}
     s->stop=1;UnmapViewOfFile(s);return result;
 }
+// Process-local flag; the Shared ABI and capture worker are unchanged.
+inline std::atomic<bool> presenterConfig{false};
 // Original session.h owns the original layered overlay on its window thread.
 // This runs on its separate rendering thread, and only consumes real captures.
 inline void runSession(Shared& state,HWND overlay){
@@ -119,21 +121,36 @@ inline void runSession(Shared& state,HWND overlay){
     state.tearing=!!display.flags;state.native=0;state.phase=3;
     Stats stats;stats.since=secondsNow();int current=0;
     bool admitted=false,hadFocus=false;double focusAfter=0;
+    UINT64 currentPoint=0;
     while(!state.stop){
-        if(!state.focus){
+        bool configuring=presenterConfig.load(std::memory_order_acquire);
+        if(!state.focus&&!configuring){
             hadFocus=false;state.heartbeat=0;
             WaitForSingleObject(wake.value,10);continue;
         }
         if(!hadFocus){hadFocus=true;focusAfter=secondsNow();stats=Stats{};stats.since=focusAfter;stats.baseDrops=state.mailbox.replaced.load();}
-        if(!state.mailbox.pending()){WaitForSingleObject(wake.value,8);continue;}
+        if(!state.mailbox.pending()&&!(configuring&&currentPoint)){WaitForSingleObject(wake.value,8);continue;}
         if(!admitted){
             DWORD rc=WaitForSingleObject(display.available.value,2);
             if(rc==WAIT_TIMEOUT)continue;
             if(rc!=WAIT_OBJECT_0)throw std::runtime_error("DXGI frame wait failed");
             admitted=true;
         }
-        if(state.stop||!state.focus)continue;
-        current=state.mailbox.take(current);
+        configuring=presenterConfig.load(std::memory_order_acquire);
+        if(state.stop||(!state.focus&&!configuring))continue;
+        if(!state.mailbox.pending()){
+            // Keep ReShade GUI alive with the last real frame in config mode.
+            // Flush the extra GPU read before handing this slot to the producer.
+            if(configuring&&currentPoint){
+                double submitted{};
+                display.present(display.raw[current],currentPoint,submitted);
+                display.flush();
+                admitted=false;
+                state.heartbeat=GetTickCount64();
+            }
+            continue;
+        }
+        current=state.mailbox.take(current);currentPoint=0;
         double stamp=ticksSeconds(state.stamp[current].load());
         if(stamp<focusAfter)continue;
         UINT64 point=state.written[current].load(std::memory_order_acquire);
@@ -141,6 +158,7 @@ inline void runSession(Shared& state,HWND overlay){
         double submitted{};
         bool ok=display.present(display.raw[current],point,submitted);
         state.readDone[current].store(point+1,std::memory_order_release);
+        currentPoint=point;
         admitted=false;
         if(ok){++stats.data.real;stats.submit.add(submitted-stamp);}
         state.heartbeat=GetTickCount64();

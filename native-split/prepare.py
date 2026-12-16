@@ -115,6 +115,63 @@ def session(s):
     UnmapViewOfFile(s);return result;''')
     return s
 edit('session.h',session)
+# Presenter-only configuration mode. Preserve original V1 input styles in normal mode.
+def presenter_input(s):
+    s=once(s,'inline bool visibleRect(HWND game,RECT& r){','inline bool visibleRect(HWND game,RECT& r,bool requireFocus=true){')
+    s=once(s,'GetForegroundWindow()!=game||','(requireFocus&&GetForegroundWindow()!=game)||')
+    s=once(s,'    if(m==WM_NCHITTEST)return HTTRANSPARENT;\n    if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;','''    if(!presenterConfig.load(std::memory_order_acquire)){
+        if(m==WM_NCHITTEST)return HTTRANSPARENT;
+        if(m==WM_MOUSEACTIVATE)return MA_NOACTIVATE;
+    }''')
+    s=once(s,'// The worker owns the capture API and overlay.', '''inline void configInput(HWND overlay,HWND game,bool enabled,bool focusGame=true){
+    auto ex=GetWindowLongPtrW(overlay,GWL_EXSTYLE);
+    if(enabled){
+        presenterConfig.store(true,std::memory_order_release);
+        ex&=~LONG_PTR(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE);
+        SetWindowLongPtrW(overlay,GWL_EXSTYLE,ex);
+        SetWindowPos(overlay,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_FRAMECHANGED|SWP_SHOWWINDOW);
+        SetForegroundWindow(overlay);
+        if(GetForegroundWindow()==overlay)SetFocus(overlay);
+    }else{
+        presenterConfig.store(false,std::memory_order_release);
+        ex|=WS_EX_TRANSPARENT|WS_EX_NOACTIVATE;
+        SetWindowLongPtrW(overlay,GWL_EXSTYLE,ex);
+        SetWindowPos(overlay,HWND_TOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_FRAMECHANGED|SWP_NOACTIVATE);
+        if(focusGame&&IsWindow(game))SetForegroundWindow(game);
+    }
+}
+// The worker owns the capture API and overlay.''')
+    s=once(s,'        std::atomic<bool> ended{};','''        if(!RegisterHotKey(overlay,6,MOD_NOREPEAT,VK_F6))
+            throw std::runtime_error("F6 presenter configuration hotkey is already in use.");
+        struct HotkeyCleanup{HWND w;~HotkeyCleanup(){UnregisterHotKey(w,6);}} hotkeyCleanup{overlay};
+        std::atomic<bool> ended{};''')
+    s=once(s,'                TranslateMessage(&msg);DispatchMessageW(&msg);\n            }\n            uint64_t now=', '''                if(msg.message==WM_HOTKEY&&msg.wParam==6){
+                    if(presenterConfig.load(std::memory_order_acquire))
+                        configInput(overlay,game,false);
+                    else if(shown&&s->heartbeat.load()&&!s->stop)
+                        configInput(overlay,game,true);
+                    continue;
+                }
+                TranslateMessage(&msg);DispatchMessageW(&msg);
+            }
+            uint64_t now=''')
+    s=once(s,'''            bool active=!s->stop&&visibleRect(game,r);
+            s->focus=active;
+            uint64_t beat=s->heartbeat.load();
+            bool live=active&&!s->native&&beat&&(beat>now||now-beat<200);''','''            bool gameActive=!s->stop&&visibleRect(game,r);
+            bool configuring=presenterConfig.load(std::memory_order_acquire);
+            if(configuring){
+                HWND foreground=GetForegroundWindow();
+                if(s->stop||!visibleRect(game,r,false)||(foreground!=overlay&&foreground!=game)){
+                    configInput(overlay,game,false,false);configuring=false;
+                }
+            }
+            s->focus=gameActive;
+            uint64_t beat=s->heartbeat.load();
+            bool live=!s->stop&&((gameActive&&!s->native&&beat&&(beat>now||now-beat<200))||configuring);''')
+    s=once(s,'        render.join();','        if(presenterConfig.load(std::memory_order_acquire))configInput(overlay,game,false,false);\n        render.join();')
+    return s
+edit('session.h',presenter_input)
 def controls(s):
     s=once(s,'    EnableWindow(neuralToggle,!active);','    ')
     s=once(s,'    bool nn=neuralToggle&&SendMessageW(neuralToggle,BM_GETCHECK,0,0)==BST_CHECKED;\n','')
