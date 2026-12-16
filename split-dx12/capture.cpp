@@ -47,6 +47,35 @@ static BOOL CALLBACK enumerate(HWND w,LPARAM){
     if(row>=0){targets.push_back(w);SendMessageW(combo,CB_SETITEMDATA,row,targets.size()-1);}return TRUE;
 }
 static void refresh(){targets.clear();SendMessageW(combo,CB_RESETCONTENT,0,0);EnumWindows(enumerate,0);if(!targets.empty())SendMessageW(combo,CB_SETCURSEL,0,0);}
+// Start the independent presenter from beside Capture.exe, not the current working directory.
+static void ensurePresenter(){
+    Handle existing;
+    existing.h=OpenMutexW(SYNCHRONIZE,FALSE,L"Local\\FG.SplitDX12.PresenterMutex.v1");
+    if(existing.h)return;
+    std::wstring exe(32768,L'\0');
+    DWORD count=GetModuleFileNameW(nullptr,exe.data(),static_cast<DWORD>(exe.size()));
+    require(count&&count<exe.size(),"Cannot locate Capture.exe");
+    exe.resize(count);auto slash=exe.find_last_of(L"\\/");
+    require(slash!=std::wstring::npos,"Cannot locate executable folder");
+    std::wstring folder=exe.substr(0,slash+1);
+    exe=folder+L"Presenter.exe";
+    DWORD attr=GetFileAttributesW(exe.c_str());
+    require(attr!=INVALID_FILE_ATTRIBUTES&&!(attr&FILE_ATTRIBUTE_DIRECTORY),"Presenter.exe missing beside Capture.exe");
+    std::wstring command=L"\""+exe+L"\"";
+    STARTUPINFOW si{};si.cb=sizeof si;si.dwFlags=STARTF_USESHOWWINDOW;si.wShowWindow=SW_SHOWNOACTIVATE;
+    PROCESS_INFORMATION pi{};
+    if(!CreateProcessW(exe.c_str(),command.data(),nullptr,nullptr,FALSE,0,nullptr,folder.c_str(),&si,&pi))
+        throw std::runtime_error("Cannot start Presenter.exe (Win32 "+std::to_string(GetLastError())+")");
+    CloseHandle(pi.hThread);CloseHandle(pi.hProcess);
+}
+static bool focusGame(HWND game,DWORD pid){
+    if(IsIconic(game))ShowWindowAsync(game,SW_RESTORE);
+    SetForegroundWindow(game);
+    DWORD foreground{};GetWindowThreadProcessId(GetForegroundWindow(),&foreground);
+    if(foreground==pid)return true;
+    FLASHWINFO flash{sizeof(FLASHWINFO),game,FLASHW_TRAY,3,0};FlashWindowEx(&flash);
+    return false;
+}
 static void capture(HWND game,DWORD pid){
     LONG64 gen=0;
     try{
@@ -82,7 +111,7 @@ static void capture(HWND game,DWORD pid){
             if(!published){m.width=cap.width;m.height=cap.height;m.stride=cap.stride;}
             InterlockedExchange64(&s.point,next);InterlockedExchange64(&s.seq,++sequence);
             InterlockedExchange(&s.state,READY);
-            if(!published){InterlockedExchange64(&directory.p->generation,gen);published=true;report("Capturing - open Presenter.exe");}
+            if(!published){InterlockedExchange64(&directory.p->generation,gen);published=true;report("Capturing - DX12 presenter auto-started");}
             SetEvent(wake.h);cursor=(chosen+1)%slots;
         }
         check(cuCtxSynchronize());
@@ -110,7 +139,10 @@ static LRESULT CALLBACK proc(HWND w,UINT msg,WPARAM wp,LPARAM lp){
             LRESULT row=SendMessageW(combo,CB_GETCURSEL,0,0);if(row==CB_ERR||running)break;
             auto index=SendMessageW(combo,CB_GETITEMDATA,row,0);if(index<0||size_t(index)>=targets.size())break;
             HWND game=targets[size_t(index)];DWORD pid{};GetWindowThreadProcessId(game,&pid);if(!pid)break;
-            if(worker.joinable())worker.join();running=true;buttons(true);SetWindowTextW(statusLabel,L"Starting NvFBC CUDA PID capture...");
+            if(worker.joinable())worker.join();
+            try{ensurePresenter();}catch(const std::exception& e){SetWindowTextA(statusLabel,e.what());break;}
+            bool focused=focusGame(game,pid);
+            running=true;buttons(true);SetWindowTextW(statusLabel,focused?L"Starting NvFBC CUDA PID capture...":L"Starting capture - click the game if focus was blocked.");
             worker=std::thread(capture,game,pid);break;
         }
         case 13:running=false;EnableWindow(stopButton,FALSE);SetWindowTextW(statusLabel,L"Stopping...");break;
