@@ -1,0 +1,51 @@
+name: V1 vs ExtraSS 100 to 320 benchmark
+on:
+  push:
+    branches: [fg-v1-extrass-external]
+    paths: ['.github/workflows/fg-v1-extrass-benchmark.yml', 'experiments/benchmark/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      OMP_NUM_THREADS: '2'
+      MKL_NUM_THREADS: '2'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download exact trained ExtraSS model
+        uses: actions/download-artifact@v4
+        with:
+          name: ExtraSS-global-synthetic-pilot
+          run-id: 49806336675
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: trained
+      - name: Reconstruct exact archived Round 11
+        run: |
+          python - <<'PY'
+          import base64,hashlib,zipfile,io,pathlib
+          b=base64.b64decode(pathlib.Path('FG-V1-Round11-CI-payload.txt').read_text())
+          assert hashlib.sha256(b).hexdigest()=='0cddb3f8fecf1375a9bf3a99c25fcf5ed2e8749026fe8a4049725c5318103d89'
+          zipfile.ZipFile(io.BytesIO(b)).extractall('round11')
+          PY
+          g++ -O3 -std=c++20 -Iround11/FG/Source experiments/benchmark/round11_benchmark.cpp -o round11-bench
+      - name: Install CPU comparison tools
+        run: |
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install numpy onnxruntime
+      - name: Compare all methods on identical held-out sequences
+        run: |
+          mkdir -p benchmark-output
+          python experiments/benchmark/compare.py --round11 ./round11-bench --onnx trained/external_extrass_global.onnx --output benchmark-output/metrics.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: V1-Round11-vs-ExtraSS-100-to-320
+          path: benchmark-output/
+          if-no-files-found: warn
