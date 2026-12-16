@@ -1,4 +1,4 @@
-name: FG V1 Algorithm Only Fixed 320
+name: FG V1 Continuous Synthesis 320
 on:
   push:
     branches: [fg-v1-algorithm-only-320]
@@ -74,9 +74,9 @@ jobs:
           Copy-Item FG/START-HERE.txt,FG/Check-GPU.cmd out/
           Copy-Item FG/Notices out/Notices -Recurse
           Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
-          'Fixed 320 Hz presentation slots, original V1 global motion and algorithm-only patch. Stale/unreliable/no-motion slots repeat latest native image. Real/predicted/repeated/missed cumulative debug counters. No live GPU performance or gameplay validation. Neural option locked off. No NVOFA or extra full-frame buffers.' | Out-File out/BUILD-STATUS.txt
+          'Fixed 320 Hz presentation slots, original V1 global motion and algorithm-only patch. Every non-real slot invokes the advanced predictor; no explicit repeat path. Stationary or unreliable input may produce identical pixels. Real/synthesized/missed cumulative debug counters. No live GPU performance or gameplay validation. Neural option locked off. No NVOFA or extra full-frame buffers.' | Out-File out/BUILD-STATUS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Algorithm-Only-Fixed320-Windows-x64
+          name: FG-V1-Continuous-Synthesis-320-Windows-x64
           path: out/
           if-no-files-found: error

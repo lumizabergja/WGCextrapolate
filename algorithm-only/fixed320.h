@@ -8,7 +8,7 @@ inline void presentLoop(Shared& state,Capture& cap,Display& display,Global& flow
     bool active=false,have=false,admitted=false;
     int current=0,out=0,alignIndex=0;
     double next=0,stamp=0,prepared=0,gap=0,focusAfter=0,lead=.00045;
-    unsigned long long repeats=0,predictions=0,missed=0,real=0;
+    unsigned long long predictions=0,missed=0,real=0;
     double reportAt=0;
     auto stopped=[&]{return bool(state.stop)||!state.focus||pump.failed;};
     auto waitUntil=[&](double t){while(!stopped()&&secondsNow()<t)timer.idle(t,pump.wake.value);};
@@ -33,7 +33,7 @@ inline void presentLoop(Shared& state,Capture& cap,Display& display,Global& flow
     auto prepare=[&]{
         if(!have||analysis.pending||prepared==stamp||stopped())return;
         double dt=stamp-prepared;
-        bool continuous=prepared>=focusAfter&&prepared>0&&dt>.0005&&dt<=.100;
+        bool continuous=prepared>=focusAfter&&prepared>0&&dt>.0005&&dt<=2.0;
         if(!continuous)flow.recover=false;
         gap=continuous?dt:0.;
         flow.prepare(cap.color[current],continuous,dt);analysis.finish(flow.stream);prepared=stamp;
@@ -46,7 +46,7 @@ inline void presentLoop(Shared& state,Capture& cap,Display& display,Global& flow
         if(!active){
             active=true;have=false;prepared=gap=stamp=0;focusAfter=secondsNow();next=focusAfter;
             stats=Stats{};stats.since=focusAfter;stats.baseDrops=pump.mailbox.replaced.load();
-            reportAt=focusAfter;repeats=predictions=missed=real=0;
+            reportAt=focusAfter;predictions=missed=real=0;
         }
         collect();
         if(!have&&!pump.mailbox.pending()){WaitForSingleObject(pump.wake.value,8);continue;}
@@ -87,36 +87,33 @@ inline void presentLoop(Shared& state,Capture& cap,Display& display,Global& flow
             else ++missed;
             collect();prepare();
         }else if(have){
-            // Missing motion never cancels a slot. The fallback is the last native
-            // image, copied with the existing alignRows CUDA kernel on the work stream.
-            // If GPU work is unfinished, do not read mutable analysis state or reuse its timing event.
-            float amount=0;
-            const double age=std::max(0.,next-stamp);
-            bool usable=!analysis.pending&&prepared==stamp&&flow.valid>=2&&gap>0&&age<=.100&&flow.result[4]&&(flow.result[0]||flow.result[1]);
-            if(usable)amount=float(std::min(1.5,age/gap));
+            // Every non-real slot runs the advanced predictor, even when motion is zero.
+            // Time is measured from the latest accepted real capture, not a generated frame.
+            // Use a positive horizon; softly limit very long prediction to avoid exploding motion.
+            // Invalid or stationary observations can produce unchanged pixels inside the kernel.
+            const double age=std::max(step*.125,next-stamp);
+            const double referenceGap=gap>0?gap:1./60.;
+            const double raw=age/referenceGap;
+            const float amount=float(raw<=1.?raw:1.+(raw-1.)/(1.+2.*(raw-1.)));
             if(pred.pending){
                 // Avoid overwriting an outstanding CUDA event; report this missed slot explicitly.
                 ++missed;++stats.data.cancelled;waitUntil(next);advance(secondsNow());continue;
             }
             auto& dst=display.generated[out];auto ptr=dst.map(flow.stream);
             pred.start(flow.stream);
-            if(amount>0)flow.generate(cap.color[current],ptr,amount);
-            else{
-                void* args[]={&cap.color[current],&flow.stride,&ptr,&flow.pitch,&flow.w,&flow.h};
-                flow.launch(flow.align,args);
-            }
+            flow.generate(cap.color[current],ptr,amount);
             pred.finish(flow.stream);
             dst.release(flow.stream);
             waitUntil(next);
             double submitted=0;bool ok=display.present(dst,submitted);
             admitted=false;out^=1;
-            if(ok){++stats.data.extra;if(amount>0)++predictions;else ++repeats;}
+            if(ok){++stats.data.extra;++predictions;}
             else ++missed;
             collect();prepare();
         }
         state.heartbeat=GetTickCount64();advance(secondsNow());
         if(secondsNow()-reportAt>=1.){
-            char line[256];sprintf_s(line,"FG 320 slots: real=%llu predicted=%llu repeated=%llu missed=%llu (cumulative)\n",real,predictions,repeats,missed);
+            char line[256];sprintf_s(line,"FG 320 slots: real=%llu synthesized=%llu missed=%llu (cumulative)\n",real,predictions,missed);
             OutputDebugStringA(line);reportAt=secondsNow();
         }
         stats.update(state,secondsNow(),pump.mailbox.replaced.load());
