@@ -1,0 +1,40 @@
+name: FG V3 Hybrid Windows build
+on:
+  push:
+    branches: [fg-cuda-v3-hybrid]
+    paths: ['FG-V3-Hybrid-Automated-Build.zip']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Extract exact V3 source package
+        shell: powershell
+        run: |
+          if (!(Test-Path FG-V3-Hybrid-Automated-Build.zip)) { throw 'Upload the exact automated build ZIP to this branch first.' }
+          Expand-Archive -LiteralPath FG-V3-Hybrid-Automated-Build.zip -DestinationPath v3-build -Force
+      - name: Compile FG V3
+        shell: powershell
+        run: ./v3-build/FG/Build-V3.ps1
+      - name: Package executable and runtime
+        shell: powershell
+        run: |
+          $fg = 'v3-build/FG'
+          if (!(Test-Path "$fg/FG.exe")) { throw 'Missing V3 executable' }
+          Compress-Archive -Path "$fg/FG.exe","$fg/Warp","$fg/Runtime3102","$fg/Notices","$fg/START-HERE.txt","$fg/Check-GPU.cmd","$fg/Check-WarpLab.cmd" -DestinationPath FG-V3-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V3-Windows-x64
+          path: FG-V3-Windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: FG-V3-build-log
+          path: v3-build/FG/Build-V3.log
