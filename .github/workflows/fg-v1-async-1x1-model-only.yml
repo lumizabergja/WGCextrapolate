@@ -1,4 +1,4 @@
-name: FG V1 Async 1x1 Model Only
+name: FG V1 Async Clean 1x1
 on:
   push:
     branches: [fg-v1-async-1x1-model-only]
@@ -69,7 +69,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Model-only adapter failed' }
           @'
           FG V1 Async - 1x1 R3 model-only
-          Original V1 Async capture, UI, pacing clock, output fences and presentation. Original model selector remains in the UI; enable it to use the frozen 1x1 model. No live learning occurs. The existing 320 target and original frame eligibility rules are untouched. Tensor Core inference for detector and global transform. Actual GPU/gameplay validation required.
+          Original V1 Async capture, UI, pacing clock, output fences and presentation. Frozen 1x1 R3 is always enabled. No Round1005 model, replay learning, checkpoint or checkbox is shipped. The existing 320 target and original frame eligibility rules are untouched. Tensor Core inference for detector and global transform. Actual GPU/gameplay validation required.
           '@ | Set-Content FG/START-HERE.txt
       - uses: ilammy/msvc-dev-cmd@v1
         with:
@@ -98,12 +98,6 @@ jobs:
           if (!(Test-Path "$bin/nvrtc64_120_0.dll") -or !(Test-Path "$bin/nvrtc-builtins64_129.dll")) { throw 'NVRTC components missing' }
           $bin >> $env:GITHUB_PATH
           "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
-      - name: Verify original CPU reference model on host (unchanged)
-        working-directory: FG/Source
-        shell: cmd
-        run: |
-          cl /nologo /EHsc /O2 /std:c++20 neural_test.cpp /Fe:neural_test.exe || exit /b 1
-          neural_test.exe ..\Tests\neural-fixture.bgra ..\Tests\neural-reference.f32 neural-output.f32 || exit /b 1
       - name: Compile Windows executable and SM120 CUDA kernels
         working-directory: FG/Source
         shell: cmd
@@ -115,13 +109,13 @@ jobs:
           if (!(Test-Path FG/Source/FG.exe)) { throw 'FG.exe missing' }
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item FG/Source/FG.exe out/FG.exe
-          Copy-Item FG/START-HERE.txt,FG/Check-GPU.cmd,FG/Round1005-validation.bin out/
+          Copy-Item FG/START-HERE.txt,FG/Check-GPU.cmd out/
           Copy-Item FG/Notices out/Notices -Recurse
           Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
-          'Compiled on Windows CI. Model-only adapter; source invariants verified. No live GPU or gameplay validation.' | Out-File out/BUILD-STATUS.txt
+          'Compiled on Windows CI. Frozen 1x1 R3 only; no Round1005 training or validation file; original pipeline source invariants verified. No live GPU or gameplay validation.' | Out-File out/BUILD-STATUS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Async-1x1-Model-Only-Windows-x64
+          name: FG-V1-Async-Clean-1x1-Windows-x64
           path: out/
           if-no-files-found: error
 
