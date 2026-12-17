@@ -1,0 +1,43 @@
+name: Round 1015 full-resolution trajectory benchmark
+on:
+  push:
+    branches: [fg-round1012-validated-motion]
+    paths: ['benchmark_motion_1015.py', 'trajectory.py', '.github/workflows/round1015-benchmark.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        with:
+          path: video-cache
+          key: budgetcuts-15827442-120fps-two-mp4-v1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            video-cache/Freedoom.webm
+            video-cache/0AD.webm
+          key: gameplay-freedoom-0ad-60fps-v1
+      - name: Install video and motion tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install 'opencv-python-headless==4.13.0.92' 'numpy<3'
+      - name: Full-resolution benchmark, frozen validation winner
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 1
+        run: python -u benchmark_motion_1015.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Round1015-FullResolution-Results
+          path: motion-results/
+          if-no-files-found: warn
