@@ -7,15 +7,15 @@
 struct Neural{
  static constexpr int w=96,h=64,n=w*h;
  int W{},H{},stride{},pitch{},valid{},seen{};
- CUstream stream{};CUfunction copy{},down{},features{},conv{},maskFn{},render{};
- CUdeviceptr frame[3]{},low[3]{},weights{},feat{},a{},b{},z{},mask{};
+ CUstream stream{};CUfunction copy{},down{},features{},conv{},maskFn{},cacheFn{},keepFn{},render{};
+ CUdeviceptr frame[3]{},low[3]{},weights{},feat{},a{},b{},z{},mask{},coeff{},keep{};
  void alloc(CUdeviceptr& p,size_t bytes){check(cuMemAlloc(&p,bytes));}
  void launch(CUfunction f,int count,void** args,CUstream s){check(cuLaunchKernel(f,(count+127)/128,1,1,128,1,1,0,s,args,nullptr));}
  void init(CUmodule module,CUstream work,int width,int height,int row,int out,int mode=1){
   (void)mode;W=width;H=height;stride=row;pitch=out;stream=work;
   if(W<96||H<64)throw std::runtime_error("FutureNet V4 needs at least 96x64 capture");
   auto get=[&](CUfunction& f,const char* name){check(cuModuleGetFunction(&f,module,name));};
-  get(copy,"fnCopy");get(down,"fnDown");get(features,"fnFeatures");get(conv,"fnConv");get(maskFn,"fnMask");get(render,"fnRender");
+  get(copy,"fnCopy");get(down,"fnDown");get(features,"fnFeatures");get(conv,"fnConv");get(maskFn,"fnMask");get(cacheFn,"fnCache");get(keepFn,"fnKeep");get(render,"fnRenderCached");
   wchar_t path[32768]{};DWORD len=GetModuleFileNameW(nullptr,path,DWORD(sizeof(path)/sizeof(*path)));
   if(!len||len>=sizeof(path)/sizeof(*path))throw std::runtime_error("Cannot locate FutureNet V4 weights");
   std::wstring file(path,len);auto slash=file.find_last_of(L"\\/");file=file.substr(0,slash+1)+L"FutureNetV4.bin";
@@ -25,7 +25,7 @@ struct Neural{
   if(!ok)throw std::runtime_error("Invalid FutureNetV4.bin");
   alloc(weights,data.size()*sizeof(float));check(cuMemcpyHtoD(weights,data.data(),data.size()*sizeof(float)));
   for(auto& p:frame)alloc(p,size_t(W)*H*4);for(auto& p:low)alloc(p,n*3*sizeof(float));
-  alloc(feat,n*16*sizeof(float));alloc(a,n*8*sizeof(float));alloc(b,n*8*sizeof(float));alloc(z,n*16*sizeof(float));alloc(mask,size_t(W)*H);
+  alloc(feat,n*16*sizeof(float));alloc(a,n*8*sizeof(float));alloc(b,n*8*sizeof(float));alloc(z,n*16*sizeof(float));alloc(mask,size_t(W)*H);alloc(coeff,n*8*sizeof(float));alloc(keep,size_t(W)*H);
  }
  void layer(CUdeviceptr in,CUdeviceptr out,int iw,int ih,int ow,int oh,int ci,int co,int side,int step,int dilation,int wo,int bo,int act,CUstream s){
   void* args[]={&in,&out,&weights,&iw,&ih,&ow,&oh,&ci,&co,&side,&step,&dilation,&wo,&bo,&act};int tiles=((ow*oh+15)/16)*((co+7)/8);
@@ -44,13 +44,22 @@ struct Neural{
   std::swap(frame[0],frame[1]);std::swap(frame[1],frame[2]);std::swap(low[0],low[1]);std::swap(low[1],low[2]);
   void* c[]={&color,&stride,&frame[2],&W,&H};launch(copy,W*H,c,stream);
   void* d[]={&frame[2],&low[2],&W,&H};launch(down,n,d,stream);
-  if(++seen<3){valid=1;return;}seen=3;model(0,true,stream);
-  void* m[]={&frame[2],&low[2],&z,&mask,&W,&H};launch(maskFn,W*H,m,stream);valid=2;
+  if(++seen<2){valid=1;return;}
+  if(seen==2){
+   // Bootstrap history from the preceding real frame; never read uninitialized data.
+   check(cuMemcpyDtoDAsync(frame[0],frame[1],size_t(W)*H*4,stream));
+   check(cuMemcpyDtoDAsync(low[0],low[1],n*3*sizeof(float),stream));
+  }
+  seen=3;model(0,true,stream);
+  void* m[]={&frame[2],&low[2],&z,&mask,&W,&H};launch(maskFn,W*H,m,stream);
+  // Cache one complete prediction per real anchor. No CNN launches on the presentation stream.
+  model(1.f,false,stream);void* c2[]={&z,&coeff};launch(cacheFn,n,c2,stream);
+  void* k[]={&frame[0],&frame[1],&frame[2],&mask,&coeff,&keep,&W,&H};launch(keepFn,W*H,k,stream);valid=2;
  }
  bool motionValid()const{return valid>=2;}
  void renderScaled(CUdeviceptr color,CUdeviceptr dest,float t,bool,CUstream output){
-  (void)color;model(t,false,output);void* r[]={&frame[0],&frame[1],&frame[2],&mask,&z,&dest,&pitch,&W,&H,&t};launch(render,W*H,r,output);
+  (void)color;void* r[]={&frame[2],&mask,&keep,&coeff,&dest,&pitch,&W,&H,&t};launch(render,W*H,r,output);
  }
  void generate(CUdeviceptr color,CUdeviceptr dest,float t){renderScaled(color,dest,t,false,stream);}
- ~Neural(){if(stream)cuStreamSynchronize(stream);for(auto p:frame)if(p)cuMemFree(p);for(auto p:low)if(p)cuMemFree(p);for(auto p:{weights,feat,a,b,z,mask})if(p)cuMemFree(p);}
+ ~Neural(){if(stream)cuStreamSynchronize(stream);for(auto p:frame)if(p)cuMemFree(p);for(auto p:low)if(p)cuMemFree(p);for(auto p:{weights,feat,a,b,z,mask,coeff,keep})if(p)cuMemFree(p);}
 };

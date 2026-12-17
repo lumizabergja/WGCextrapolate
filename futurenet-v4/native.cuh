@@ -88,3 +88,33 @@ extern "C" __global__ void fnRender(const uchar4* old,const uchar4* prev,const u
  unsigned char rgb[3];for(int k=0;k<3;k++){float base=good?fcolor(cur,w,h,sx,sy,k):frgb(c,k);rgb[k]=(unsigned char)(.5f+255.f*clip1(base+fz(z,64,u,v,k)));}
  dst[y*pitch+x]=make_uchar4(rgb[2],rgb[1],rgb[0],c.w);
 }
+
+// Cached endpoint coefficients. Compute expensive nonlinear operations on the
+// 96x64 grid once per anchor, not on 2 million output pixels at every slot.
+extern "C" __global__ void fnCache(const float* z,float* q){
+ int i=ni();if(i>=FN)return;int x=i%FW,y=i/FW;float* c=q+i*8;
+ c[0]=tanhf(fshuffle(z,64,x,y,10))*6.f;c[1]=tanhf(fshuffle(z,64,x,y,11))*6.f;
+ for(int k=0;k<3;k++)c[k+2]=fshuffle(z,64,x,y,k);
+ float p[4],m=-1e20f,s=0;for(int k=0;k<4;k++){p[k]=fshuffle(z,64,x,y,k+6);m=fmaxf(m,p[k]);}
+ for(int k=0;k<4;k++){p[k]=expf(p[k]-m);s+=p[k];}
+ c[5]=(p[1]+p[2])/s;c[6]=p[2]/s;c[7]=fshuffle(z,64,x,y,14);
+}
+extern "C" __global__ void fnKeep(const uchar4* old,const uchar4* prev,const uchar4* cur,const unsigned char* gun,const float* q,unsigned char* keep,int w,int h){
+ int i=ni();if(i>=w*h)return;if(gun[i]){keep[i]=1;return;}
+ int x=i%w,y=i/w;float u=(x+.5f)*FW/w-.5f,v=(y+.5f)*FH/h-.5f;
+ float hud=ns(q,8,FW,FH,u,v,6),sl=ns(q,8,FW,FH,u,v,7);
+ bool stable=feq(old[i],prev[i])&&feq(prev[i],cur[i]),hood=stable;
+ if(stable)for(int a=-1;a<=1&&hood;a++)for(int b=-1;b<=1;b++){int j=fc(y+a,h)*w+fc(x+b,w);if(!feq(old[j],prev[j])||!feq(prev[j],cur[j])){hood=false;break;}}
+ bool legacy=hood||ns(q,8,FW,FH,u,v,5)>=.38f;
+ keep[i]=(stable&&((legacy&&sl>-1.5f)||sl>1.5f))||hud>=.8f;
+}
+extern "C" __global__ void fnRenderCached(const uchar4* cur,const unsigned char* gun,const unsigned char* keep,const float* q,uchar4* dst,int pitch,int w,int h,float t){
+ int i=ni();if(i>=w*h)return;int x=i%w,y=i/w;uchar4 c=cur[i];if(keep[i]){dst[y*pitch+x]=c;return;}
+ float u=(x+.5f)*FW/w-.5f,v=(y+.5f)*FH/h-.5f;
+ float sx=fminf(w-1.f,fmaxf(0.f,x+t*ns(q,8,FW,FH,u,v,0)*w/FW));
+ float sy=fminf(h-1.f,fmaxf(0.f,y+t*ns(q,8,FW,FH,u,v,1)*h/FH));
+ bool good=fbg(gun,w,h,sx,sy);
+ if(!good){for(int j=1;j<=8;j++){float a=j*.125f,xx=sx+(x-sx)*a,yy=sy+(y-sy)*a;if(fbg(gun,w,h,xx,yy)){sx=xx;sy=yy;good=true;break;}}}
+ unsigned char rgb[3];for(int k=0;k<3;k++){float base=good?fcolor(cur,w,h,sx,sy,k):frgb(c,k);rgb[k]=(unsigned char)(.5f+255.f*clip1(base+t*ns(q,8,FW,FH,u,v,k+2)));}
+ dst[y*pitch+x]=make_uchar4(rgb[2],rgb[1],rgb[0],c.w);
+}
