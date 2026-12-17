@@ -30,7 +30,7 @@ new=one(new," float keep=mask?",""" // Same binary source/destination rules as t
  }
  float keep=mask?""")
 # Append while NDEV/NK are still defined; original inference is untouched.
-s=one(s,"#undef NDEV",detector+"\n"+new+"\n#undef NDEV")
+s=s.rstrip()+"\n#ifndef CPU_TEST\n#define NDEV __device__\n#define NK extern \"C\" __global__\n#else\n#define NDEV\n#define NK\n#endif\n"+detector+"\n"+new+"\n#undef NK\n#undef NDEV\n"
 p.write_text(s,newline="\n")
 shutil.copyfile("r3_protection.h",root/"r3_protection.h")
 shutil.copyfile("r3_protection_test.cpp",root/"r3_protection_test.cpp")
