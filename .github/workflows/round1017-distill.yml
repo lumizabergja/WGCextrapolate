@@ -1,0 +1,50 @@
+name: Round 1017 RAFT teacher distillation
+on:
+  push:
+    branches: [fg-round1012-validated-motion]
+    paths: ['student_1017.py', 'train_motion_1017.py', '.github/workflows/round1017-distill.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        with:
+          path: video-cache
+          key: budgetcuts-15827442-120fps-two-mp4-v1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            video-cache/Freedoom.webm
+            video-cache/0AD.webm
+          key: gameplay-freedoom-0ad-60fps-v1
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/torch/hub/checkpoints
+          key: raft-small-torchvision-0.25.0-v1
+      - name: Install paired PyTorch and TorchVision CPU wheels
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'opencv-python-headless==4.13.0.92' 'numpy<3'
+      - name: Verify entire pipeline on synthetic frames
+        run: python -u train_motion_1017.py --smoke
+      - name: Real gameplay teacher distillation and 1080p comparison
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 3
+        run: python -u train_motion_1017.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Round1017-Distillation-Results
+          path: motion-results/
+          if-no-files-found: warn
