@@ -3,7 +3,7 @@ import numpy as np
 root=pathlib.Path.cwd()
 work=root/'gameplay-training';work.mkdir(exist_ok=True)
 out=root/'gameplay-results';out.mkdir(exist_ok=True)
-seed=1006
+seed=1008
 rng=np.random.default_rng(seed)
 archive=base64.b64decode((root/'FG-V1-Round1005-CI.txt').read_text())
 assert hashlib.sha256(archive).hexdigest()=='df276ae904c3553310278a1d6914f0477004a6f4331849bec12adc0573700358'
@@ -11,8 +11,9 @@ zipfile.ZipFile(io.BytesIO(archive)).extractall(work)
 src=work/'FG'/'Source'
 starting=base64.b64decode('AQAFEI/CdT2PwnW9AItzvY/Cdb00VtA5lGGHOoRMjTqPwnU92RozvY/Cdb2PwnW97MJXu/xDn7vPgPS7j8J1PbNEQD0xD3S9VkByvcaq2LwMDg+9W4TbvI/CdT2Aal89FfBxvQMMcL1EA428BLcOvez0x7s6xXQ9eXpnvTc3bb2PwnW9zQdxun/KOLuefSu7j8J1PdDduLwyFXS9j8J1vR4WkjsWfPM7wN8MPMM9dT1nU1A9QpJyvQwtcr12wCg9iSklPRYNMD3Tr3U9m4lgPWc8cr2L1m+9yztFPVt4Tj0CL1U9')
 assert len(starting)==228 and struct.unpack('<I',starting[:4])[0]==0x10050001
-w0=np.frombuffer(starting[4:],'<f4').copy().reshape(8,7)
-zero=np.zeros_like(w0)
+previous=np.frombuffer(starting[4:],'<f4').copy().reshape(8,7)
+zero=np.zeros_like(previous)
+w0=zero.copy()
 extract=r'''
 #define main original_parity_main
 #include "neural_test.cpp"
@@ -107,32 +108,46 @@ def protected(w):
  r=bankmetrics(w)/base-1
  return r.max()<=.005 and r.mean()<=0
 assert protected(w0)
-train=sequences('Xonotic',0,.55,96,'train')
-val=sequences('Xonotic',.60,.78,36,'validation')
-test1=sequences('Xonotic',.83,1,32,'xonotic-test')
-test2=sequences('Freedoom',.02,.96,64,'freedoom-test')
-before=loss(val,w0);best=w0.copy();score=before;chosen=None
-for lr in [.0003,.001,.002]:
+games=['Xonotic','Freedoom']
+# Disjoint temporal segments within this experiment. Both recordings were used
+# in round 1007, so these are not a completely new external benchmark.
+tr={g:sequences(g,.02,.54,128,g+'-train') for g in games}
+va={g:sequences(g,.60,.77,48,g+'-validation') for g in games}
+te={g:sequences(g,.83,.99,48,g+'-test') for g in games}
+ref={g:min(loss(va[g],zero),loss(va[g],previous)) for g in games}
+train_ref={g:loss(tr[g],zero) for g in games}
+def objective(w):
+ values=[loss(va[g],w)/ref[g]-1 for g in games]
+ return max(values)+.5*np.mean(values),values
+best=w0.copy();score=objective(best)[0];chosen=None
+# Both domains equally weighted by relative loss rather than raw RGB error.
+# Bank rehearsal supplies an additional gradient on protected content.
+for lr in [.0001,.0003,.001,.003]:
  w=w0.copy();m=np.zeros_like(w);v=np.zeros_like(w)
- for step in range(1,161):
-  ids=rng.choice(96,12,replace=False);pix=rng.choice(3072,512,replace=False)
-  d=tuple(t[ids][:,pix] for t in train);g=grad(d,w)
+ for step in range(1,301):
+  pix=rng.choice(3072,512,replace=False)
+  gs=[]
+  for name in games:
+   ids=rng.choice(128,10,replace=False)
+   d=tuple(t[ids][:,pix] for t in tr[name])
+   gs.append(grad(d,w)/train_ref[name])
+  g=.5*(gs[0]+gs[1])+.15*grad(bank,w)/max(loss(bank,zero),1e-6)
   m=.9*m+.1*g;v=.999*v+.001*g*g
   w=np.clip(w-lr*(m/(1-.9**step))/(np.sqrt(v/(1-.999**step))+1e-8),-.12,.12)
   if step%10==0:
    for factor in [1,.5,.25,.125,.0625,.03125]:
     c=w0+(w-w0)*factor
-    if protected(c):
-     value=loss(val,c)
-     if value<score-1e-9:
-      score=value;best=c.copy();chosen={'lr':lr,'step':step,'scale':factor}
-      print('Validation improvement',chosen,score,flush=True)
-datasets={'train':train,'validation':val,'Xonotic held-out':test1,'Freedoom independent game':test2}
-metrics={k:{'round1005':loss(d,zero),'round1006':loss(d,w0),'candidate':loss(d,best)} for k,d in datasets.items()}
+    if not protected(c):continue
+    value,by_game=objective(c)
+    if value<score-1e-10:
+     score=value;best=c.copy();chosen={'lr':lr,'step':step,'scale':factor,'validation_relative_changes':by_game}
+     print('Balanced validation improvement',chosen,score,flush=True)
+datasets={g+' '+label:d[g] for label,d in [('train',tr),('validation',va),('held-out',te)] for g in games}
+metrics={k:{'round1005':loss(d,zero),'round1006':loss(d,previous),'candidate':loss(d,best)} for k,d in datasets.items()}
 rr=bankmetrics(best)/base-1
-approved=bool(chosen and protected(best) and all(metrics[k]['candidate']<metrics[k]['round1006'] for k in ['Xonotic held-out','Freedoom independent game']))
-report={'real_gameplay':True,'sources':meta,'sample_counts':{'training':96,'validation':36,'xonotic_test':32,'freedoom_test':64},'optimizer_steps':480,'metric':'64x48 RGB mean absolute prediction error; input spacing two recorded frames; target 0.5 or 1 input intervals ahead','metrics':metrics,'max_protected_regression_percent':float(rr.max()*100),'mean_protected_change_percent':float(rr.mean()*100),'candidate_selection':chosen,'approved':approved,'note':'No native-resolution visual or 320Hz latency verification. Original strict live import may reject this bounded adapter.'}
+approved=bool(chosen and protected(best) and all(metrics[k]['candidate']<min(metrics[k]['round1005'],metrics[k]['round1006']) for k in [g+' '+split for g in games for split in ['validation','held-out']]))
+report={'real_gameplay':True,'sources':meta,'sample_counts':{'training':256,'validation':96,'test':96},'optimizer_steps':1200,'starting_model':'Round1005 zero adapter','metric':'64x48 RGB mean absolute prediction error; input spacing two recorded frames; target 0.5 or 1 input intervals ahead','metrics':metrics,'max_protected_regression_percent':float(rr.max()*100),'mean_protected_change_percent':float(rr.mean()*100),'candidate_selection':chosen,'approved':approved,'note':'Disjoint segments within this run; both source videos were used in prior experiments. No native-resolution visual or 320Hz latency verification. Original strict live import may reject this bounded adapter. Candidate must beat both earlier models on each validation and held-out game, and satisfy original protection budget.'}
 (out/'report.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report,indent=2),flush=True)
-if approved:(out/'Round1007-gameplay-candidate.bin').write_bytes(struct.pack('<I',0x10050001)+best.astype('<f4').tobytes())
+if approved:(out/'Round1008-gameplay-candidate.bin').write_bytes(struct.pack('<I',0x10050001)+best.astype('<f4').tobytes())
 else:print('No candidate exported: held-out improvement or safety criteria not satisfied.')
