@@ -104,7 +104,10 @@ write(p,s)
 p=root/'neural_loop.h';s=p.read_text()
 s=edit(s,'flow.neural->prepare(cap.color[current],cont,false,gap)','flow.neural->prepare(cap.color[current],cont,gap)')
 s=edit(s,'        waitUntil(std::max(deadline,lastSubmit+.00240));','        if(clock.period>0)waitUntil(std::max(deadline,lastSubmit+clock.period*(.00240*320.)));')
-s=edit(s,'        if(!have)clock.reset(secondsNow()+.00065);\n        const double deadline=clock.target();waitUntil(deadline-budget.issueLead());','        clock.rate(state.hz1000.load(),secondsNow());\n        if(!have)clock.reset(secondsNow()+(clock.period>0?.00065:0.));\n        const double deadline=clock.period>0?clock.target():secondsNow()+budget.issueLead();if(clock.period>0)waitUntil(deadline-budget.issueLead());')
+a=s.index('        if(!have)clock.reset(');b=s.index('waitUntil(deadline-budget.issueLead());',a)+len('waitUntil(deadline-budget.issueLead());')
+s=s[:a]+'''        clock.rate(state.hz1000.load(),secondsNow());
+        if(!have)clock.reset(secondsNow()+(clock.period>0?.00065:0.));
+        const double deadline=clock.period>0?clock.target():secondsNow()+budget.issueLead();if(clock.period>0)waitUntil(deadline-budget.issueLead());'''+s[b:]
 # Real and generated use the original same DXGI admission. A late frame is
 # allowed one immediate queue attempt rather than rejected before querying.
 s=edit(s,'if(clock.expired(secondsNow())){++lateAdmission;return false;}','if(clock.expired(secondsNow()))++lateAdmission;')
@@ -139,7 +142,7 @@ s=s.replace('void prepare(int,bool continuous,bool train,double){','void prepare
 s=s.replace('assert(amount>0&&amount<=2);','assert(amount>0&&amount<=2.25001f);')
 s=s.replace('int endEvent{};double end{},duration{};', 'double end{},duration{};')
 s=s.replace('int cuStreamWaitEvent(int,int,int){return 0;}','int cuStreamWaitEvent(int stream,double event,int){if(stream==2&&event>1)sim.gpuReady=std::max(sim.gpuReady,event);return 0;}')
-s=s.replace('queue=.0028,nextSlot{};','queue=.0028,nextSlot{},gpuReady{};')
+if 'gpuReady{}' not in s:s=s.replace('queue=.0028,nextSlot{};','queue=.0028,nextSlot{},gpuReady{};')
 assert 'gpuReady{}' in s, 'mock GPU ready field missing'
 s=s.replace('sim.nextSlot=sim.now+sim.queue;','sim.nextSlot=std::max(sim.now+sim.queue,sim.gpuReady);')
 s=s.replace('end=sim.now+duration;}bool ready()','end=sim.now+duration;if(prediction){sim.gpuReady=std::max(sim.gpuReady,sim.now)+duration;end=sim.gpuReady;}}bool ready()')
