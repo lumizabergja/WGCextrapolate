@@ -3,7 +3,7 @@ import numpy as np
 root=pathlib.Path.cwd()
 work=root/'gameplay-training';work.mkdir(exist_ok=True)
 out=root/'gameplay-results';out.mkdir(exist_ok=True)
-seed=1008
+seed=1009
 rng=np.random.default_rng(seed)
 archive=base64.b64decode((root/'FG-V1-Round1005-CI.txt').read_text())
 assert hashlib.sha256(archive).hexdigest()=='df276ae904c3553310278a1d6914f0477004a6f4331849bec12adc0573700358'
@@ -38,37 +38,62 @@ int main(int argc,char** argv){
 exe=src/'gameplay_extract'
 subprocess.run(['g++','-O3','-std=c++20',str(src/'gameplay_extract.cpp'),'-o',str(exe)],check=True)
 sources=[
- ('Xonotic','https://upload.wikimedia.org/wikipedia/commons/b/b9/Xonotic_0-8-2_gameplay.webm','Drummyfish; Xonotic developers','GPL-3.0-or-later','https://commons.wikimedia.org/wiki/File:Xonotic_0-8-2_gameplay.webm'),
+ ('Anarch','https://upload.wikimedia.org/wikipedia/commons/2/2b/Anarch_Level_1_%28RTA%2C_27.584%29.webm','Martin Bitz','CC0 1.0','https://commons.wikimedia.org/wiki/File:Anarch_Level_1_(RTA,_27.584).webm'),
+ ('0AD','https://upload.wikimedia.org/wikipedia/commons/1/13/Gameplay_0_A.D._Alpha_26_Han_in_Tarimbecken_20221002_Teil_3_von_3.webm','PantheraLeo1359531; Wildfire Games','CC BY-SA 3.0 / GPLv2','https://commons.wikimedia.org/wiki/File:Gameplay_0_A.D._Alpha_26_Han_in_Tarimbecken_20221002_Teil_3_von_3.webm'),
  ('Freedoom','https://upload.wikimedia.org/wikipedia/commons/3/3e/Freedoom_-_Short_gameplay.webm','CapoFantasma97; Freedoom developers','CC BY-SA 4.0','https://commons.wikimedia.org/wiki/File:Freedoom_-_Short_gameplay.webm')]
+# Public CC BY 4.0 VR gameplay; select only original 120 FPS video entries.
+# Skip gated data, oversized archives, and lower-rate variants.
+try:
+ z=json.loads(subprocess.check_output(['curl','-fsSL','--retry','1','--connect-timeout','10','--max-time','35','https://zenodo.org/api/records/15827442']))
+ print('Zenodo available files:',[(f.get('key'),f.get('size')) for f in z.get('files',[])],flush=True)
+ chosen=[f for f in z.get('files',[]) if f.get('size',0)<=2500000000 and f.get('key','').lower().endswith(('.mp4','.mkv','.webm','.h264','.264')) and '120' in f.get('key','')]
+ for i,f in enumerate(chosen[:4]):
+  sources.insert(i,('BudgetCuts-'+str(i),f['links'].get('content',f['links'].get('self')),'Costas Michaelides; Boris Bellalta','CC BY 4.0','https://doi.org/10.5281/zenodo.15827442'))
+except Exception as e:print('Zenodo 120 FPS source discovery unavailable:',str(e),flush=True)
 videos={};meta={}
+from fractions import Fraction
 for name,url,author,license,page in sources:
- p=work/(name+'.webm')
- subprocess.run(['curl','--fail','--location','--retry','2','--connect-timeout','15','--max-time','180','--user-agent','FGGameplayResearch/1.0 (research video analysis)','-o',str(p),url],check=True)
- info=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=avg_frame_rate,width,height','-of','json',str(p)]))['streams'][0]
- from fractions import Fraction
- fps=float(Fraction(info['avg_frame_rate']))
- assert fps>=24, (name,fps)
- frames=subprocess.check_output(['ffmpeg','-v','error','-i',str(p),'-map','0:v:0','-vf','scale=64:48:flags=area','-fps_mode','passthrough','-pix_fmt','rgb24','-f','rawvideo','-'])
- frames=np.frombuffer(frames,np.uint8).reshape(-1,3072,3)
- videos[name]=frames
- meta[name]={'fps':fps,'decoded_frames':len(frames),'width':info['width'],'height':info['height'],'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'author':author,'license':license,'source':page}
- print(name,meta[name],flush=True)
+ try:
+  p=work/(name+('.h264' if url.lower().endswith(('.h264','.264')) else '.video'))
+  subprocess.run(['curl','--fail','--location','--retry','1','--connect-timeout','15','--max-time','240','--max-filesize','2500000000','--user-agent','FGGameplayResearch/1.0 (research video analysis)','-o',str(p),url],check=True)
+  info=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=avg_frame_rate,width,height,r_frame_rate','-of','json',str(p)]))['streams'][0]
+  fps=float(Fraction(info['avg_frame_rate'])) if info['avg_frame_rate']!='0/0' else float(Fraction(info['r_frame_rate']))
+  if p.suffix=='.h264' and name.startswith('BudgetCuts'):fps=120.0
+  if fps<59:raise ValueError('encoded FPS below 59: '+str(fps))
+  cmd=['ffmpeg','-v','error']
+  if p.suffix=='.h264':cmd+=['-r','120']
+  cmd+=['-i',str(p),'-map','0:v:0','-vf','scale=64:48:flags=area','-fps_mode','passthrough','-pix_fmt','rgb24','-f','rawvideo','-']
+  frames=np.frombuffer(subprocess.check_output(cmd),np.uint8).reshape(-1,3072,3)
+  if len(frames)<1000:raise ValueError('insufficient decoded frames')
+  diff=np.abs(np.diff(frames.astype(np.int16),axis=0)).mean(axis=(1,2))
+  distinct=float(np.mean(diff>0.05))
+  if distinct<.65:raise ValueError('too many near-duplicate frames: '+str(distinct))
+  digest=hashlib.sha256()
+  with p.open('rb') as stream:
+   for block in iter(lambda:stream.read(1024*1024),b''):digest.update(block)
+  videos[name]=frames
+  meta[name]={'fps':fps,'decoded_frames':len(frames),'near_distinct_fraction':distinct,'width':info['width'],'height':info['height'],'sha256':digest.hexdigest(),'author':author,'license':license,'source':page}
+  print(name,meta[name],flush=True)
+  p.unlink()
+ except Exception as e:print('Skipping',name,str(e),flush=True)
+assert len(videos)>=2 and any(k!='Freedoom' for k in videos),'Need two usable recordings at >=59 FPS, including new footage'
 
 def sequences(name,lo,hi,count,label):
  f=videos[name];start=int(len(f)*lo);end=int(len(f)*hi)
- ix=rng.permutation(np.arange(start+4,end-3))
+ stride_in=max(2,round(meta[name]['fps']/60))
+ ix=rng.permutation(np.arange(start+2*stride_in,end-stride_in))
  chosen=[]
  path=work/(label+'.seq')
  with path.open('wb') as stream:
   for i in ix:
    # Inputs two native frames apart; predict one or two native frames ahead.
-   h=1+(len(chosen)%2)
-   ids=[i-4,i-2,i,i+h]
+   h=1+(len(chosen)%stride_in)
+   ids=[i-2*stride_in,i-stride_in,i,i+h]
    q=f[ids]
    gaps=np.abs(np.diff(q.astype(np.float32),axis=0)).mean(axis=(1,2))/255
    if gaps.max()>.23 or gaps.min()<.0004:continue
-   if any(abs(i-j)<8 for j in chosen):continue
-   stream.write(struct.pack('<f',h/2));stream.write(q.tobytes());chosen.append(int(i))
+   if any(abs(i-j)<max(6,3*stride_in) for j in chosen):continue
+   stream.write(struct.pack('<f',h/stride_in));stream.write(q.tobytes());chosen.append(int(i))
    if len(chosen)==count:break
  assert len(chosen)>=count,(name,label,len(chosen))
  dst=work/(label+'.features')
@@ -108,30 +133,37 @@ def protected(w):
  r=bankmetrics(w)/base-1
  return r.max()<=.005 and r.mean()<=0
 assert protected(w0)
-games=['Xonotic','Freedoom']
-# Disjoint temporal segments within this experiment. Both recordings were used
-# in round 1007, so these are not a completely new external benchmark.
-tr={g:sequences(g,.02,.54,128,g+'-train') for g in games}
-va={g:sequences(g,.60,.77,48,g+'-validation') for g in games}
-te={g:sequences(g,.83,.99,48,g+'-test') for g in games}
+games=list(videos)
+# Keep each recording's train/validation/test windows disjoint.
+tr={};va={};te={};counts={}
+for g in games:
+ try:
+  n=min(96,max(32,int(len(videos[g])*.025)))
+  v=min(32,max(12,int(len(videos[g])*.007)))
+  tr[g]=sequences(g,.02,.54,n,g+'-train')
+  va[g]=sequences(g,.60,.77,v,g+'-validation')
+  te[g]=sequences(g,.83,.99,v,g+'-test')
+  counts[g]={'training':n,'validation':v,'test':v,'input_interval_frames':max(2,round(meta[g]['fps']/60))}
+ except Exception as e:
+  print('Skipping insufficient motion samples',g,str(e),flush=True)
+  tr.pop(g,None);va.pop(g,None);te.pop(g,None)
+games=list(te)
+assert len(games)>=2 and any(g!='Freedoom' for g in games)
 ref={g:min(loss(va[g],zero),loss(va[g],previous)) for g in games}
 train_ref={g:loss(tr[g],zero) for g in games}
 def objective(w):
  values=[loss(va[g],w)/ref[g]-1 for g in games]
  return max(values)+.5*np.mean(values),values
 best=w0.copy();score=objective(best)[0];chosen=None
-# Both domains equally weighted by relative loss rather than raw RGB error.
-# Bank rehearsal supplies an additional gradient on protected content.
 for lr in [.0001,.0003,.001,.003]:
  w=w0.copy();m=np.zeros_like(w);v=np.zeros_like(w)
  for step in range(1,301):
-  pix=rng.choice(3072,512,replace=False)
-  gs=[]
+  pix=rng.choice(3072,512,replace=False);gs=[]
   for name in games:
-   ids=rng.choice(128,10,replace=False)
+   ids=rng.choice(counts[name]['training'],10,replace=False)
    d=tuple(t[ids][:,pix] for t in tr[name])
-   gs.append(grad(d,w)/train_ref[name])
-  g=.5*(gs[0]+gs[1])+.15*grad(bank,w)/max(loss(bank,zero),1e-6)
+   gs.append(grad(d,w)/max(train_ref[name],1e-6))
+  g=np.mean(gs,axis=0)+.1*grad(bank,w)/max(loss(bank,zero),1e-6)
   m=.9*m+.1*g;v=.999*v+.001*g*g
   w=np.clip(w-lr*(m/(1-.9**step))/(np.sqrt(v/(1-.999**step))+1e-8),-.12,.12)
   if step%10==0:
@@ -140,14 +172,14 @@ for lr in [.0001,.0003,.001,.003]:
     if not protected(c):continue
     value,by_game=objective(c)
     if value<score-1e-10:
-     score=value;best=c.copy();chosen={'lr':lr,'step':step,'scale':factor,'validation_relative_changes':by_game}
+     score=value;best=c.copy();chosen={'lr':lr,'step':step,'scale':factor,'validation_relative_changes':dict(zip(games,by_game))}
      print('Balanced validation improvement',chosen,score,flush=True)
 datasets={g+' '+label:d[g] for label,d in [('train',tr),('validation',va),('held-out',te)] for g in games}
 metrics={k:{'round1005':loss(d,zero),'round1006':loss(d,previous),'candidate':loss(d,best)} for k,d in datasets.items()}
 rr=bankmetrics(best)/base-1
 approved=bool(chosen and protected(best) and all(metrics[k]['candidate']<min(metrics[k]['round1005'],metrics[k]['round1006']) for k in [g+' '+split for g in games for split in ['validation','held-out']]))
-report={'real_gameplay':True,'sources':meta,'sample_counts':{'training':256,'validation':96,'test':96},'optimizer_steps':1200,'starting_model':'Round1005 zero adapter','metric':'64x48 RGB mean absolute prediction error; input spacing two recorded frames; target 0.5 or 1 input intervals ahead','metrics':metrics,'max_protected_regression_percent':float(rr.max()*100),'mean_protected_change_percent':float(rr.mean()*100),'candidate_selection':chosen,'approved':approved,'note':'Disjoint segments within this run; both source videos were used in prior experiments. No native-resolution visual or 320Hz latency verification. Original strict live import may reject this bounded adapter. Candidate must beat both earlier models on each validation and held-out game, and satisfy original protection budget.'}
+report={'real_gameplay':True,'sources':meta,'used_recordings':games,'sample_counts':counts,'optimizer_steps':1200,'starting_model':'Round1005 zero adapter','metric':'64x48 RGB MAE; recorded future frames only; input rate source FPS / input_interval_frames','metrics':metrics,'max_protected_regression_percent':float(rr.max()*100),'mean_protected_change_percent':float(rr.mean()*100),'candidate_selection':chosen,'approved':approved,'note':'60 FPS sources simulate 30 FPS input; 120 FPS sources simulate 60 FPS input. Encoded FPS and near-duplicate checks do not prove original render FPS. Freedoom is reused; new videos split temporally. No native-resolution or 320Hz latency verification.'}
 (out/'report.json').write_text(json.dumps(report,indent=2))
 print(json.dumps(report,indent=2),flush=True)
-if approved:(out/'Round1008-gameplay-candidate.bin').write_bytes(struct.pack('<I',0x10050001)+best.astype('<f4').tobytes())
+if approved:(out/'Round1009-gameplay-candidate.bin').write_bytes(struct.pack('<I',0x10050001)+best.astype('<f4').tobytes())
 else:print('No candidate exported: held-out improvement or safety criteria not satisfied.')
