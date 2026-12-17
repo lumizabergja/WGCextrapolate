@@ -136,9 +136,9 @@ for name in ('neural.h','neural.cuh','global_live_host.h','global_live.cuh','glo
 print('CLEAN R3 PASS: no Round1005 model, replay updates, learning controls or validation checkpoint in runtime.')
 
 
-# Minimal protection revision: no new mask buffers, no dilation and no
-# extra kernel launches. Evaluate the original frozen HUD/weapon classifier
-# and preserve the native crosshair at both source and destination.
+
+# Restore exact Round 3 classifier and its original weights. The trained
+# classifier remains scalar for parity; Tensor Cores still evaluate motion.
 p=root/'global_live_host.h';s=p.read_text()
 assert s.count('get(detect,"gmDetectTensor");')==1
 s=s.replace('get(detect,"gmDetectTensor");','get(detect,"gmDetect");')
@@ -148,30 +148,69 @@ assert s.count('void* b[]={&color,&stride,&dest,&pitch,&W,&H,&mat,&masks[1]};')=
 s=s.replace('void* b[]={&color,&stride,&dest,&pitch,&W,&H,&mat,&masks[1]};','void* b[]={&color,&stride,&dest,&pitch,&W,&H,&mat,&masks[1],&game};')
 p.write_text(s,encoding='utf8',newline='\n')
 p=root/'global_live.cuh';s=p.read_text()
-old='const float* m,const unsigned char* mask){'
-assert s.count(old)==1
-s=s.replace(old,'const float* m,const unsigned char* mask,int game){')
-old='// Protect at both source and destination; do not drag a HUD/weapon into the background.'
-assert s.count(old)==1
-s=s.replace(old,'''// Native screen-center guard is independent from the downsampled detector.
+a=s.index('// Protect at both source and destination;')
+s=s[:a]+'''// Preserve protected destination pixels exactly. Reconstruct a background
+// source occluded by the protected foreground using nearby unmasked samples.
 __device__ bool gmNativeKeep(const unsigned char* m,int x,int y,int w,int h,int game){
- if(game==3){
-  int rx=max(4,(h*12+539)/1080);
-  if(abs(2*x-(w-1))<=2*rx&&abs(2*y-(h-1))<=2*rx)return true;
- }
- return gmKeep(m,x,y,w,h);
+ if(game==3){int r=max(4,(h*12+539)/1080);if(abs(2*x-(w-1))<=2*r&&abs(2*y-(h-1))<=2*r)return true;}
+ return gmKeep(m,x,y,w,h)!=0;
 }
-// Protect at both source and destination; do not drag a HUD/weapon into the background.''')
-a=s.index('extern "C" __global__ void gmWarp(')
-tail=s[a:]
-for x,y in [('x','y'),('a','b'),('c','b'),('a','d'),('c','d')]:
- old=f'gmKeep(mask,{x},{y},w,h)'
- assert tail.count(old)==1
- tail=tail.replace(old,f'gmNativeKeep(mask,{x},{y},w,h,game)')
-s=s[:a]+tail
+__device__ bool gmBackground(const unsigned char* m,int a,int b,int w,int h,int game){
+ int c=min(a+1,w-1),d=min(b+1,h-1);
+ return !gmNativeKeep(m,a,b,w,h,game)&&!gmNativeKeep(m,c,b,w,h,game)&&!gmNativeKeep(m,a,d,w,h,game)&&!gmNativeKeep(m,c,d,w,h,game);
+}
+extern "C" __global__ void gmWarp(const uchar4* color,int stride,uchar4* dst,int pitch,int w,int h,const float* m,const unsigned char* mask,int game){
+ int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=w*h)return;int x=i%w,y=i/w;uchar4 here=color[y*stride+x];if(gmNativeKeep(mask,x,y,w,h,game)){dst[y*pitch+x]=here;return;}
+ float sx=gm::clamp(m[0]*x+m[1]*y+m[2],0.f,w-1.f),sy=gm::clamp(m[3]*x+m[4]*y+m[5],0.f,h-1.f);int a=int(sx),b=int(sy);
+ if(!gmBackground(mask,a,b,w,h,game)){
+  bool found=false;float best=1e30f,ux=sx,uy=sy;
+  for(int k=1;k<=8;k++){float t=k*.125f,px=sx+(x-sx)*t,py=sy+(y-sy)*t;
+   if(gmBackground(mask,int(px),int(py),w,h,game)){ux=px;uy=py;float dx=px-sx,dy=py-sy;best=dx*dx+dy*dy;found=true;break;}}
+  int step=max(1,min(w/GM_W,h/GM_H));
+  for(int r=1;r<=4;r++){int dist=r*step;if(float(dist*dist)>best)break;
+   for(int k=0;k<8;k++){int dx=(k%3-1),dy=(k/3-1);if(k>=4){int kk=k+1;dx=kk%3-1;dy=kk/3-1;}int px=a+dx*dist,py=b+dy*dist;
+    if(px<0||py<0||px>=w||py>=h)continue;float ex=px-sx,ey=py-sy,score=ex*ex+ey*ey;
+    if(score<best&&gmBackground(mask,px,py,w,h,game)){best=score;ux=float(px);uy=float(py);found=true;}}}
+  if(!found){dst[y*pitch+x]=here;return;}sx=ux;sy=uy;a=int(sx);b=int(sy);
+ }
+ int c=min(a+1,w-1),d=min(b+1,h-1);uchar4 A=color[b*stride+a],B=color[b*stride+c],C=color[d*stride+a],D=color[d*stride+c];float f=sx-a,g=sy-b;
+ #define GM_MIX(k) (unsigned char)(.5f+(1-g)*((1-f)*A.k+f*B.k)+g*((1-f)*C.k+f*D.k))
+ dst[y*pitch+x]=make_uchar4(GM_MIX(x),GM_MIX(y),GM_MIX(z),255);
+ #undef GM_MIX
+}
+'''
 p.write_text(s,encoding='utf8',newline='\n')
-# Existing scheduler, capture and display remain unchanged; only the
-# model's protection calculations differ. Tensor Core motion inference stays.
+# Reliable game identification. Title-only routing can disable all masks.
+p=root/'controls.inl';s=p.read_text()
+old='choices.push_back({w,pid,title,selectProfile(title)});'
+assert s.count(old)==1
+s=s.replace(old,'''int profile=selectProfile(title);
+        if(profile!=3){
+            HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+            if(process){wchar_t exe[32768]{};DWORD count=DWORD(sizeof(exe)/sizeof(*exe));
+                if(QueryFullProcessImageNameW(process,0,exe,&count)){
+                    std::wstring name(exe,count);auto slash=name.find_last_of(L"\\\\/");if(slash!=std::wstring::npos)name.erase(0,slash+1);
+                    if(!_wcsicmp(name.c_str(),L"cs2.exe"))profile=3;
+                }CloseHandle(process);
+            }
+        }
+        choices.push_back({w,pid,title,profile});''')
+p.write_text(s,encoding='utf8',newline='\n')
+# Host test invokes the actual CUDA per-pixel function at three native sizes.
+with zipfile.ZipFile(archive) as z:
+    s=z.read('Exact-Branch-Overlay/test_kernels.cpp').decode('utf8')
+s=s.replace('m,mask.data());','m,mask.data(),2);')
+i=s.rfind('}')
+s=s[:i]+'''for(int w:{1280,1440,1920}){int h=w==1280?960:1080;std::vector<uchar4> in(w*h),o(w*h);std::fill(mask.begin(),mask.end(),0);
+ for(int yy=80;yy<GM_H;yy++)for(int xx=110;xx<GM_W;xx++)mask[yy*GM_W+xx]=255;
+ for(int y=0;y<h;y++)for(int x=0;x<w;x++)in[y*w+x]=gmNativeKeep(mask.data(),x,y,w,h,3)?make_uchar4(255,0,0,255):make_uchar4(0,0,255,255);
+ float shift[]={1,0,32,0,1,0};for(int i=0;i<w*h;i++){blockIdx.x=i;gmWarp(in.data(),w,o.data(),w,w,h,shift,mask.data(),3);assert(o[i].x==in[i].x&&o[i].z==in[i].z);}
+ printf("%dx%d: protected pixels preserved, no foreground bleed PASS\\n",w,h);}
+'''+s[i:]
+(root/'test_recovered_protection.cpp').write_text(s,encoding='utf8',newline='\n')
+# Verify unchanged model weights and non-model pipeline files.
+with zipfile.ZipFile(archive) as z:
+ assert (root/'round3_model.h').read_bytes()==z.read('Exact-Branch-Overlay/round3_model.h')
 for name in ('capture.h','display.h','engine.h','present_loop.h','neural_clock.h','dx12_shared.h','mailbox.h'):
  assert (root/name).read_bytes()==before[name],name
-print('Minimal protection: original scalar HUD/gun classifier, native crosshair guard, Tensor Core transform; no extra buffers or launches.')
+print('Recovered R3 weights verified. Original V1 async pipeline unchanged; protection-only reconstruction and native crosshair.')
