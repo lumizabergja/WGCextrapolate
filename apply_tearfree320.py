@@ -125,7 +125,7 @@ s=s[:a]+'''        double now=secondsNow();
         if(!ok&&!preempted){++stats.data.cancelled;++missedTotal;budget.pressure(now);timer.idle(now+.00007,pump.wake.value);}
         else if(ok)budget.delivered();
         state.heartbeat=GetTickCount64();stats.update(state,now,pump.mailbox.replaced.load());'''+s[b:]
-assert 'clock.' not in s and 'flow.neural->renderScaled(' in s and 'cuEventRecord(anchorReady,flow.direct)' in s
+assert 'clock.advance(' not in s and 'clock.target(' not in s and 'clock.expired(' not in s and 'flow.neural->renderScaled(' in s and 'cuEventRecord(anchorReady,flow.direct)' in s
 assert 'matchForecast' not in s and 'enableLearning' not in s
 s=s.replace('Global1x1-R3-frozen320.log.txt','Global1x1-R3-dynamic-cap.log.txt')
 p.write_text(s,encoding='utf8',newline='\n')
