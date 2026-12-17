@@ -2,8 +2,14 @@ from pathlib import Path
 import re,shutil
 root=Path('FG/Source')
 def edit(s,old,new):
-    assert s.count(old)==1,(old,s.count(old))
-    return s.replace(old,new)
+    if s.count(old)==1:return s.replace(old,new)
+    # Match formatting differences only; still require one unique match.
+    parts=re.split(r'(\s+)',old.strip())
+    pattern=''.join(r'\s+' if p.isspace() else re.escape(p) for p in parts)
+    matches=list(re.finditer(pattern,s))
+    assert len(matches)==1,(old,len(matches))
+    m=matches[0]
+    return s[:m.start()]+new.strip()+s[m.end():]
 def write(p,s):
     p.write_text(s,encoding='utf8',newline='\n')
 shutil.copy2('global_tensor.cuh',root/'global_tensor.cuh')
@@ -111,7 +117,7 @@ s=s[:a]+'''        clock.rate(state.hz1000.load(),secondsNow());
 # Real and generated use the original same DXGI admission. A late frame is
 # allowed one immediate queue attempt rather than rejected before querying.
 s=edit(s,'if(clock.expired(secondsNow())){++lateAdmission;return false;}','if(clock.expired(secondsNow()))++lateAdmission;')
-s=edit(s,'while(running()&&!clock.expired(secondsNow())){DWORD rc=','const double admissionEnd=std::max(deadline+NeuralClock::grace,secondsNow()+.0025);\n        while(running()&&secondsNow()<admissionEnd){DWORD rc=')
+s=edit(s,'while(running()&&!clock.expired(secondsNow())){','const double admissionEnd=std::max(deadline+NeuralClock::grace,secondsNow()+.0025);\n        while(running()&&secondsNow()<admissionEnd){')
 s=edit(s,'std::min(deadline+NeuralClock::grace,secondsNow()+.00007)','std::min(admissionEnd,secondsNow()+.00007)')
 # Preserve original capture ownership and async output fences. Reserve a
 # generation slot after a real submission only when measured source cadence
@@ -145,7 +151,7 @@ s=s.replace('int cuStreamWaitEvent(int,int,int){return 0;}','int cuStreamWaitEve
 if 'gpuReady{}' not in s:s=s.replace('queue=.0028,nextSlot{};','queue=.0028,nextSlot{},gpuReady{};')
 assert 'gpuReady{}' in s, 'mock GPU ready field missing'
 s=s.replace('sim.nextSlot=sim.now+sim.queue;','sim.nextSlot=std::max(sim.now+sim.queue,sim.gpuReady);')
-s=s.replace('end=sim.now+duration;}bool ready()','end=sim.now+duration;if(prediction){sim.gpuReady=std::max(sim.gpuReady,sim.now)+duration;end=sim.gpuReady;}}bool ready()')
+s=s.replace('end=sim.now+duration;if(prediction)sim.gpuReady=std::max(sim.gpuReady,sim.now)+duration;','end=sim.now+duration;if(prediction){sim.gpuReady=std::max(sim.gpuReady,sim.now)+duration;end=sim.gpuReady;}')
 s=s.replace('#include "neural_loop.h"','#ifdef _WIN32\n#undef _WIN32\n#endif\n#include "neural_loop.h"')
 s=s.replace('assert(sim.repeat==0);assert(n<=961);','assert(sim.repeat==0);assert(sim.trainCalls==0);assert(n<=961);')
 s=s.replace('for(int fps:{30,40,60,100,144,240,319,320})','for(int fps:{30,40,60,64,100,144,240,319,320})')
