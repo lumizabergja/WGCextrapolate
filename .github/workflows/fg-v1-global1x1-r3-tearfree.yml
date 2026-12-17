@@ -1,4 +1,4 @@
-name: FG V1 Global 1x1 R3 Tear-free 320
+name: FG V1 Global 1x1 R3 Dynamic Cap
 on:
   push:
     branches: [fg-v1-global1x1-r3-tearfree320]
@@ -28,7 +28,7 @@ jobs:
           Copy-Item integration/FG/START-HERE.txt FG/START-HERE.txt -Force
           Copy-Item integration/Exact-Branch-Overlay/test_kernels.cpp FG/Source/
           python apply_tearfree320.py
-          if ($LASTEXITCODE -ne 0) { throw 'Tear-free source checks failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Dynamic cap source checks failed' }
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
@@ -76,10 +76,10 @@ jobs:
           Copy-Item FG/START-HERE.txt,FG/Check-GPU.cmd,FG/Round1005-validation.bin out/
           Copy-Item FG/Notices out/Notices -Recurse
           Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
-          'Compiled on Windows CI. Global 1x1 Round 3, pure global transform, learned HUD and weapon masks, frozen coefficients, no runtime learning, updated async V1 fixed pacing; tear-free VSync and newest real frame priority. No live GPU performance or gameplay validation.' | Out-File out/BUILD-STATUS.txt
+          'Compiled on Windows CI. Global 1x1 Round 3, pure global transform, learned HUD and weapon masks, frozen coefficients, no runtime learning, immediate presentation for both frame types, live adjustable cap default 320, zero uncapped, VSync off and DXGI tearing when supported. No live GPU performance or gameplay validation.' | Out-File out/BUILD-STATUS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Global1x1-R3-Tearfree320-Windows-x64
+          name: FG-V1-Global1x1-R3-DynamicCap-Windows-x64
           path: out/
           if-no-files-found: error
 
