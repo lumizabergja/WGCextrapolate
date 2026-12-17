@@ -72,51 +72,87 @@ __device__ float fcolor(const uchar4* c,int w,int h,float x,float y,int k){
  x=fminf(w-1.f,fmaxf(0.f,x));y=fminf(h-1.f,fmaxf(0.f,y));int a=(int)x,b=(int)y,aa=fc(a+1,w),bb=fc(b+1,h);float u=x-a,v=y-b;
  return (1-v)*((1-u)*frgb(c[b*w+a],k)+u*frgb(c[b*w+aa],k))+v*((1-u)*frgb(c[bb*w+a],k)+u*frgb(c[bb*w+aa],k));
 }
-extern "C" __global__ void fnRender(const uchar4* old,const uchar4* prev,const uchar4* cur,const unsigned char* mask,const float* z,uchar4* dst,int pitch,int w,int h,float t){
- int i=ni();if(i>=w*h)return;int x=i%w,y=i/w;uchar4 c=cur[i];
- // Only selected native gun pixels are hard-copied. No fixed rectangle.
- if(mask[i]){dst[y*pitch+x]=c;return;}
- float u=(x+.5f)*FW/w-.5f,v=(y+.5f)*FH/h-.5f;
- float logits[4],mm=-1e20f,den=0;for(int k=0;k<4;k++){logits[k]=fz(z,64,u,v,k+6);mm=fmaxf(mm,logits[k]);}for(int k=0;k<4;k++){logits[k]=expf(logits[k]-mm);den+=logits[k];}for(int k=0;k<4;k++)logits[k]/=den;
- float dx=tanhf(fz(z,64,u,v,10))*6.f*t,dy=tanhf(fz(z,64,u,v,11))*6.f*t;
- bool stable=feq(old[i],prev[i])&&feq(prev[i],c),hood=stable;
- if(stable)for(int a=-1;a<=1&&hood;a++)for(int b=-1;b<=1;b++){int j=fc(y+a,h)*w+fc(x+b,w);if(!feq(old[j],prev[j])||!feq(prev[j],cur[j])){hood=false;break;}}
- float sl=fz(z,64,u,v,14);
- bool legacy=hood||logits[1]+logits[2]>=.38f||(logits[3]>=.6f&&fmaxf(fabsf(dx),fabsf(dy))<.25f);
- if((stable&&((legacy&&sl>-1.5f)||sl>1.5f))||logits[2]>=.8f){dst[y*pitch+x]=c;return;}
- float sx=fminf(w-1.f,fmaxf(0.f,x+dx*w/FW)),sy=fminf(h-1.f,fmaxf(0.f,y+dy*h/FH));
- bool good=fbg(mask,w,h,sx,sy);if(!good){for(int j=1;j<=8;j++){float q=j*.125f,xx=sx+(x-sx)*q,yy=sy+(y-sy)*q;if(fbg(mask,w,h,xx,yy)){sx=xx;sy=yy;good=true;break;}}}
- // Do not sample masked gun pixels into the surrounding environment.
- unsigned char rgb[3];for(int k=0;k<3;k++){float base=good?fcolor(cur,w,h,sx,sy,k):frgb(c,k);rgb[k]=(unsigned char)(.5f+255.f*clip1(base+fz(z,64,u,v,k)));}
- dst[y*pitch+x]=make_uchar4(rgb[2],rgb[1],rgb[0],c.w);
-}
 
-// Cached endpoint coefficients. Compute expensive nonlinear operations on the
-// 96x64 grid once per anchor, not on 2 million output pixels at every slot.
-extern "C" __global__ void fnCache(const float* z,float* q){
- int i=ni();if(i>=FN)return;int x=i%FW,y=i/FW;float* c=q+i*8;
- c[0]=tanhf(fshuffle(z,64,x,y,10))*6.f;c[1]=tanhf(fshuffle(z,64,x,y,11))*6.f;
- for(int k=0;k<3;k++)c[k+2]=fshuffle(z,64,x,y,k);
- float p[4],m=-1e20f,s=0;for(int k=0;k<4;k++){p[k]=fshuffle(z,64,x,y,k+6);m=fmaxf(m,p[k]);}
- for(int k=0;k<4;k++){p[k]=expf(p[k]-m);s+=p[k];}
- c[5]=(p[1]+p[2])/s;c[6]=p[2]/s;c[7]=fshuffle(z,64,x,y,14);
+// A single global backward translation (current pixel -> previous pixel).
+// Coarse matching on the existing mask grid; native sparse matching refines it.
+// Only one final float2 motion vector is stored; no dense motion CNN.
+extern "C" __global__ void fnGlobalScore(const float* prev,const float* cur,const uchar4* oldNative,const uchar4* curNative,const unsigned char* gun,const float* center,float* scores,int w,int h,int stage){
+ int k=blockIdx.x,l=threadIdx.x;
+ int side=stage==0?17:stage==1?9:5,rad=side/2;
+ int ox=k%side-rad,oy=k/side-rad;
+ float dx=stage==0?float(ox):center[0]+ox*(stage==1?3.f:1.f);
+ float dy=stage==0?float(oy):center[1]+oy*(stage==1?3.f:1.f);
+ __shared__ float es[128],nsamples[128];
+ float err=0.f,count=0.f;
+ if(stage==0){
+  for(int i=l;i<FN;i+=128){
+   int x=i%FW,y=i/FW;
+   if(x<9||x>=FW-9||y<9||y>=FH-9)continue;
+   int px=(x*w+w/2)/FW,py=(y*h+h/2)/FH;
+   if(gun[py*w+px])continue;
+   int j=(y+oy)*FW+x+ox;float e=0;
+   for(int c=0;c<3;c++)e+=fabsf(cur[i*3+c]-prev[j*3+c]);
+   err+=fminf(e,.65f);count+=1;
+  }
+ }else{
+  // Deterministic jittered native samples avoid aliasing regular pixel grids.
+  for(int i=l;i<2048;i+=128){
+   unsigned hsh=unsigned(i)*747796405u+2891336453u;hsh=((hsh>>((hsh>>28)+4))^hsh)*277803737u;hsh=(hsh>>22)^hsh;
+   int x=(i%64*w+int(hsh&255u)*w/256)/64;
+   int y=(i/64*h+int((hsh>>8)&255u)*h/256)/32;
+   int xx=x+int(dx),yy=y+int(dy);
+   if(x<16||y<16||x>=w-16||y>=h-16||xx<0||yy<0||xx>=w||yy>=h||gun[y*w+x])continue;
+   uchar4 a=curNative[y*w+x],b=oldNative[yy*w+xx];
+   float e=float(abs(int(a.x)-int(b.x))+abs(int(a.y)-int(b.y))+abs(int(a.z)-int(b.z)))/255.f;
+   err+=fminf(e,.65f);count+=1;
+  }
+ }
+ es[l]=err;nsamples[l]=count;__syncthreads();
+ for(int n=64;n;n>>=1){if(l<n){es[l]+=es[l+n];nsamples[l]+=nsamples[l+n];}__syncthreads();}
+ if(!l)scores[k]=nsamples[0]>=64?es[0]/nsamples[0]+.000015f*(abs(ox)+abs(oy)):1e6f;
 }
-extern "C" __global__ void fnKeep(const uchar4* old,const uchar4* prev,const uchar4* cur,const unsigned char* gun,const float* q,unsigned char* keep,int w,int h){
+extern "C" __global__ void fnGlobalPick(const float* scores,float* motion,int w,int h,int stage){
+ if(threadIdx.x||blockIdx.x)return;
+ int side=stage==0?17:stage==1?9:5,rad=side/2,mid=rad*side+rad,best=mid;
+ for(int i=0;i<side*side;i++)if(scores[i]<scores[best])best=i;
+ if(scores[best]>=1e5f){if(stage==0){motion[0]=0;motion[1]=0;}return;}
+ int x=best%side-rad,y=best/side-rad;
+ if(stage==0){motion[0]=roundf(x*float(w)/FW);motion[1]=roundf(y*float(h)/FH);}
+ else{float step=stage==1?3.f:1.f;motion[0]+=step*x;motion[1]+=step*y;}
+ // Subpixel parabolic refinement of the final native integer search.
+ if(stage==2){
+  float c=scores[best];
+  if(x>-rad&&x<rad){float a=scores[best-1],b=scores[best+1],d=a+b-2*c;if(d>1e-6f&&a<1e5f&&b<1e5f)motion[0]+=fminf(.5f,fmaxf(-.5f,.5f*(a-b)/d));}
+  if(y>-rad&&y<rad){float a=scores[best-side],b=scores[best+side],d=a+b-2*c;if(d>1e-6f&&a<1e5f&&b<1e5f)motion[1]+=fminf(.5f,fmaxf(-.5f,.5f*(a-b)/d));}
+ }
+}
+extern "C" __global__ void fnKeepGlobal(const uchar4* old,const uchar4* prev,const uchar4* cur,const unsigned char* gun,const float* motion,unsigned char* keep,int w,int h){
  int i=ni();if(i>=w*h)return;if(gun[i]){keep[i]=1;return;}
- int x=i%w,y=i/w;float u=(x+.5f)*FW/w-.5f,v=(y+.5f)*FH/h-.5f;
- float hud=ns(q,8,FW,FH,u,v,6),sl=ns(q,8,FW,FH,u,v,7);
- bool stable=feq(old[i],prev[i])&&feq(prev[i],cur[i]),hood=stable;
- if(stable)for(int a=-1;a<=1&&hood;a++)for(int b=-1;b<=1;b++){int j=fc(y+a,h)*w+fc(x+b,w);if(!feq(old[j],prev[j])||!feq(prev[j],cur[j])){hood=false;break;}}
- bool legacy=hood||ns(q,8,FW,FH,u,v,5)>=.38f;
- keep[i]=(stable&&((legacy&&sl>-1.5f)||sl>1.5f))||hud>=.8f;
+ // Hard-copy confirmed stationary, textured pixels, including thin HUD marks.
+ // During motion, do not lock large uniform background areas merely because
+ // their color happens to match across frames.
+ uchar4 c=cur[i];if(!feq(old[i],prev[i])||!feq(prev[i],c)){keep[i]=0;return;}
+ if(fabsf(motion[0])+fabsf(motion[1])<.2f){keep[i]=1;return;}
+ int x=i%w,y=i/w,edge=0,stableNeighbors=0;
+ for(int a=-1;a<=1;a++)for(int b=-1;b<=1;b++){
+  if(!a&&!b)continue;int j=fc(y+a,h)*w+fc(x+b,w);uchar4 v=cur[j];
+  edge=max(edge,abs(int(c.x)-int(v.x))+abs(int(c.y)-int(v.y))+abs(int(c.z)-int(v.z)));
+  stableNeighbors+=feq(old[j],prev[j])&&feq(prev[j],v);
+ }
+ keep[i]=(edge>=24&&stableNeighbors>=2)||edge>=100;
 }
-extern "C" __global__ void fnRenderCached(const uchar4* cur,const unsigned char* gun,const unsigned char* keep,const float* q,uchar4* dst,int pitch,int w,int h,float t){
- int i=ni();if(i>=w*h)return;int x=i%w,y=i/w;uchar4 c=cur[i];if(keep[i]){dst[y*pitch+x]=c;return;}
- float u=(x+.5f)*FW/w-.5f,v=(y+.5f)*FH/h-.5f;
- float sx=fminf(w-1.f,fmaxf(0.f,x+t*ns(q,8,FW,FH,u,v,0)*w/FW));
- float sy=fminf(h-1.f,fmaxf(0.f,y+t*ns(q,8,FW,FH,u,v,1)*h/FH));
- bool good=fbg(gun,w,h,sx,sy);
- if(!good){for(int j=1;j<=8;j++){float a=j*.125f,xx=sx+(x-sx)*a,yy=sy+(y-sy)*a;if(fbg(gun,w,h,xx,yy)){sx=xx;sy=yy;good=true;break;}}}
- unsigned char rgb[3];for(int k=0;k<3;k++){float base=good?fcolor(cur,w,h,sx,sy,k):frgb(c,k);rgb[k]=(unsigned char)(.5f+255.f*clip1(base+t*ns(q,8,FW,FH,u,v,k+2)));}
- dst[y*pitch+x]=make_uchar4(rgb[2],rgb[1],rgb[0],c.w);
+extern "C" __global__ void fnRenderGlobal(const uchar4* cur,const unsigned char* gun,const unsigned char* keep,const float* motion,uchar4* dst,int pitch,int w,int h,float t){
+ int i=ni();if(i>=w*h)return;int x=i%w,y=i/w;uchar4 c=cur[i];
+ if(keep[i]){dst[y*pitch+x]=c;return;}
+ float sx=fminf(w-1.f,fmaxf(0.f,x+t*motion[0])),sy=fminf(h-1.f,fmaxf(0.f,y+t*motion[1]));
+ // Avoid reprojecting the protected gun into its surrounding background.
+ if(!fbg(gun,w,h,sx,sy)){
+  bool good=false;for(int j=1;j<=8;j++){float a=j*.125f,xx=sx+(x-sx)*a,yy=sy+(y-sy)*a;if(fbg(gun,w,h,xx,yy)){sx=xx;sy=yy;good=true;break;}}
+  if(!good){dst[y*pitch+x]=c;return;}
+ }
+ int a=(int)sx,b=(int)sy,aa=fc(a+1,w),bb=fc(b+1,h);float u=sx-a,v=sy-b;
+ uchar4 A=cur[b*w+a],B=cur[b*w+aa],C=cur[bb*w+a],D=cur[bb*w+aa];
+ #define GMIX(k) (unsigned char)(.5f+(1-v)*((1-u)*A.k+u*B.k)+v*((1-u)*C.k+u*D.k))
+ dst[y*pitch+x]=make_uchar4(GMIX(x),GMIX(y),GMIX(z),c.w);
+ #undef GMIX
 }

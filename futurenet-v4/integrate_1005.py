@@ -18,7 +18,7 @@ assert 'mma.sync' not in kernel and 'fp16pair' not in kernel
 write('neural.cuh',s+'\n'+kernel)
 s=read('compile_gpu.py')
 a=s.index("'nnCost'");b=s.index("]:",a)
-s=s[:a]+"'fnCopy','fnDown','fnFeatures','fnConv','fnMask','fnRender','fnCache','fnKeep','fnRenderCached'"+s[b:]
+s=s[:a]+"'fnCopy','fnDown','fnFeatures','fnConv','fnMask','fnGlobalScore','fnGlobalPick','fnKeepGlobal','fnRenderGlobal'"+s[b:]
 write('compile_gpu.py',s)
 # Explicitly select the new model even if the old UI setting is unchecked.
 s=read('flow.h')
@@ -35,8 +35,8 @@ s=replace(s,'flow.neural->prepare(cap.color[current],cont,train);','flow.neural-
 a=s.index('                if(cadence&&flow.valid>=3&&gap>NeuralClock::step*1.02')
 b=s.index('\n                }',a)+len('\n                }')
 s=s[:a]+s[b:]
-s=s.replace('Round1005-async-pacing.log.txt','FutureNetV4-1005-async-pacing.log.txt')
-s=s.replace('Cached neural reconstructions','Cached endpoint reconstructions (unused)').replace('Fast local motion reconstructions','FutureNet V4 reconstructions')
+s=s.replace('Round1005-async-pacing.log.txt','Global1x1-V4Mask-1005-async-pacing.log.txt')
+s=s.replace('Cached neural reconstructions','Cached endpoint reconstructions (unused)').replace('Fast local motion reconstructions','Global 1x1 reconstructions')
 assert not any(x in s for x in ('matchForecast','captureForecast','discardForecast','enableLearning','saveLearning','predictEndpoint','budget.learning','cont,train'))
 write('neural_loop.h',s)
 # No legacy model validation file required by the executable or its build.
@@ -47,4 +47,4 @@ for name in unchanged:
  assert (root/name).read_bytes()==before[name],name
 assert 'mma.sync' not in read('neural.cuh')
 for name in unchanged:print(name,hashlib.sha256(before[name]).hexdigest())
-print('Original Round 1005 capture, presenter, engine, fences and clock preserved byte-for-byte; frozen FP32 V4 adapter only.')
+print('Original Round 1005 capture, presenter, engine, fences and clock preserved byte-for-byte; global 1x1 + frozen FP32 weapon segmentation adapter only.')

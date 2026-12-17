@@ -1,7 +1,7 @@
-name: FG V1 1005 Async FutureNet V4 FP32
+name: FG V1 1005 Async Global 1x1 V4 Mask
 on:
   push:
-    branches: [fg-v1-1005-async-futurenet-v4-fp32]
+    branches: [fg-v1-1005-async-global1x1-v4-mask]
     paths: ['futurenet-v4/**', '.github/workflows/fg-v1-1005-futurenet-v4.yml']
   workflow_dispatch:
 permissions:
@@ -110,10 +110,10 @@ jobs:
           Copy-Item futurenet-v4/README.txt out/START-HERE.txt
           Copy-Item FG/Notices out/Notices -Recurse
           Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
-          'Original Round 1005 Async capture and pacing; frozen FutureNet V4 CUDA FP32 model; requires FutureNetV4.bin beside FG.exe. No live GPU validation.' | Out-File out/BUILD-STATUS.txt
+          'Original Round 1005 Async capture and pacing; single global translation and frozen V4 CUDA FP32 mask; requires FutureNetV4.bin beside FG.exe. No live GPU validation.' | Out-File out/BUILD-STATUS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-1005-Async-FutureNet-V4-FP32-Windows-x64
+          name: FG-V1-1005-Async-Global1x1-V4Mask-Windows-x64
           path: out/
           if-no-files-found: error
 
