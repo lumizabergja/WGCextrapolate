@@ -1,0 +1,32 @@
+name: Round 1008 Mixed Gameplay Training
+on:
+  push:
+    branches: [fg-round1008-mixed-gameplay]
+    paths: ['train_real_gameplay.py', '.github/workflows/round1008-gameplay.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg g++
+          python -m pip install numpy
+      - name: Balanced training on both real gameplay recordings
+        env:
+          OPENBLAS_NUM_THREADS: 2
+          OMP_NUM_THREADS: 2
+        run: python -u train_real_gameplay.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Round1008-Mixed-Gameplay-Results
+          path: gameplay-results/
+          if-no-files-found: error
