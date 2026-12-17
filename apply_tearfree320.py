@@ -78,19 +78,19 @@ a=s.index('    auto admit=[&](double deadline){')
 b=s.index('    SetThreadPriority(',a)
 s=s[:a]+'''    auto eligible=[&](){return outputEligible(lastSubmit,state.hz1000.load());};
     auto freshReal=[&](){return pump.mailbox.pending()&&(!have||(readyAnalysis()&&readyEndpoint()));};
-    bool preempted=false;
+    bool preempted=false, lastWasReal=false;
+    unsigned long long generatedIssues=0,forcedGenerated=0;
     auto admit=[&](bool real){
         // Both frame types share the same cap and immediate DXGI admission.
-        // A newly captured anchor invalidates an unsubmitted older forecast.
+        // Finish the chosen fresh reconstruction; capture cannot cancel it.
         const double began=secondsNow();
         while(running()){
-            if(!real&&freshReal()){preempted=true;return false;}
             const double now=secondsNow(),due=eligible();
             if(now>=due){
                 DWORD rc=WaitForSingleObject(display.available.value,0);
                 if(rc==WAIT_OBJECT_0)return true;
                 if(rc!=WAIT_TIMEOUT)throw std::runtime_error("DXGI frame wait failed");
-                if(now>std::max(began,due)+.00250){++admissionTimeout;return false;}
+                if(now>std::max(began,due)+.050){++admissionTimeout;return false;}
             }
             timer.idle(now+.00007,pump.wake.value);
         }
@@ -115,6 +115,10 @@ s=s[:a]+'''        // Re-evaluate the live cap while waiting; issue generation e
         if(!running())continue;
         const double deadline=std::max(secondsNow(),eligible());
         collect(0);collect(1);bool ok=false;preempted=false;
+        const double interval=outputInterval(state.hz1000.load());
+        const bool roomForExtra=interval==0. || (gap>.0005 && gap>interval*1.25);
+        const bool reserveExtra=have&&lastWasReal&&roomForExtra&&freshReal()&&(freeSurface(0)||freeSurface(1));
+        if(reserveExtra)++forcedGenerated;
 '''+s[b:]
 s=edit(s,'submit(*src,deadline,submitted)','submit(*src,submitted,true)')
 s=edit(s,'submit(dst,deadline,submitted)','submit(dst,submitted,false)')
@@ -131,3 +135,37 @@ s=s.replace('Global1x1-R3-frozen320.log.txt','Global1x1-R3-dynamic-cap.log.txt')
 p.write_text(s,encoding='utf8',newline='\n')
 p=Path('FG/START-HERE.txt');s=p.read_text();p.write_text(s+'\nOutput cap: default 320 FPS; enter 0 to turn off the limiter, or 1-2000 FPS. Applies immediately during gameplay. VSync off, DXGI tearing allowed when supported. Both real and generated frames submitted as soon as cap and DXGI permit; no training or model toggle. Actual FPS depends on hardware.\n',encoding='utf8')
 print('Dynamic cap and immediate presentation source checks PASS')
+
+# Final anti-starvation pass: no cancellation after issuing a prediction,
+# reserve one generated opportunity after a real frame when source cadence
+# leaves output headroom. Preserve all ownership fences and weights.
+p=root/'neural_loop.h';s=p.read_text()
+s=edit(s,'if(pump.mailbox.pending()&&(!have||(readyAnalysis()&&readyEndpoint())))','if(!reserveExtra&&pump.mailbox.pending()&&(!have||(readyAnalysis()&&readyEndpoint())))')
+s=edit(s,'recordSubmit(submitted);++realTotal;','recordSubmit(submitted);lastWasReal=true;++realTotal;')
+s=edit(s,'recordSubmit(submitted);++stats.data.extra;','recordSubmit(submitted);lastWasReal=false;++stats.data.extra;')
+s=edit(s,'flow.neural->renderScaled(cap.color[current],ptr,amount,renderMode==1,work);','++generatedIssues;flow.neural->renderScaled(cap.color[current],ptr,amount,renderMode==1,work);')
+s=edit(s,'lastSubmit=0;budget.reset(focusAfter);','lastSubmit=0;lastWasReal=false;budget.reset(focusAfter);')
+s=edit(s,'            fprintf(f,"Frozen weights:', '            fprintf(f,"Generated reconstruction issues: %llu\\nReserved generated opportunities: %llu\\n",generatedIssues,forcedGenerated);\n            fprintf(f,"Frozen weights:')
+assert 'if(!real&&freshReal())' not in s
+assert 'matchForecast' not in s and 'enableLearning' not in s and 'saveLearning' not in s
+p.write_text(s,encoding='utf8',newline='\n')
+# Strip legacy neural training kernels from device compilation, while
+# preserving the separate CPU-only implementation used by old offline tests.
+p=root/'global_live_host.h';s=p.read_text()
+s=edit(s,'    void discardForecast(){} void captureForecast(double,double){} bool matchForecast(double,double,bool){return false;}\n','')
+s=edit(s,'    void prepare(CUdeviceptr color,bool cont,bool train=false,double gap=0){\n        (void)train;','    void prepare(CUdeviceptr color,bool cont,double gap=0){\n        ')
+p.write_text(s,encoding='utf8',newline='\n')
+p=root/'neural_loop.h';s=p.read_text();s=edit(s,'flow.neural->prepare(cap.color[current],cont,false,gap)','flow.neural->prepare(cap.color[current],cont,gap)');p.write_text(s,encoding='utf8',newline='\n')
+p=root/'neural.cuh';s=p.read_text()
+a=s.index('// Online learning: cache only')
+b=s.index('// Same final-head computation',a)
+s=s[:a]+s[b:]
+a=s.index('NDEV float nnLearnPixel(')
+b=s.index('// Conservative, game-independent stationary pixel protection.',a)
+s=s[:a]+s[b:]
+assert 'nnLearnCache' not in s and 'nnLearnUpdate' not in s
+p.write_text(s,encoding='utf8',newline='\n')
+p=root/'compile_gpu.py';s=p.read_text()
+s=edit(s,",'nnLearnCache','nnLearnUpdate'","")
+p.write_text(s,encoding='utf8',newline='\n')
+print('Anti-starvation and frozen runtime checks PASS')
