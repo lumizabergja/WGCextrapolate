@@ -13,6 +13,7 @@ s,n=re.subn(r'        neuralToggle=CreateWindowExW[^\n]*\n','',s);assert n==1
 s=edit(s,'||!neuralToggle','')
 s=edit(s,'        SendMessageW(neuralToggle,BM_SETCHECK,BST_CHECKED,0);\n','')
 s=edit(s,'        case 114:resolve(true);return 0;\n','')
+s=s.replace('FG V1   |   Global 1x1 R3 Frozen 320','FG V1   |   Tear-free 320')
 p.write_text(s,encoding='utf8',newline='\n')
 p=root/'ui.h';s=p.read_text()
 s=edit(s,',neuralToggle{}','')
@@ -42,7 +43,7 @@ s=edit(s,'        while(running()&&!clock.expired(secondsNow())){','        whil
 s=edit(s,'auto submit=[&](Surface& picture,double deadline,double& submitted){','auto submit=[&](Surface& picture,double deadline,double& submitted,bool real){')
 s=edit(s,'if(!admit(deadline))','if(!admit(deadline,real))')
 s=edit(s,'waitUntil(deadline-budget.issueLead());','while(running()&&!freshReal()&&secondsNow()<deadline-budget.issueLead())timer.idle(deadline-budget.issueLead(),pump.wake.value);')
-s=edit(s,'collect(0);collect(1);bool ok=false;','collect(0);collect(1);bool ok=false;preempted=false;')
+s,n=re.subn(r'collect\(0\);collect\(1\);\s*bool ok=false;', 'collect(0);collect(1);bool ok=false;preempted=false;', s);assert n==1
 s=edit(s,'submit(*src,deadline,submitted)','submit(*src,deadline,submitted,true)')
 s=edit(s,'submit(dst,deadline,submitted)','submit(dst,deadline,submitted,false)')
 s=edit(s,'        double now=secondsNow();int skipped=clock.advance(now);','        // No slot consumed: reconsider the newly arrived real image.\n        if(preempted&&!clock.expired(secondsNow()))continue;\n        double now=secondsNow();int skipped=clock.advance(now);')
