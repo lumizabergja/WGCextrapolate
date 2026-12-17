@@ -9,3 +9,19 @@ for name,(digest,ops) in json.loads(zlib.decompress(base64.b64decode(payload))).
  assert hashlib.sha256(data).hexdigest()==digest,name
  p.write_bytes(data)
  print('Verified frozen overlay:',name)
+
+# Original V1 uses a multiline training block; remove it before stripping
+# the remaining no-op discard calls. Keep the original source assertions.
+p=root/'Exact-Branch-Overlay'/'freeze_scheduler.py'
+s=p.read_text()
+marker="s=s.replace('flow.neural->discardForecast();','')"
+assert s.count(marker)==1
+s=s.replace(marker, """import re
+s,count=re.subn(r'bool train=false;\\s*if\\(ok&&budget\\.learning\\(secondsNow\\(\\)\\)\\)train=flow\\.neural->matchForecast\\(stamp,gap,cont\\);\\s*else\\s+flow\\.neural->discardForecast\\(\\);','',s)
+assert count==1, ('Expected exactly one original training block',count)
+s=s.replace('flow.neural->discardForecast();','')""")
+old="s=s.replace('}else{if(!ready)++unavailableTotal;else ++horizonTotal;}','}')"
+assert s.count(old)==1
+s=s.replace(old, """s=re.sub(r'}\\s*else\\s*\\{\\s*if\\(!ready\\)\\+\\+unavailableTotal;else \\+\\+horizonTotal;\\s*(?://[^\\n]*\\n\\s*)?}', '}', s)""")
+p.write_text(s,newline='\n')
+print('Frozen scheduler multiline source compatibility patch applied')
