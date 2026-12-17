@@ -1,4 +1,4 @@
-name: FG V1 Async Clean 1x1
+name: FG V1 Async R3 Restored Protection
 on:
   push:
     branches: [fg-v1-async-1x1-model-only]
@@ -98,6 +98,12 @@ jobs:
           if (!(Test-Path "$bin/nvrtc64_120_0.dll") -or !(Test-Path "$bin/nvrtc-builtins64_129.dll")) { throw 'NVRTC components missing' }
           $bin >> $env:GITHUB_PATH
           "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+      - name: Verify actual R3 protection reconstruction on CPU
+        working-directory: FG/Source
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /std:c++20 test_recovered_protection.cpp /Fe:test_recovered_protection.exe || exit /b 1
+          test_recovered_protection.exe || exit /b 1
       - name: Compile Windows executable and SM120 CUDA kernels
         working-directory: FG/Source
         shell: cmd
@@ -115,7 +121,7 @@ jobs:
           'Compiled on Windows CI. Frozen 1x1 R3 only; no Round1005 training or validation file; original pipeline source invariants verified. No live GPU or gameplay validation.' | Out-File out/BUILD-STATUS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Async-Clean-1x1-Windows-x64
+          name: FG-V1-Async-R3-Restored-Protection-Windows-x64
           path: out/
           if-no-files-found: error
 
