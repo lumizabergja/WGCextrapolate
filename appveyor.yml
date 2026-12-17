@@ -25,7 +25,15 @@ build_script:
         try {
           $arguments = ($nativeArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
           Write-Host "START: $exe $arguments"
-          $process = Start-Process -FilePath $exe -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Get-Command $exe -CommandType Application | Select-Object -First 1).Source
+          $psi.Arguments = $arguments
+          $psi.UseShellExecute = $false
+          $psi.WorkingDirectory = (Get-Location).ProviderPath
+          $process = New-Object System.Diagnostics.Process
+          $process.StartInfo = $psi
+          if (!$process.Start()) { throw "Could not start $exe" }
+          $null = $process.Handle
           $clock = [Diagnostics.Stopwatch]::StartNew()
           $outCount = 0; $errCount = 0
           do {
@@ -40,10 +48,12 @@ build_script:
               throw "$exe exceeded 600-second timeout"
             }
           } until ($done)
+          $process.WaitForExit()
           $global:LASTEXITCODE = $process.ExitCode
           if ($process.ExitCode -ne 0) { throw "$exe exited with code $($process.ExitCode)" }
           Write-Host "DONE: $exe"
         } finally {
+          if ($process) { $process.Dispose() }
           Remove-Item -LiteralPath $out,$err -Force -ErrorAction SilentlyContinue
         }
       }
