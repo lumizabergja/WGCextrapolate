@@ -47,8 +47,8 @@ struct Neural{
   if(++seen<2){valid=1;return;}
   if(seen==2){
    // Bootstrap history from the preceding real frame; never read uninitialized data.
-   check(cuMemcpyDtoDAsync(frame[0],frame[1],size_t(W)*H*4,stream));
-   check(cuMemcpyDtoDAsync(low[0],low[1],n*3*sizeof(float),stream));
+   void* bootCopy[]={&frame[1],&W,&frame[0],&W,&H};launch(copy,W*H,bootCopy,stream);
+   void* bootDown[]={&frame[0],&low[0],&W,&H};launch(down,n,bootDown,stream);
   }
   seen=3;model(0,true,stream);
   void* m[]={&frame[2],&low[2],&z,&mask,&W,&H};launch(maskFn,W*H,m,stream);
