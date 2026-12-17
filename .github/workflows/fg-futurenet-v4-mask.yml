@@ -1,8 +1,8 @@
-name: FG V1 Async FutureNet V4 Cached
+name: FG V1 Async FutureNet V4 CUDA FP32
 on:
   workflow_dispatch:
   push:
-    branches: [fg-v1-async-futurenet-v4-cached]
+    branches: [fg-v1-async-futurenet-v4-cuda-fp32]
     paths: ['futurenet-v4/**', '.github/workflows/fg-futurenet-v4-mask.yml']
 permissions:
   contents: read
@@ -65,9 +65,9 @@ jobs:
           Copy-Item unified-build/FG/Notices out/Notices -Recurse
           Copy-Item futurenet-v4/README.txt out/
           Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
-          'Experimental native SM120 FP16 model. Requires separate FutureNetV4.bin beside FG.exe. CPU synthetic mask results only; no GPU speed or gameplay verification.' | Out-File out/START-HERE.txt
+          'Experimental native SM120 CUDA FP32 model (no Tensor Core inference). Requires separate FutureNetV4.bin beside FG.exe. CPU synthetic mask results only; no GPU speed or gameplay verification.' | Out-File out/START-HERE.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: FG-V1-Async-FutureNet-V4-Cached-Windows-x64
+          name: FG-V1-Async-FutureNet-V4-CUDA-FP32-Windows-x64
           path: out/
           if-no-files-found: error

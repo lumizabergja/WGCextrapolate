@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <vector>
 #include <cstring>
+#include <algorithm>
 // FutureNet V4 uses external, versioned weights. Keep native capture,
 // direct stream, asynchronous scheduler and presenter exactly as in V1.
 struct Neural{
@@ -23,13 +24,20 @@ struct Neural{
   char magic[8]{};unsigned count[2]{};std::vector<float> data(42688+41104);
   bool ok=fread(magic,1,8,f)==8&&memcmp(magic,"FNV4FP32",8)==0&&fread(count,4,2,f)==2&&count[0]==42688&&count[1]==41104&&fread(data.data(),4,data.size(),f)==data.size()&&fgetc(f)==EOF;fclose(f);
   if(!ok)throw std::runtime_error("Invalid FutureNetV4.bin");
+  // Preserve the original weight file and transpose only the convolution
+  // coefficients in memory for coalesced FP32 CUDA reads. Biases unchanged.
+  auto transpose=[&](int off,int ci,int co,int side){
+   int K=ci*side*side;std::vector<float> tmp(size_t(K)*co);
+   for(int c=0;c<co;c++)for(int k=0;k<K;k++)tmp[size_t(k)*co+c]=data[off+size_t(c)*K+k];
+   std::copy(tmp.begin(),tmp.end(),data.begin()+off);
+  };
+  for(int o:{0,42688}){transpose(o,16,32,5);transpose(o+12832,32,32,3);transpose(o+22080,32,32,3);transpose(o+31328,32,32,3);transpose(o+40576,32,o?16:64,1);}
   alloc(weights,data.size()*sizeof(float));check(cuMemcpyHtoD(weights,data.data(),data.size()*sizeof(float)));
   for(auto& p:frame)alloc(p,size_t(W)*H*4);for(auto& p:low)alloc(p,n*3*sizeof(float));
   alloc(feat,n*16*sizeof(float));alloc(a,n*8*sizeof(float));alloc(b,n*8*sizeof(float));alloc(z,n*16*sizeof(float));alloc(mask,size_t(W)*H);alloc(coeff,n*8*sizeof(float));alloc(keep,size_t(W)*H);
  }
  void layer(CUdeviceptr in,CUdeviceptr out,int iw,int ih,int ow,int oh,int ci,int co,int side,int step,int dilation,int wo,int bo,int act,CUstream s){
-  void* args[]={&in,&out,&weights,&iw,&ih,&ow,&oh,&ci,&co,&side,&step,&dilation,&wo,&bo,&act};int tiles=((ow*oh+15)/16)*((co+7)/8);
-  check(cuLaunchKernel(conv,(tiles+3)/4,1,1,128,1,1,0,s,args,nullptr));
+  void* args[]={&in,&out,&weights,&iw,&ih,&ow,&oh,&ci,&co,&side,&step,&dilation,&wo,&bo,&act};check(cuLaunchKernel(conv,(ow*oh+3)/4,1,1,128,1,1,0,s,args,nullptr));
  }
  void model(float t,bool gun,CUstream s){
   void* f[]={&low[0],&low[1],&low[2],&feat,&t};launch(features,n,f,s);

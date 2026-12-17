@@ -1,19 +1,9 @@
 
-// FutureNet V4 experiment. OIHW weight layout, FP16 Tensor Core operands,
-// FP32 accumulation. 96x64 latent features; native BGRA output and exact mask.
+// FutureNet V4 CUDA cores only. FP32 operands and accumulation.
+// Weights transposed on host from OIHW to K-major, output channels contiguous. 96x64 latent features; native BGRA output and exact mask.
 constexpr int FW=96,FH=64,FN=FW*FH;
 __device__ int fc(int x,int n){return max(0,min(n-1,x));}
 __device__ float clip1(float x){return fminf(1.f,fmaxf(0.f,x));}
-__device__ unsigned fp16pair(float a,float b){
- unsigned short l,h;
- asm("cvt.rn.f16.f32 %0, %1;":"=h"(l):"f"(a));
- asm("cvt.rn.f16.f32 %0, %1;":"=h"(h):"f"(b));
- return unsigned(l)|(unsigned(h)<<16);
-}
-__device__ void fmma(float* d,const unsigned* a,const unsigned* b){
- asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
- :"+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]):"r"(a[0]),"r"(a[1]),"r"(a[2]),"r"(a[3]),"r"(b[0]),"r"(b[1]));
-}
 __device__ float frgb(uchar4 p,int k){return (k==0?p.z:k==1?p.y:p.x)*(1.f/255.f);}
 __device__ bool feq(uchar4 a,uchar4 b){return a.x==b.x&&a.y==b.y&&a.z==b.z;}
 extern "C" __global__ void fnCopy(const uchar4* src,int stride,uchar4* dst,int w,int h){int i=ni();if(i<w*h)dst[i]=src[i/w*stride+i%w];}
@@ -30,22 +20,34 @@ extern "C" __global__ void fnFeatures(const float* a,const float* b,const float*
  q[9]=t;q[10]=2.f*(i%FW)/(FW-1)-1.f;q[11]=2.f*(i/FW)/(FH-1)-1.f;
  for(int k=12;k<16;k++)q[k]=0.f;
 }
-__device__ float fweight(const float* w,int off,int c,int co,int k,int K){return c<co&&k<K?w[off+c*K+k]:0.f;}
+// Each lane computes one output channel. Shared input tile broadcasts the
+// same RGB/feature samples to all output channels for a spatial position.
+// Only ordinary FP32 CUDA fmaf operations; no MMA or half conversions.
 extern "C" __global__ void fnConv(const float* in,float* out,const float* weights,int iw,int ih,int ow,int oh,int ci,int co,int side,int stride,int dilation,int wo,int bo,int activation){
- int lane=threadIdx.x&31,group=lane>>2,t=lane&3,warp=threadIdx.x>>5;
- int tile=blockIdx.x*4+warp,ct=(co+7)/8,pixel=(tile/ct)*16,col=(tile%ct)*8;
- if(pixel>=ow*oh)return;int K=ci*side*side;float d[4]={0,0,0,0};
- for(int k=0;k<K;k+=16){
-  int j=k+t*2,c=col+group;unsigned a[4],b[2];
-  a[0]=fp16pair(uvInput(in,pixel+group,j,iw,ih,ow,oh,ci,side,stride,dilation),uvInput(in,pixel+group,j+1,iw,ih,ow,oh,ci,side,stride,dilation));
-  a[1]=fp16pair(uvInput(in,pixel+group+8,j,iw,ih,ow,oh,ci,side,stride,dilation),uvInput(in,pixel+group+8,j+1,iw,ih,ow,oh,ci,side,stride,dilation));
-  a[2]=fp16pair(uvInput(in,pixel+group,j+8,iw,ih,ow,oh,ci,side,stride,dilation),uvInput(in,pixel+group,j+9,iw,ih,ow,oh,ci,side,stride,dilation));
-  a[3]=fp16pair(uvInput(in,pixel+group+8,j+8,iw,ih,ow,oh,ci,side,stride,dilation),uvInput(in,pixel+group+8,j+9,iw,ih,ow,oh,ci,side,stride,dilation));
-  b[0]=fp16pair(fweight(weights,wo,c,co,j,K),fweight(weights,wo,c,co,j+1,K));
-  b[1]=fp16pair(fweight(weights,wo,c,co,j+8,K),fweight(weights,wo,c,co,j+9,K));
-  fmma(d,a,b);
+ constexpr int P=4,T=32;
+ __shared__ float tile[P][T];
+ int lane=threadIdx.x&31,p=threadIdx.x>>5;
+ int pixel=blockIdx.x*P+p, ox=pixel%ow,oy=pixel/ow;
+ int K=ci*side*side;
+ float sum0=lane<co?weights[bo+lane]:0.f;
+ float sum1=lane+32<co?weights[bo+lane+32]:0.f;
+ for(int base=0;base<K;base+=T){
+  int k=base+lane, c=k/(side*side),a=(k/side)%side,b=k%side;
+  int x=ox*stride+(b-side/2)*dilation,y=oy*stride+(a-side/2)*dilation;
+  tile[p][lane]=(pixel<ow*oh&&k<K&&x>=0&&x<iw&&y>=0&&y<ih)?in[(y*iw+x)*ci+c]:0.f;
+  __syncwarp();
+  int count=min(T,K-base);
+  for(int j=0;j<count;j++){
+   float v=tile[p][j];
+   if(lane<co)sum0=fmaf(v,weights[wo+(base+j)*co+lane],sum0);
+   if(lane+32<co)sum1=fmaf(v,weights[wo+(base+j)*co+lane+32],sum1);
+  }
+  __syncwarp();
  }
- for(int j=0;j<4;j++){int r=pixel+group+(j/2)*8,c=col+t*2+j%2;if(r<ow*oh&&c<co){float v=d[j]+weights[bo+c];out[r*co+c]=activation?v/(1.f+expf(-v)):v;}}
+ if(pixel<ow*oh){
+  if(lane<co)out[pixel*co+lane]=activation?sum0/(1.f+expf(-sum0)):sum0;
+  if(lane+32<co)out[pixel*co+lane+32]=activation?sum1/(1.f+expf(-sum1)):sum1;
+ }
 }
 __device__ float fshuffle(const float* z,int channels,int x,int y,int k){
  x=fc(x,FW);y=fc(y,FH);return z[((y/2)*(FW/2)+x/2)*channels+k*4+(y&1)*2+(x&1)];
