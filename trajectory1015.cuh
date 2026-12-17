@@ -104,5 +104,37 @@ RK void r15Native(const uchar4* color,int stride,uchar4* dst,int pitch,int W,int
  int rgb[3];for(int k=0;k<3;k++){float original=(k==0?p.z:k==1?p.y:p.x)/255.f;rgb[k]=int(nf(npx(color,stride,W,H,sx,sy,k)*(1-keep)+original*keep,0,1)*255+.5f);}
  dst[y*pitch+x]=make_uchar4(rgb[2],rgb[1],rgb[0],255);
 }
+
+// A sparse shadow evaluation uses the previous anchor's immutable coefficient
+// field and the subsequently captured actual frame, never the current fit.
+RDEV void r15Inverse(const float* coeff,int w,int h,float x,float y,float t,float v,float a,float& qx,float& qy){
+ qx=x;qy=y;
+ for(int k=0;k<5;k++){
+  float dx=ns(coeff,4,w,h,qx,qy,0)*v*t+ns(coeff,4,w,h,qx,qy,2)*a*t*(1+t);
+  float dy=ns(coeff,4,w,h,qx,qy,1)*v*t+ns(coeff,4,w,h,qx,qy,3)*a*t*(1+t);
+  qx=.15f*qx+.85f*(x+dx);qy=.15f*qy+.85f*(y+dy);
+ }
+}
+RK void r15PlaceLearned(const float* coeff,float* disp,int w,int h,float t,float v,float a){
+ int i=ni();if(i>=w*h)return;float x=i%w,y=i/w,qx,qy;
+ r15Inverse(coeff,w,h,x,y,t,v,a,qx,qy);
+ disp[2*i]=qx-x;disp[2*i+1]=qy-y;
+}
+RK void r15Evaluate(const float* coeff,const float* anchor,const float* truth,int w,int h,float t,float iv,float ia,float cv,float ca,unsigned seed,float* result){
+ int i=ni();if(i>=256)return;
+ // Deterministic rotating spatial stratification, including edge and quiet pixels.
+ unsigned hash=(seed+1)*2654435761u+unsigned(i)*2246822519u;hash^=hash>>16;hash*=3266489917u;hash^=hash>>13;
+ int x=(int(i%16)*w+int(hash%unsigned(w)))/16,y=(int(i/16)*h+int((hash>>16)%unsigned(h)))/16;
+ float target=truth[y*w+x],target2=ns(truth,1,w,h,x+1,y,0);
+ float v[3]={1,iv,cv},a[3]={1,ia,ca};float* o=result+i*7;
+ for(int k=0;k<3;k++){
+  float qx,qy,rx,ry;r15Inverse(coeff,w,h,x,y,t,v[k],a[k],qx,qy);
+  r15Inverse(coeff,w,h,x+1,y,t,v[k],a[k],rx,ry);
+  float p=ns(anchor,1,w,h,qx,qy,0),p2=ns(anchor,1,w,h,rx,ry,0);
+  o[k]=fabsf(p-target);o[k+3]=fabsf((p2-p)-(target2-target));
+ }
+ o[6]=fabsf(anchor[y*w+x]-target);
+}
+
 #undef RK
 #undef RDEV
