@@ -1,0 +1,46 @@
+name: Round 1016 neural motion fusion
+on:
+  push:
+    branches: [fg-round1012-validated-motion]
+    paths: ['fusion_1016.py', 'train_motion_1016.py', '.github/workflows/round1016-fusion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        with:
+          path: video-cache
+          key: budgetcuts-15827442-120fps-two-mp4-v1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            video-cache/Freedoom.webm
+            video-cache/0AD.webm
+          key: gameplay-freedoom-0ad-60fps-v1
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'opencv-python-headless==4.13.0.92' 'numpy<3'
+      - name: End-to-end preflight
+        run: python -u train_motion_1016.py --smoke
+      - name: Train and benchmark held-out 1080p gameplay
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 3
+        run: python -u train_motion_1016.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Round1016-Fusion-Results
+          path: motion-results/
+          if-no-files-found: warn
