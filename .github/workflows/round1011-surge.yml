@@ -1,0 +1,33 @@
+name: Round 1011 Surge Target
+on:
+  push:
+    branches: [fg-round1011-surge-target]
+    paths: ['train_motion_1011.py', '.github/workflows/round1011-surge.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg g++
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install opencv-python-headless numpy
+      - name: Train cached motion trajectory model
+        env:
+          OMP_NUM_THREADS: 3
+          OPENBLAS_NUM_THREADS: 2
+        run: python -u train_motion_1011.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Round1011-Surge-Target-Results
+          path: motion-results/
+          if-no-files-found: error
