@@ -1,0 +1,50 @@
+name: Round 1018 FG Mobile neural flow
+on:
+  push:
+    branches: [fg-round1012-validated-motion]
+    paths: ['fg_mobile_1018.py', 'train_fg_mobile_1018.py', '.github/workflows/round1018-mobile.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/cache@v4
+        with:
+          path: video-cache
+          key: budgetcuts-15827442-120fps-two-mp4-v1
+      - uses: actions/cache@v4
+        with:
+          path: |
+            video-cache/Freedoom.webm
+            video-cache/0AD.webm
+          key: gameplay-freedoom-0ad-60fps-v1
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/torch/hub/checkpoints
+          key: raft-small-torchvision-0.25.0-v1
+      - name: Install verified paired dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          python -m pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install 'opencv-python-headless==4.13.0.92' 'numpy<3'
+      - name: Smoke test before teacher labeling
+        run: python -u train_fg_mobile_1018.py --smoke
+      - name: Train independent neural motion model and benchmark
+        env:
+          OPENBLAS_NUM_THREADS: 1
+          OMP_NUM_THREADS: 3
+        run: python -u train_fg_mobile_1018.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Round1018-FG-Mobile-Results
+          path: motion-results/
+          if-no-files-found: warn
