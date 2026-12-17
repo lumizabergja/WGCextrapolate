@@ -28,25 +28,106 @@ p=root/'display.h';s=p.read_text()
 # Preserve original DXGI tearing capability check, swap-chain flags and immediate present.
 assert 'swap->Present(0,flags)' in s
 assert 'DXGI_PRESENT_ALLOW_TEARING' in s
-p=root/'neural_loop.h';s=p.read_text()
-# Capture priority only when analysis owns no unfinished model buffers.
-s=edit(s,'    auto admit=[&](double deadline){','    bool preempted=false;\n    auto freshReal=[&](){return pump.mailbox.pending()&&(!have||(readyAnalysis()&&readyEndpoint()));};\n    auto admit=[&](double deadline,bool real){')
-s=edit(s,'        waitUntil(std::max(deadline,lastSubmit+.00240));','''        // Real images may enter the next available presentation slot immediately.
-        // A generated image waits for its nominal slot, but yields to fresh capture.
-        if(!real)while(running()&&secondsNow()<std::max(deadline,lastSubmit+.00240)){
-            if(freshReal()){preempted=true;return false;}
-            timer.idle(std::max(deadline,lastSubmit+.00240),pump.wake.value);
-        }''')
-s=edit(s,'        while(running()&&!clock.expired(secondsNow())){','        while(running()&&!clock.expired(secondsNow())){\n            if(!real&&freshReal()){preempted=true;return false;}\n')
-s=edit(s,'auto submit=[&](Surface& picture,double deadline,double& submitted){','auto submit=[&](Surface& picture,double deadline,double& submitted,bool real){')
-s=edit(s,'if(!admit(deadline))','if(!admit(deadline,real))')
-s=edit(s,'waitUntil(deadline-budget.issueLead());','while(running()&&!freshReal()&&secondsNow()<deadline-budget.issueLead())timer.idle(deadline-budget.issueLead(),pump.wake.value);')
-s,n=re.subn(r'collect\(0\);collect\(1\);\s*bool ok=false;', 'collect(0);collect(1);bool ok=false;preempted=false;', s);assert n==1
-s=edit(s,'submit(*src,deadline,submitted)','submit(*src,deadline,submitted,true)')
-s=edit(s,'submit(dst,deadline,submitted)','submit(dst,deadline,submitted,false)')
-s=edit(s,'        double now=secondsNow();int skipped=clock.advance(now);','        // No slot consumed: reconsider the newly arrived real image.\n        if(preempted&&!clock.expired(secondsNow()))continue;\n        double now=secondsNow();int skipped=clock.advance(now);')
-assert 'flow.neural->renderScaled(' in s and 'cuEventRecord(anchorReady,flow.direct)' in s
-assert 'matchForecast' not in s and 'enableLearning' not in s
+# A numeric cap editor; 0 disables the limiter, not frame generation.
+p=root/'controls.inl';s=p.read_text()
+s=edit(s,'    rate1000=320000;\n','')
+s=edit(s,'void resolve(bool force=false){','''void readCap(){
+    wchar_t value[12]{};
+    int n=GetWindowTextW(capEdit,value,12);
+    if(n<=0)return;
+    int cap=0;
+    for(int i=0;i<n;i++){if(value[i]<L'0'||value[i]>L'9')return;cap=10*cap+int(value[i]-L'0');if(cap>2000)return;}
+    rate1000=cap*1000;
+    if(session.data)session.data->hz1000=rate1000;
+    InvalidateRect(ui,nullptr,FALSE);
+}
+void resolve(bool force=false){''')
+s=edit(s,'        if(!picker||!refresh||!start||!stop)return -1;','''        capEdit=CreateWindowExW(WS_EX_CLIENTEDGE,L"EDIT",L"320",WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_NUMBER|ES_CENTER|ES_AUTOHSCROLL,0,0,1,1,w,(HMENU)(INT_PTR)115,GetModuleHandleW(nullptr),nullptr);
+        if(!picker||!refresh||!start||!stop||!capEdit)return -1;
+        SendMessageW(capEdit,EM_SETLIMITTEXT,4,0);''')
+s=edit(s,'    case WM_COMMAND:\n','''    case WM_COMMAND:
+        if(LOWORD(a)==115&&HIWORD(a)==EN_CHANGE){readCap();return 0;}
+        if(LOWORD(a)==115&&HIWORD(a)==EN_KILLFOCUS){
+            SetWindowTextW(capEdit,std::to_wstring(rate1000/1000).c_str());return 0;
+        }
+''')
 p.write_text(s,encoding='utf8',newline='\n')
-p=Path('FG/START-HERE.txt');s=p.read_text();p.write_text(s+'\nVSync off: DXGI tearing allowed when supported, one outstanding present, newest real image prioritized before generated submission. The trained model is always on; no live learning. 320 actual refreshes require a 320 Hz display and sufficient GPU throughput.\n',encoding='utf8')
-print('Low-latency and capture UI source checks PASS')
+p=root/'ui.h';s=p.read_text()
+s=edit(s,'HWND ui{},picker{},refresh{},start{},stop{};','HWND ui{},picker{},refresh{},start{},stop{},capEdit{};')
+s=edit(s,'swprintf(rate,72,L"%ls   %d Hz",L"Target",int(rate1000/1000.+.5));','if(rate1000==0)swprintf(rate,72,L"Uncapped");else swprintf(rate,72,L"Cap   %d FPS",rate1000/1000);')
+s=edit(s,'write(dc,L"Frozen model  |  Tearing allowed  |  Latest frame first",26,160,460,30,Note,muted);','write(dc,L"Output cap (FPS)  |  0 = off",26,160,330,30,Body,ink);')
+s=edit(s,'    move(picker,25,109,341,44);move(refresh,376,109,111,44);','    move(picker,25,109,341,44);move(refresh,376,109,111,44);\n    move(capEdit,376,160,111,30);SendMessageW(capEdit,WM_SETFONT,(WPARAM)faces[Body],TRUE);')
+p.write_text(s,encoding='utf8',newline='\n')
+# The cap is the only time-based admission delay. No phase-lock, minimum
+# hard-coded 2.4 ms spacing, or generated-only hold. DXGI still gates queue depth.
+p=root/'output_cap.h'
+p.write_text('''#pragma once
+#include <algorithm>
+inline double outputInterval(int milliFps){
+    return milliFps>0?1000./std::clamp(milliFps,1000,2000000):0.;
+}
+inline double outputEligible(double lastSubmit,int milliFps){
+    return lastSubmit>0?lastSubmit+outputInterval(milliFps):0.;
+}
+''',encoding='utf8',newline='\n')
+p=root/'neural_loop.h';s=p.read_text()
+s=edit(s,'#include "neural_clock.h"','#include "neural_clock.h"\n#include "output_cap.h"')
+s=edit(s,'NeuralClock clock;NeuralBudget budget;','NeuralBudget budget;')
+s=edit(s,'clock.reset(focusAfter);','')
+a=s.index('    auto admit=[&](double deadline){')
+b=s.index('    SetThreadPriority(',a)
+s=s[:a]+'''    auto eligible=[&](){return outputEligible(lastSubmit,state.hz1000.load());};
+    auto freshReal=[&](){return pump.mailbox.pending()&&(!have||(readyAnalysis()&&readyEndpoint()));};
+    bool preempted=false;
+    auto admit=[&](bool real){
+        // Both frame types share the same cap and immediate DXGI admission.
+        // A newly captured anchor invalidates an unsubmitted older forecast.
+        const double began=secondsNow();
+        while(running()){
+            if(!real&&freshReal()){preempted=true;return false;}
+            const double now=secondsNow(),due=eligible();
+            if(now>=due){
+                DWORD rc=WaitForSingleObject(display.available.value,0);
+                if(rc==WAIT_OBJECT_0)return true;
+                if(rc!=WAIT_TIMEOUT)throw std::runtime_error("DXGI frame wait failed");
+                if(now>std::max(began,due)+.00250){++admissionTimeout;return false;}
+            }
+            timer.idle(now+.00007,pump.wake.value);
+        }
+        ++focusInterrupted;return false;
+    };
+    auto submit=[&](Surface& picture,double& submitted,bool real){
+        if(!admit(real))return false;
+        double begin=secondsNow();bool ok=display.present(picture,submitted);
+        presentTimes.add(secondsNow()-begin);if(!ok)++presentRejected;return ok;
+    };
+'''+s[b:]
+a=s.index('        if(!have)clock.reset(')
+b=s.index('        if(pump.mailbox.pending()',a)
+s=s[:a]+'''        // Re-evaluate the live cap while waiting; issue generation early
+        // enough for its GPU cost, never reserve an artificial output slot.
+        while(running()){
+            double now=secondsNow(),due=eligible();
+            double lead=freshReal()?0.:budget.issueLead();
+            if(now>=due-lead)break;
+            timer.idle(std::min(due-lead,now+.001),pump.wake.value);
+        }
+        if(!running())continue;
+        const double deadline=std::max(secondsNow(),eligible());
+        collect(0);collect(1);bool ok=false;preempted=false;
+'''+s[b:]
+s=edit(s,'submit(*src,deadline,submitted)','submit(*src,submitted,true)')
+s=edit(s,'submit(dst,deadline,submitted)','submit(dst,submitted,false)')
+s=edit(s,'float amount=float(std::max(0.,(deadline-shownAt)/frameGap));','float amount=float(std::max(.000001,(std::max(deadline,secondsNow()+budget.issueLead())-shownAt)/frameGap));')
+a=s.index('        double now=secondsNow();int skipped=clock.advance(now);')
+b=s.index('\n    }',a)
+s=s[:a]+'''        double now=secondsNow();
+        if(!ok&&!preempted){++stats.data.cancelled;++missedTotal;budget.pressure(now);timer.idle(now+.00007,pump.wake.value);}
+        else if(ok)budget.delivered();
+        state.heartbeat=GetTickCount64();stats.update(state,now,pump.mailbox.replaced.load());'''+s[b:]
+assert 'clock.' not in s and 'flow.neural->renderScaled(' in s and 'cuEventRecord(anchorReady,flow.direct)' in s
+assert 'matchForecast' not in s and 'enableLearning' not in s
+s=s.replace('Global1x1-R3-frozen320.log.txt','Global1x1-R3-dynamic-cap.log.txt')
+p.write_text(s,encoding='utf8',newline='\n')
+p=Path('FG/START-HERE.txt');s=p.read_text();p.write_text(s+'\nOutput cap: default 320 FPS; enter 0 to turn off the limiter, or 1-2000 FPS. Applies immediately during gameplay. VSync off, DXGI tearing allowed when supported. Both real and generated frames submitted as soon as cap and DXGI permit; no training or model toggle. Actual FPS depends on hardware.\n',encoding='utf8')
+print('Dynamic cap and immediate presentation source checks PASS')
