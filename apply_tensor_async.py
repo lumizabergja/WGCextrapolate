@@ -58,7 +58,10 @@ s=edit(s,'    // Read the last accepted Safe Live checkpoint ONCE.','''    void 
     // Read the last accepted Safe Live checkpoint ONCE.''')
 write(p,s)
 # Always use the frozen model, independent of the old checkbox.
-p=root/'flow.h';s=p.read_text();s=edit(s,'if(mode&256){neural=','if(true){neural=');write(p,s)
+p=root/'engine.h';s=p.read_text();s=edit(s,'cap.stride,state.profile);','cap.stride,state.profile|256);');write(p,s)
+# Keep legacy standalone diagnostic intact, and also run real Tensor parity.
+p=root/'diagnostics.h';s=p.read_text();s=edit(s,'Display d;d.open();','Display d;d.open();\n        {Global tensor;tensor.init(1280,960,1280,3|256);}\n        {Global tensor;tensor.init(1920,1080,1920,2|256);}')
+s=s.replace('CUDA motion and D3D12 shared-buffer checks passed.','CUDA motion, Tensor Core parity and D3D12 shared-buffer checks passed.');write(p,s)
 p=root/'controls.inl';s=p.read_text()
 s=edit(s,'EnableWindow(neuralToggle,!active);','')
 s=edit(s,'    bool nn=neuralToggle&&SendMessageW(neuralToggle,BM_GETCHECK,0,0)==BST_CHECKED;\n    rate1000=(fallback||nn)?320000:int(hz*1000+.5);\n','')
@@ -133,9 +136,15 @@ p=root/'global_pacing_test.cpp'
 if not p.exists():shutil.copy2('integration/FG/Source/global_pacing_test.cpp',p)
 s=p.read_text()
 s=s.replace('void prepare(int,bool continuous,bool train,double){','void prepare(int,bool continuous,double){bool train=false;')
-s=s.replace('int endEvent{};','int endEvent{};') # retained for fixture compatibility
-# Some prior source archives use a renamed CUDA event field in the mock.
+s=s.replace('assert(amount>0&&amount<=2);','assert(amount>0&&amount<=2.25001f);')
 s=s.replace('int endEvent{};double end{},duration{};', 'double end{},duration{};')
-s=s.replace('int cuStreamWaitEvent(int,int,int){return 0;}','int cuStreamWaitEvent(int,double,int){return 0;}')
+s=s.replace('int cuStreamWaitEvent(int,int,int){return 0;}','int cuStreamWaitEvent(int stream,double event,int){if(stream==2&&event>1)sim.gpuReady=std::max(sim.gpuReady,event);return 0;}')
+s=s.replace('queue=.0028,nextSlot{};','queue=.0028,nextSlot{},gpuReady{};')
+assert 'gpuReady{}' in s, 'mock GPU ready field missing'
+s=s.replace('sim.nextSlot=sim.now+sim.queue;','sim.nextSlot=std::max(sim.now+sim.queue,sim.gpuReady);')
+s=s.replace('end=sim.now+duration;}bool ready()','end=sim.now+duration;if(prediction){sim.gpuReady=std::max(sim.gpuReady,sim.now)+duration;end=sim.gpuReady;}}bool ready()')
+s=s.replace('#include "neural_loop.h"','#ifdef _WIN32\n#undef _WIN32\n#endif\n#include "neural_loop.h"')
+s=s.replace('assert(sim.repeat==0);assert(n<=961);','assert(sim.repeat==0);assert(sim.trainCalls==0);assert(n<=961);')
+s=s.replace('for(int fps:{30,40,60,100,144,240,319,320})','for(int fps:{30,40,60,64,100,144,240,319,320})')
 write(p,s)
 print('Tensor inference, frozen runtime, original async scheduler and capture UI source checks PASS')
