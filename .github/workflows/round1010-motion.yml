@@ -1,0 +1,33 @@
+name: Round 1010 120 FPS Motion Training
+on:
+  push:
+    branches: [fg-round1010-motion-120fps]
+    paths: ['train_motion_1010.py', '.github/workflows/round1010-motion.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU training and video tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg g++
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install opencv-python-headless numpy
+      - name: Train motion prediction with real 120 FPS targets
+        env:
+          OMP_NUM_THREADS: 3
+          OPENBLAS_NUM_THREADS: 2
+        run: python -u train_motion_1010.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Round1010-Motion-Results
+          path: motion-results/
+          if-no-files-found: error
