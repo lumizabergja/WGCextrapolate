@@ -1,0 +1,85 @@
+name: FG V1 Global 1x1 R3 Tear-free 320
+on:
+  push:
+    branches: [fg-v1-global1x1-r3-tearfree320]
+    paths: ['apply_tearfree320.py', '.github/workflows/fg-v1-global1x1-r3-tearfree.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Reconstruct exact V1 scheduler and install verified global model
+        shell: pwsh
+        run: |
+          python -c "import pathlib,hashlib,zipfile; p=pathlib.Path('FG-V1-Global1x1-R3-Async320-LiveLearning-Source.zip'); assert hashlib.sha256(p.read_bytes()).hexdigest()=='18207f8b5738118895dd3d351dddf436b519a01176d8b209db6ebfe63db7b4db'; z=zipfile.ZipFile(p); assert z.testzip() is None; z.extractall('integration')"
+          if ($LASTEXITCODE -ne 0) { throw 'Integration archive verification failed' }
+          python apply_frozen_overlay.py
+          if ($LASTEXITCODE -ne 0) { throw 'Frozen overlay verification failed' }
+          python integration/Exact-Branch-Overlay/prepare_exact_branch.py .
+          if ($LASTEXITCODE -ne 0) { throw 'Exact scheduler integration failed' }
+          Copy-Item integration/FG/START-HERE.txt FG/START-HERE.txt -Force
+          Copy-Item integration/Exact-Branch-Overlay/test_kernels.cpp FG/Source/
+          python apply_tearfree320.py
+          if ($LASTEXITCODE -ne 0) { throw 'Tear-free source checks failed' }
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch official CUDA 12.9.1 components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($name in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$name.'windows-x86_64'
+            if (!$info.relative_path) { throw "CUDA component missing: $name" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$name.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$name.zip").Hash -ne $info.sha256) { throw "CUDA download/hash failed: $name" }
+            Expand-Archive "$name.zip" -DestinationPath "$name-extracted" -Force
+            $dir = Get-ChildItem "$name-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $bin = Join-Path $sdk 'bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object { if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force } }
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
+          if (!(Test-Path "$bin/nvrtc64_120_0.dll") -or !(Test-Path "$bin/nvrtc-builtins64_129.dll")) { throw 'NVRTC components missing' }
+          $bin >> $env:GITHUB_PATH
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+      - name: Verify frozen motion and native warp on host
+        working-directory: FG/Source
+        shell: cmd
+        run: |
+          cl /nologo /EHsc /O2 /std:c++20 test_kernels.cpp /Fe:test_kernels.exe || exit /b 1
+          test_kernels.exe || exit /b 1
+      - name: Compile Windows executable and SM120 CUDA kernels
+        working-directory: FG/Source
+        shell: cmd
+        run: call build.cmd --kernels
+      - name: Assemble portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path FG/Source/FG.exe)) { throw 'FG.exe missing' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item FG/Source/FG.exe out/FG.exe
+          Copy-Item FG/START-HERE.txt,FG/Check-GPU.cmd,FG/Round1005-validation.bin out/
+          Copy-Item FG/Notices out/Notices -Recurse
+          Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
+          'Compiled on Windows CI. Global 1x1 Round 3, pure global transform, learned HUD and weapon masks, frozen coefficients, no runtime learning, updated async V1 fixed pacing; tear-free VSync and newest real frame priority. No live GPU performance or gameplay validation.' | Out-File out/BUILD-STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V1-Global1x1-R3-Tearfree320-Windows-x64
+          path: out/
+          if-no-files-found: error
+
