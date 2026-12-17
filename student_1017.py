@@ -33,12 +33,16 @@ class Student(nn.Module):
         self.net=nn.Sequential(nn.Conv2d(16,16,3,padding=1),nn.LeakyReLU(.1),nn.Conv2d(16,16,3,padding=1),nn.LeakyReLU(.1),nn.Conv2d(16,5,1))
         nn.init.zeros_(self.net[-1].weight);nn.init.zeros_(self.net[-1].bias)
     def estimate(self,x,f):
-        z=self.net(x); v=f*(1+.5*torch.tanh(z[:,:1]))+2*torch.tanh(z[:,1:3]);acc=2*torch.tanh(z[:,3:5]);return v,acc
+        z=self.net(x); v=f*(1+.5*torch.tanh(z[:,:1]))+2*torch.tanh(z[:,1:3]);acc=2*torch.tanh(z[:,3:5]);
+        same=((x[:,:3]==x[:,3:6]) & (x[:,:3]==x[:,6:9])).flatten(1).all(1)[:,None,None,None]
+        return torch.where(same,torch.zeros_like(v),v),torch.where(same,torch.zeros_like(acc),acc)
     def displacement(self,est,h):
         v,a=est;return v*h+a*h*h
     def place(self,c,est,h):
         if h==0:return c
-        return warp(c,resize_flow(self.displacement(est,h),c.shape[-2:])).clamp(0,1)
+        d=self.displacement(est,h)
+        p=warp(c,resize_flow(d,c.shape[-2:])).clamp(0,1)
+        return torch.where((d==0).flatten(1).all(1)[:,None,None,None],c,p)
     def forward(self,x,f,c,h=.5):return self.place(c,self.estimate(x,f),h)
 
 def teacher_label(model,transforms,c,t,updates=8):
