@@ -134,3 +134,79 @@ for name in ('capture.h','display.h','engine.h','present_loop.h','neural_clock.h
 for name in ('neural.h','neural.cuh','global_live_host.h','global_live.cuh','global_live_math.h','controls.inl','ui.h','neural_loop.h'):
     assert 'round1005' not in (root/name).read_text().lower(),name
 print('CLEAN R3 PASS: no Round1005 model, replay updates, learning controls or validation checkpoint in runtime.')
+
+# CS2 protection-only fix. Keep the learned R3 detector unchanged and keep
+# its original mask for motion matching; use a conservative separate mask
+# for native reconstruction, so protection cannot starve the motion fit.
+p=root/'global_live.cuh';s=p.read_text()
+s+='''
+// Build one protected reconstruction mask per real capture, not per output.
+extern "C" __global__ void gmProtectCS2(const unsigned char* raw,const float* hud,const float* gun,unsigned char* out){
+ int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=GM_N)return;
+ int x=i%GM_W,y=i/GM_W;
+ // Crosshair: the detector downsample can erase one-pixel crosshair strokes.
+ // Preserve the center at both source and destination via the existing warp.
+ bool keep=abs(2*x+1-GM_W)<=8 && abs(2*y+1-GM_H)<=8;
+ // The trained HUD and weapon priors cover customary screen-space positions.
+ // Retain the high-probability core even when color/motion features disagree.
+ keep=keep||hud[i]>=.25f||gun[i]>=.20f;
+ // One detector-cell guard band prevents bilinear edge contamination.
+ for(int dy=-1;dy<=1&&!keep;dy++)for(int dx=-1;dx<=1&&!keep;dx++){
+   int j=gmBound(y+dy,GM_H)*GM_W+gmBound(x+dx,GM_W);
+   keep=raw[j]!=0;
+ }
+ out[i]=keep?255:0;
+}
+'''
+p.write_text(s,encoding='utf8',newline='\n')
+p=root/'global_live_host.h';s=p.read_text()
+def exact(old,new):
+ global s
+ assert s.count(old)==1,(old,s.count(old))
+ s=s.replace(old,new)
+exact('transform{},warp{};','transform{},warp{},protectCS2{};')
+exact('bank{},mat{};','bank{},mat{},protectedMask{};')
+exact('get(warp,"gmWarp");','get(warp,"gmWarp");get(protectCS2,"gmProtectCS2");')
+exact('for(auto& p:masks)alloc(p,n);','for(auto& p:masks)alloc(p,n);if(game==3)alloc(protectedMask,n);')
+exact('launch(detect,(n+63)/64,128,q,stream);','launch(detect,(n+63)/64,128,q,stream);\n        if(game==3){void* protectionArgs[]={&masks[1],&hp,&gp,&protectedMask};launch(protectCS2,(n+127)/128,128,protectionArgs,stream);}')
+exact('void* b[]={&color,&stride,&dest,&pitch,&W,&H,&mat,&masks[1]};','CUdeviceptr chosenMask=game==3?protectedMask:masks[1];\n        void* b[]={&color,&stride,&dest,&pitch,&W,&H,&mat,&chosenMask};')
+exact('gp,gc,bank,mat})','gp,gc,bank,mat,protectedMask})')
+# Log profile and actual coverage once, after the session; no per-frame
+# host readbacks or changes to the original scheduler.
+exact('~Neural(){if(stream)cuStreamSynchronize(stream);','''~Neural(){if(stream)cuStreamSynchronize(stream);
+        if(protectedMask&&seen){
+            unsigned char coverage[n];if(cuMemcpyDtoH(coverage,protectedMask,n)==CUDA_SUCCESS){
+                unsigned count=0;for(auto v:coverage)count+=v!=0;
+                wchar_t dir[32768]{};DWORD len=GetEnvironmentVariableW(L"LOCALAPPDATA",dir,DWORD(sizeof(dir)/sizeof(*dir)));
+                if(len&&len<sizeof(dir)/sizeof(*dir)){std::wstring folder=std::wstring(dir)+L"\\\\FG-Neural";CreateDirectoryW(folder.c_str(),nullptr);
+                    if(FILE* f=_wfopen((folder+L"\\\\CS2-Protection.log.txt").c_str(),L"w")){fprintf(f,"CS2 profile: %d\\nCapture: %d x %d\\nProtected cells: %u / %d\\nCenter protected: %s\\n",game,W,H,count,n,coverage[(h/2)*w+w/2]?"YES":"NO");fclose(f);}
+                }
+            }
+        }''')
+p.write_text(s,encoding='utf8',newline='\n')
+p=root/'compile_gpu.py';s=p.read_text()
+assert s.count("'gmTransformTensor'")==1
+s=s.replace("'gmTransformTensor'","'gmTransformTensor','gmProtectCS2'")
+p.write_text(s,encoding='utf8',newline='\n')
+# CS2 profile selection also checks the selected window's executable name
+# using PROCESS_QUERY_LIMITED_INFORMATION only (no game memory access).
+p=root/'controls.inl';s=p.read_text()
+old='choices.push_back({w,pid,title,selectProfile(title)});'
+assert s.count(old)==1
+s=s.replace(old,'''int profile=selectProfile(title);
+        if(profile!=3){
+            HANDLE process=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION,FALSE,pid);
+            if(process){wchar_t exe[32768]{};DWORD count=DWORD(sizeof(exe)/sizeof(*exe));
+                if(QueryFullProcessImageNameW(process,0,exe,&count)){
+                    std::wstring name(exe,count);auto slash=name.find_last_of(L"\\\\/");if(slash!=std::wstring::npos)name.erase(0,slash+1);
+                    if(!_wcsicmp(name.c_str(),L"cs2.exe"))profile=3;
+                }CloseHandle(process);
+            }
+        }
+        choices.push_back({w,pid,title,profile});''')
+p.write_text(s,encoding='utf8',newline='\n')
+# Model-only protection changes; original timing/capture/present files remain unchanged.
+for name in ('capture.h','display.h','engine.h','present_loop.h','neural_clock.h','dx12_shared.h','mailbox.h'):
+ assert (root/name).read_bytes()==before[name],name
+assert 'launch(match,96,256,x,stream)' in (root/'global_live_host.h').read_text()
+print('CS2 protection PASS: independent center guard, learned-mask dilation, prior floor and executable profile detection; motion/pacing unchanged.')
