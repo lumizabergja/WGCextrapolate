@@ -64,3 +64,27 @@ extern "C" __global__ void gmTransformTensor(const gm::Live* live,gm::Coefficien
  if(lane==0){float r=.5f*sqrtf(192.f*192+108.f*108),ang=p[2]/r,s=expf(gm::clamp(p[3]/r,-.3f,.3f));float co=cosf(ang)/s,si=sinf(ang)/s,cx=(w-1)*.5f,cy=(h-1)*.5f;
   float u=-cx-p[0]*w/192.f,v=-cy-p[1]*h/108.f;m[0]=co;m[1]=si;m[2]=cx+co*u+si*v;m[3]=-si;m[4]=co;m[5]=cy-si*u+co*v;}
 }
+
+// Identical original 5x5 SAD metric, candidates and tie-break. Cache each
+// search tile in shared memory instead of converting the same RGB pixels
+// to grayscale separately for every overlapping candidate.
+extern "C" __global__ void gmMatchFast(const float* prev,const float* cur,const unsigned char* pm,const unsigned char* cm,float* points){
+ int id=blockIdx.x,tid=threadIdx.x;int x=22+(id%12)*13,y=15+(id/12)*11;
+ constexpr int R=12,S=25,K=S*S,T=29;
+ __shared__ float tile[T*T],patch[25],cost[256];
+ __shared__ int pick[256],allowed;
+ for(int j=tid;j<T*T;j+=256){int xx=x+j%T-14,yy=y+j/T-14;tile[j]=gmGray(cur+3*(yy*GM_W+xx));}
+ if(tid<25)patch[tid]=gmGray(prev+3*((y+tid/5-2)*GM_W+x+tid%5-2));
+ __syncthreads();
+ if(!tid){float mean=0,sq=0;for(int j=0;j<25;j++){float v=patch[j];mean+=v/25;sq+=v*v/25;}allowed=!gmMask(pm,x,y)&&sq-mean*mean>.00012f;}
+ __syncthreads();
+ float best=1e9f;int idx=-1;
+ if(allowed)for(int j=tid;j<K;j+=256){
+  int dx=j%S-R,dy=j/S-R;if(gmMask(cm,x+dx,y+dy))continue;
+  float e=0;for(int a=0;a<5;a++)for(int b=0;b<5;b++)e+=fabsf(patch[a*5+b]-tile[(j/S+a)*T+j%S+b])/25;
+  e+=.00015f*(abs(dx)+abs(dy));if(e<best){best=e;idx=j;}
+ }
+ cost[tid]=best;pick[tid]=idx;__syncthreads();
+ for(int s=128;s;s/=2){if(tid<s&&cost[tid+s]<cost[tid]){cost[tid]=cost[tid+s];pick[tid]=pick[tid+s];}__syncthreads();}
+ if(!tid){float* p=points+5*id;p[0]=x-(GM_W-1)*.5f;p[1]=y-(GM_MH-1)*.5f;p[2]=pick[0]>=0?pick[0]%S-R:0;p[3]=pick[0]>=0?pick[0]/S-R:0;p[4]=pick[0]>=0&&cost[0]<.065f?1.f:0.f;}
+}
