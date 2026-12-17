@@ -1,0 +1,119 @@
+name: FG V1 1005 Async FutureNet V4 FP32
+on:
+  push:
+    branches: [fg-v1-1005-async-futurenet-v4-fp32]
+    paths: ['futurenet-v4/**', '.github/workflows/fg-v1-1005-futurenet-v4.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          architecture: x64
+      - name: Verify and extract exact Round 1005 archive
+        shell: pwsh
+        run: |
+          python -c "import base64,hashlib,zipfile,io,pathlib; data=base64.b64decode(pathlib.Path('FG-V1-Round1005-CI.txt').read_text()); assert hashlib.sha256(data).hexdigest()=='df276ae904c3553310278a1d6914f0477004a6f4331849bec12adc0573700358'; z=zipfile.ZipFile(io.BytesIO(data)); assert z.testzip() is None; z.extractall('.'); print('Exact Round 1005 archive verified')"
+          if ($LASTEXITCODE -ne 0) { throw 'Source verification failed' }
+      - name: Apply and verify exact motion pacing source changes
+        shell: pwsh
+        run: |
+          @'
+          from pathlib import Path
+          import re
+          patch=Path('FG-Round1005-motion.patch').read_bytes().replace(b'\r\n',b'\n')
+          lines=patch.splitlines(keepends=True)
+          i=0
+          while i<len(lines):
+              assert lines[i].startswith(b'--- a/'), lines[i]
+              p=Path(lines[i][6:].decode().strip()); i+=2
+              src=p.read_bytes().splitlines(keepends=True); offset=0
+              while i<len(lines) and lines[i].startswith(b'@@ '):
+                  m=re.match(rb'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@',lines[i]); assert m
+                  start=int(m[1]); count=int(m[2] or b'1'); i+=1
+                  old=[]; new=[]
+                  while i<len(lines) and not lines[i].startswith((b'@@ ',b'--- a/')):
+                      line=lines[i]; i+=1
+                      assert line[:1] in (b'+',b'-',b' '),line
+                      if line[:1]!=b'+': old.append(line[1:])
+                      if line[:1]!=b'-': new.append(line[1:])
+                  pos=start-(count!=0)+offset
+                  assert len(old)==count and src[pos:pos+count]==old,(p,start,src[pos:pos+count],old)
+                  src[pos:pos+count]=new; offset+=len(new)-count
+              p.write_bytes(b''.join(src))
+              print(p)
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw 'Motion patch failed' }
+          $expected = @{
+            'compile_gpu.py' = '21b7fac5caa90f355ba94ce9c482d2d140021241770fe4e8e9e3728920681494'
+            'engine.h' = '923df8e5f3f25220316561fe8e08344116b313e6913bfc6160b3afa9712dc396'
+            'neural.cuh' = '36b21cec36cf755691822ab646196c67392ee54c33b44483a7d926adb7b97ff2'
+            'neural.h' = '608ef93e69d3240bca733e3c94ce9b67aecb4a8c2dbfc533c03375c0aad1226e'
+            'neural_clock.h' = '1f6742835989891ae6dbfba555006d3b785a900a3ae1e4239db34ab6b965ab40'
+            'neural_loop.h' = 'ccac8cfd56ed80b0b430dacc9b2a288882b99dd48d23a54ca69e28cec5422078'
+            'neural_test.cpp' = '143909555ef87672e89945c79a1516b48c161b354303371d2398fe7be5268041'
+          }
+          foreach ($key in $expected.Keys) {
+            if ((Get-FileHash "FG/Source/$key").Hash -ne $expected[$key]) { throw "Source hash mismatch: $key" }
+          }
+          python apply_strict_prediction.py
+          if ($LASTEXITCODE -ne 0) { throw 'Strict prediction patch failed' }
+          python apply_async_pacing.py
+          if ($LASTEXITCODE -ne 0) { throw 'Async pacing patch failed' }
+      - name: Replace model only on verified 1005 Async base
+        run: python futurenet-v4/integrate_1005.py
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Fetch official CUDA 12.9.1 components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $index = Invoke-RestMethod "$base/redistrib_12.9.1.json"
+          $sdk = Join-Path $pwd 'cuda-sdk'
+          New-Item -ItemType Directory -Force $sdk | Out-Null
+          foreach ($name in 'cuda_nvrtc','cuda_nvcc','cuda_cudart','cuda_cccl') {
+            $info = $index.$name.'windows-x86_64'
+            if (!$info.relative_path) { throw "CUDA component missing: $name" }
+            curl.exe -fsSL --retry 3 "$base/$($info.relative_path)" -o "$name.zip"
+            if ($LASTEXITCODE -ne 0 -or (Get-FileHash "$name.zip").Hash -ne $info.sha256) { throw "CUDA download/hash failed: $name" }
+            Expand-Archive "$name.zip" -DestinationPath "$name-extracted" -Force
+            $dir = Get-ChildItem "$name-extracted" -Directory | Select-Object -First 1
+            Copy-Item "$($dir.FullName)/*" -Destination $sdk -Recurse -Force
+          }
+          $bin = Join-Path $sdk 'bin'
+          New-Item -ItemType Directory -Force $bin | Out-Null
+          Get-ChildItem $sdk -Recurse -Filter 'nvrtc*.dll' | ForEach-Object { if ($_.DirectoryName -ne $bin) { Copy-Item $_.FullName $bin -Force } }
+          Get-ChildItem $bin -Filter 'nvrtc64_12*.alt.dll' | Remove-Item -Force
+          if (!(Test-Path "$bin/nvrtc64_120_0.dll") -or !(Test-Path "$bin/nvrtc-builtins64_129.dll")) { throw 'NVRTC components missing' }
+          $bin >> $env:GITHUB_PATH
+          "CUDA_PATH=$sdk" >> $env:GITHUB_ENV
+      - name: Compile Windows executable and SM120 CUDA kernels
+        working-directory: FG/Source
+        shell: cmd
+        run: call build.cmd --kernels
+      - name: Assemble portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (!(Test-Path FG/Source/FG.exe)) { throw 'FG.exe missing' }
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item FG/Source/FG.exe out/FG.exe
+          Copy-Item FG/Check-GPU.cmd out/
+          Copy-Item futurenet-v4/README.txt out/START-HERE.txt
+          Copy-Item FG/Notices out/Notices -Recurse
+          Get-FileHash out/FG.exe | Out-File out/BUILD-HASH.txt
+          'Original Round 1005 Async capture and pacing; frozen FutureNet V4 CUDA FP32 model; requires FutureNetV4.bin beside FG.exe. No live GPU validation.' | Out-File out/BUILD-STATUS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FG-V1-1005-Async-FutureNet-V4-FP32-Windows-x64
+          path: out/
+          if-no-files-found: error
+
