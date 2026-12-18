@@ -16,24 +16,35 @@ jobs:
           git clone --depth 1 https://github.com/wealdly/JustFlow.git upstream
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           git -C upstream rev-parse HEAD
-      - name: Make unavailable optional runtime copies conditional
+      - name: Make separately supplied runtime copies optional
         shell: pwsh
         run: |
           $p = 'upstream/CMakeLists.txt'
           $s = Get-Content $p -Raw
-          $s = $s -replace '(?m)^\s*COMMAND .*copy_if_different .*runtime/nvngx_dlssnr\.dll .*\$<TARGET_FILE_DIR:justflow>\)', ')'
+          $s = $s -replace '(?m)^\s*COMMAND .*copy_if_different .*runtime/nvngx_dlssnr\.dll .*\$<TARGET_FILE_DIR:justflow(?:_spike)?>\)', ')'
           Set-Content $p $s
-      - name: Build original NVIDIA app
+      - name: Build all targets
         shell: cmd
         working-directory: upstream
-        run: build.cmd --target justflow
-      - name: Package
+        run: build.cmd
+      - name: Package full application
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory package
-          Copy-Item upstream/build/justflow.exe, upstream/build/nvngx.dll_justflow.dll, upstream/build/justflow.ini, upstream/LICENSE, upstream/NOTICE, upstream/README.md package
+          Copy-Item upstream/build/*.exe, upstream/build/*.dll, upstream/build/*.ini package
           Copy-Item upstream/build/profiles package -Recurse
+          Copy-Item upstream/LICENSE, upstream/NOTICE, upstream/README.md package
+          if (Test-Path upstream/runtime) { Get-ChildItem upstream/runtime -Filter *.dll | Where-Object Name -NotIn @('nvngx_latewarp.dll','nvngx_dlssnr.dll','nvngx_dlssg.dll') | Copy-Item -Destination package }
+          $redist = Get-ChildItem 'C:/Program Files/Microsoft Visual Studio/2022' -Recurse -Filter vcruntime140.dll -ErrorAction SilentlyContinue | Where-Object FullName -Match 'Redist.*x64.*CRT' | Select-Object -First 1
+          if ($redist) { Copy-Item (Join-Path $redist.Directory.FullName '*.dll') package }
+          foreach ($name in @('justflow.exe','justflow_xe.exe','justflow_xe_cli.exe','justflow_spike.exe','justflow.ini','nvngx.dll_justflow.dll','profiles/defaults')) {
+            if (!(Test-Path (Join-Path package $name))) { throw "Missing package component: $name" }
+          }
+          git -C upstream rev-parse HEAD | Set-Content package/UPSTREAM-COMMIT.txt
+          Get-ChildItem package -Recurse | Select-Object FullName,Length
       - uses: actions/upload-artifact@v4
         with:
-          name: JustFlow-Windows-x64
+          name: JustFlow-Full-Windows-x64
           path: package
+          if-no-files-found: error
