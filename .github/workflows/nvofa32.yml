@@ -1,0 +1,40 @@
+name: Build FG V133 NVOFA 32x32
+on:
+  push:
+    branches: [fg-v133-nvofa32-experiment]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Compile and verify 32x32 experiment
+        shell: powershell
+        run: |
+          $lines = Get-Content appveyor.yml
+          $start = [array]::IndexOf($lines, '  - ps: |') + 1
+          if ($start -le 0) { throw 'Build recipe not found' }
+          $script = @()
+          for ($i = $start; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^artifacts:') { break }
+            if ($lines[$i].StartsWith('      ')) { $script += $lines[$i].Substring(6) }
+            elseif ($lines[$i].Trim() -eq '') { $script += '' }
+            else { throw "Unexpected recipe line: $($lines[$i])" }
+          }
+          $script | Set-Content -Encoding UTF8 recover-build.ps1
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File recover-build.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Build failed: $LASTEXITCODE" }
+          if (!(Test-Path artifacts\FG.exe)) { throw 'Compiled executable missing' }
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: FG-V133-NVOFA32-Windows-x64
+          path: artifacts/*
+          if-no-files-found: error
