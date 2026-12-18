@@ -1,0 +1,39 @@
+name: JustFlow Windows x64
+on:
+  push:
+    branches: [justflow-build]
+    paths: ['.github/workflows/justflow-build.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Clone upstream
+        shell: pwsh
+        run: |
+          git clone --depth 1 https://github.com/wealdly/JustFlow.git upstream
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git -C upstream rev-parse HEAD
+      - name: Make unavailable optional runtime copies conditional
+        shell: pwsh
+        run: |
+          $p = 'upstream/CMakeLists.txt'
+          $s = Get-Content $p -Raw
+          $s = $s -replace '(?m)^\s*COMMAND .*copy_if_different .*runtime/nvngx_dlssnr\.dll .*\$<TARGET_FILE_DIR:justflow>\)', ')'
+          Set-Content $p $s
+      - name: Build original NVIDIA app
+        shell: cmd
+        working-directory: upstream
+        run: build.cmd --target justflow
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory package
+          Copy-Item upstream/build/justflow.exe, upstream/build/nvngx.dll_justflow.dll, upstream/build/justflow.ini, upstream/LICENSE, upstream/NOTICE, upstream/README.md package
+          Copy-Item upstream/build/profiles package -Recurse
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JustFlow-Windows-x64
+          path: package
