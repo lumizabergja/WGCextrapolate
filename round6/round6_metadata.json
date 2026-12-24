@@ -1,0 +1,44 @@
+{
+    "model": "Round6 Unified",
+    "parameters": 120726,
+    "training_steps": 15000,
+    "input_shape": [
+        1,
+        7,
+        144,
+        256
+    ],
+    "input_channels": [
+        "R",
+        "G",
+        "B",
+        "X",
+        "Y",
+        "yaw",
+        "pitch"
+    ],
+    "rgb_range": [
+        0,
+        1
+    ],
+    "coordinate_range": [
+        -1,
+        1
+    ],
+    "yaw_normalization_radians": 0.12,
+    "pitch_normalization_radians": 0.08,
+    "training_horizontal_fov_degrees": 100,
+    "protection_channels": [
+        "HUD",
+        "crosshair",
+        "weapon"
+    ],
+    "protection_activation": "sigmoid",
+    "reconstruction_activation": "already tanh times 0.25",
+    "precision": "FP16",
+    "mean_inference_ms_T4": 0.4381,
+    "p95_inference_ms_T4": 0.5529,
+    "p99_inference_ms_T4": 0.5555,
+    "requires_native_resolution_projection": true,
+    "requires_legacy_optical_flow": false
+}
