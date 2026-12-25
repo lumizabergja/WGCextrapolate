@@ -1,0 +1,11 @@
+cmake_minimum_required(VERSION 3.21)
+project(NanoExtrapWGC CXX)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+add_executable(NanoExtrap WIN32 src/main.cpp)
+target_compile_definitions(NanoExtrap PRIVATE UNICODE _UNICODE)
+target_compile_options(NanoExtrap PRIVATE /W3 /utf-8 /EHsc)
+target_link_libraries(NanoExtrap PRIVATE d3d11 dxgi d3dcompiler dwmapi windowsapp user32 gdi32)
+add_custom_command(TARGET NanoExtrap POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/src/shaders.hlsl $<TARGET_FILE_DIR:NanoExtrap>)
