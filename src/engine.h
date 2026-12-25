@@ -106,13 +106,13 @@ private:
     winrt::Windows::Graphics::SizeInt32 size{};
     std::thread worker;
 
-    com_ptr<ID3D11ComputeShader> csDown, csPack, csConv, csFlow, csMotion;
+    com_ptr<ID3D11ComputeShader> csDown, csPack, csConv, csFlow;
     com_ptr<ID3D11VertexShader> vs;
     com_ptr<ID3D11PixelShader> ps;
     com_ptr<ID3D11SamplerState> sampler;
     com_ptr<ID3D11Buffer> cbuffer;
     Buf weights, featA, featB;
-    Tex lowRes[2], flow, motionCosts;
+    Tex lowRes[2], flow;
     com_ptr<ID3D11Texture2D> frameTex;
     com_ptr<ID3D11ShaderResourceView> frameSrv;
 
@@ -175,7 +175,7 @@ private:
             out = nullptr;
             check_hresult(device->CreateComputeShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, out.put()));
         };
-        cs("CSDown", csDown); cs("CSPack", csPack); cs("CSConv", csConv); cs("CSFlow", csFlow); cs("CSMotion", csMotion);
+        cs("CSDown", csDown); cs("CSPack", csPack); cs("CSConv", csConv); cs("CSFlow", csFlow);
         auto v = Compile("VSMain", "vs_5_0");
         auto p = Compile("PSMain", "ps_5_0");
         vs = nullptr; ps = nullptr; sampler = nullptr; cbuffer = nullptr;
@@ -194,7 +194,6 @@ private:
         featA = MakeBuf(4 * kPlane, nullptr);
         featB = MakeBuf(4 * kPlane, nullptr);
         for (auto& t : lowRes) t = MakeTex(DXGI_FORMAT_R32G32B32A32_FLOAT, 64, 36);
-        motionCosts = MakeTex(DXGI_FORMAT_R32G32B32A32_FLOAT, 13, 13);
         flow = MakeTex(DXGI_FORMAT_R16G16B16A16_FLOAT, 64, 36);
     }
 
@@ -289,9 +288,9 @@ private:
         context->CSSetShaderResources(srvSlot, (UINT)srvs.size(), srvs.begin());
         context->CSSetUnorderedAccessViews(uavSlot, 1, &uav, nullptr);
         context->Dispatch(8, 5, groupsZ);
-        ID3D11ShaderResourceView* noSrv[7]{};
+        ID3D11ShaderResourceView* noSrv[6]{};
         ID3D11UnorderedAccessView* noUav = nullptr;
-        context->CSSetShaderResources(0, 7, noSrv);
+        context->CSSetShaderResources(0, 6, noSrv);
         context->CSSetUnorderedAccessViews(uavSlot, 1, &noUav, nullptr);
     }
 
@@ -319,8 +318,7 @@ private:
             Dispatch(csConv.get(), 3, {weights.srv.get(), in->srv.get()}, 1, out->uav.get(), l.outGroups);
             std::swap(in, out);
         }
-        Dispatch(csMotion.get(), 1, {lowRes[prev].srv.get(), lowRes[cur].srv.get()}, 0, motionCosts.uav.get());
-        Dispatch(csFlow.get(), 4, {in->srv.get(), nullptr, motionCosts.srv.get()}, 2, flow.uav.get());
+        Dispatch(csFlow.get(), 4, {in->srv.get()}, 2, flow.uav.get());
     }
 
     void Draw(float ratio) {
