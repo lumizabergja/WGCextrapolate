@@ -401,7 +401,7 @@ private:
             double interval = 0;
             // One permit per Present: never start a frame while another is queued.
             auto waitSwap = [&] {
-                if (!permit) permit = WaitForSingleObjectEx(latencyWait.get(), 100, TRUE) == WAIT_OBJECT_0;
+                if (!permit) permit = WaitForSingleObjectEx(latencyWait.get(), 5, FALSE) == WAIT_OBJECT_0;
             };
             HANDLE h[2] = {stopEvent.get(), frameEvent.get()};
             long long next = 0, realTime = 0;
@@ -431,7 +431,7 @@ private:
                     flowReady = usable && mult != 1;
                     realTime = Now();
                     predictions = 0;
-                    if (flowReady) Infer(prev, cur, 1.0f);
+                    // Evaluate the ratio-conditioned network for each predicted frame.
                     if (!next || mult != 0) next = realTime;
                 }
                 if (!havePrev) {
@@ -449,6 +449,7 @@ private:
                 if (!permit || Stopped() || !overlayVisible || FrameWaiting()) continue;
                 float ratio = flowReady && predictions > 0 ?
                     float(std::clamp((Now() - realTime) / interval, 0.0, 1.0)) : 0.0f;
+                if (ratio > 0) Infer(cur ^ 1, cur, ratio);
                 Draw(ratio);
                 permit = false;
                 ++predictions;
