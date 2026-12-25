@@ -34,11 +34,12 @@ public:
     ~Engine() { Stop(); }
 
     // Call on the UI thread.
-    void Start(HWND target, HWND overlay, int multiplier) {
+    void Start(HWND target, HWND overlay, int multiplier, int targetFps = 320) {
         Stop();
         failed = false;
         captured = presented = 0;
         mult = multiplier;
+        dynamicFps = std::clamp(targetFps, 30, 1000);
         overlayWnd = overlay;
         CreateDevice();
         CreatePipeline();
@@ -89,6 +90,7 @@ private:
 
     HWND overlayWnd{};
     int mult = 2;
+    int dynamicFps = 320;
     com_ptr<ID3D11Device> device;
     com_ptr<ID3D11DeviceContext> context;
     wdx::Direct3D11::IDirect3DDevice winrtDevice{nullptr};
@@ -423,16 +425,17 @@ private:
 
                 int prev = cur;
                 cur ^= 1;
-                if (mult > 1) Downscale(cur);
+                if (mult != 1) Downscale(cur);
                 havePrev = true;
-                if (!usable || mult < 2) continue;
+                if (!usable || mult == 1) continue;
+                Infer(prev, cur, 1.0f);
+                double step = mult == 0 ? 10000000.0 / dynamicFps : interval / mult;
 
-                for (int k = 1; k < mult; k++) {
-                    float ratio = (float)k / mult;
-                    if (!WaitUntil(t0 + (long long)(interval * ratio))) break;
+                for (int k = 1; k <= 100 && k * step < interval; k++) {
+                    float ratio = (float)(k * step / interval);
+                    if (!WaitUntil(t0 + (long long)(k * step))) break;
                     waitSwap();
                     if (!permit || FrameWaiting() || !overlayVisible) break; // real frame wins
-                    Infer(prev, cur, ratio);
                     Draw(ratio);
                     permit = false;
                 }
