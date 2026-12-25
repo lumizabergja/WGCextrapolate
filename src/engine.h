@@ -404,41 +404,56 @@ private:
                 if (!permit) permit = WaitForSingleObjectEx(latencyWait.get(), 100, TRUE) == WAIT_OBJECT_0;
             };
             HANDLE h[2] = {stopEvent.get(), frameEvent.get()};
-            while (WaitForMultipleObjects(2, h, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-                if (overlayVisible) waitSwap(); // wait first, then pick the newest frame
-                long long stamp = 0;
-                if (!TakeNewest(stamp)) {
-                    if (resized) { havePrev = false; resized = false; }
+            long long next = 0, realTime = 0;
+            bool flowReady = false;
+            int predictions = 0;
+            while (!Stopped()) {
+                if (!overlayVisible) {
+                    havePrev = flowReady = false;
+                    WaitForMultipleObjects(2, h, FALSE, 20);
+                    long long ignored = 0;
+                    if (FrameWaiting()) TakeNewest(ignored);
                     continue;
                 }
-                long long t0 = Now();
-                if (!overlayVisible) { havePrev = false; continue; }
-
-                Draw(0.0f); // real frame goes out first, with nothing held back
-                permit = false;
-
-                long long delta = stamp - lastStamp;
-                lastStamp = stamp;
-                bool usable = havePrev && delta > 0 && delta < 1000000; // under 100 ms
-                if (usable) interval = interval > 0 ? interval * 0.8 + delta * 0.2 : (double)delta;
-                else interval = 0;
-
-                int prev = cur;
-                cur ^= 1;
-                if (mult != 1) Downscale(cur);
-                havePrev = true;
-                if (!usable || mult == 1) continue;
-                Infer(prev, cur, 1.0f);
-                double step = mult == 0 ? 10000000.0 / dynamicFps : interval / mult;
-
-                for (int k = 1; k <= 100 && k * step < interval; k++) {
-                    float ratio = (float)(k * step / interval);
-                    if (!WaitUntil(t0 + (long long)(k * step))) break;
-                    waitSwap();
-                    if (!permit || FrameWaiting() || !overlayVisible) break; // real frame wins
-                    Draw(ratio);
-                    permit = false;
+                if (FrameWaiting()) {
+                    long long stamp = 0;
+                    if (!TakeNewest(stamp)) {
+                        if (resized) { havePrev = flowReady = false; resized = false; }
+                        continue;
+                    }
+                    long long delta = stamp - lastStamp;
+                    lastStamp = stamp;
+                    bool usable = havePrev && delta > 0 && delta < 1000000;
+                    interval = usable ? (interval > 0 ? interval * 0.8 + delta * 0.2 : double(delta)) : 0;
+                    int prev = cur; cur ^= 1;
+                    if (mult != 1) Downscale(cur);
+                    havePrev = true;
+                    flowReady = usable && mult != 1;
+                    realTime = Now();
+                    predictions = 0;
+                    if (flowReady) Infer(prev, cur, 1.0f);
+                    if (!next || mult != 0) next = realTime;
                 }
+                if (!havePrev) {
+                    WaitForMultipleObjects(2, h, FALSE, 20);
+                    continue;
+                }
+                double step = mult == 0 ? 10000000.0 / dynamicFps :
+                    (interval > 0 ? interval / mult : 166666.0);
+                if (mult != 0 && predictions >= mult) {
+                    WaitForMultipleObjects(2, h, FALSE, 20);
+                    continue;
+                }
+                if (!WaitUntil(next)) continue;
+                waitSwap();
+                if (!permit || Stopped() || !overlayVisible || FrameWaiting()) continue;
+                float ratio = flowReady && predictions > 0 ?
+                    float(std::clamp((Now() - realTime) / interval, 0.0, 1.0)) : 0.0f;
+                Draw(ratio);
+                permit = false;
+                ++predictions;
+                next += (long long)step;
+                if (next < Now() - (long long)step) next = Now();
             }
         } catch (winrt::hresult_error const& e) {
             error = e.message().c_str();
