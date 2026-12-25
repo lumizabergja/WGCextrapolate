@@ -19,6 +19,7 @@ Texture2D<float4> curSmall : register(t2);
 StructuredBuffer<float4> weights : register(t3);
 StructuredBuffer<float4> src : register(t4);
 Texture2D<float4> flowTex : register(t5);
+Texture2D<float4> motionCosts : register(t6);
 
 FMT("rgba32f") RWTexture2D<float4> smallOut : register(u0);
 RWStructuredBuffer<float4> dst : register(u1);
@@ -74,12 +75,53 @@ void CSConv(uint3 id : SV_DispatchThreadID) {
     dst[id.z * PLANE + id.y * W + id.x] = sum;
 }
 
-// Backward flow, in fractions of the frame size.
+// Estimate coherent camera translation from the actual two captured frames.
+// Compare previous(p + shift) to current(p); shift is backward motion.
+[numthreads(8,8,1)]
+void CSMotion(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= 13 || id.y >= 13) return;
+    float2 shift = (float2(id.xy) - 6.0) * 0.5;
+    float cost = 0;
+    for (int y = 5; y < 31; y += 3)
+    for (int x = 5; x < 59; x += 3) {
+        // Exclude central lower region (weapon) and outer HUD.
+        if (y > 20 && x > 20 && x < 45) continue;
+        float2 p = float2(x,y) + 0.5;
+        float3 a = prevSmall.SampleLevel(linearClamp,(p+shift)/float2(W,H),0).rgb;
+        float3 b = curSmall.Load(int3(x,y,0)).rgb;
+        cost += dot(abs(a-b),float3(0.299,0.587,0.114));
+    }
+    smallOut[id.xy] = float4(cost,0,0,0);
+}
+
+// Backward flow in normalized grid coordinates.
 [numthreads(8, 8, 1)]
 void CSFlow(uint3 id : SV_DispatchThreadID) {
     if (id.x >= W || id.y >= H) return;
     float2 v = src[id.y * W + id.x].xy;
-    flowOut[id.xy] = float4(tanh(v) * 0.25 * ratio, 0, 0);
+    float base = motionCosts.Load(int3(6,6,0)).x;
+    float best = base;
+    int2 pos = int2(6,6);
+    for (int y=0;y<13;y++)
+    for (int x=0;x<13;x++) {
+        float c = motionCosts.Load(int3(x,y,0)).x;
+        if (c < best) { best=c; pos=int2(x,y); }
+    }
+    float confidence = saturate((base-best)/max(base,0.001)*3.0);
+    float2 sub = 0;
+    if (pos.x>0 && pos.x<12) {
+        float l=motionCosts.Load(int3(pos+int2(-1,0),0)).x;
+        float r=motionCosts.Load(int3(pos+int2(1,0),0)).x;
+        sub.x=clamp(0.5*(l-r)/max(l+r-2*best,0.0001),-0.5,0.5);
+    }
+    if (pos.y>0 && pos.y<12) {
+        float l=motionCosts.Load(int3(pos+int2(0,-1),0)).x;
+        float r=motionCosts.Load(int3(pos+int2(0,1),0)).x;
+        sub.y=clamp(0.5*(l-r)/max(l+r-2*best,0.0001),-0.5,0.5);
+    }
+    float2 global = (float2(pos)+sub-6.0)/float2(W,H);
+    float2 neural = tanh(v)*0.25;
+    flowOut[id.xy] = float4(lerp(neural,global,confidence*0.9)*ratio,0,0);
 }
 
 struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
@@ -101,7 +143,7 @@ float4 PSMain(VSOut i) : SV_Target {
                       flowTex.SampleLevel(linearClamp, uv - float2(d.x,0), 0).xy +
                       flowTex.SampleLevel(linearClamp, uv + float2(0,d.y), 0).xy +
                       flowTex.SampleLevel(linearClamp, uv - float2(0,d.y), 0).xy);
-        uv += f * ratio * 0.4; // grid coordinates to UV, with conservative damping
+        uv += f * ratio * 0.5; // grid coordinates to UV, with conservative damping
     }
     return float4(frameTex.SampleLevel(linearClamp, uv, 0).rgb, 1);
 }
