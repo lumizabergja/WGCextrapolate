@@ -1,0 +1,19 @@
+name: NanoExtrap Windows x64
+on:
+  push:
+    branches: [nanoextrap-wgc-v1]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake -S . -B nano-build -A x64
+      - run: cmake --build nano-build --config Release --target NanoExtrap
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NanoExtrap-windows-x64
+          path: |
+            nano-build/Release/NanoExtrap.exe
+            nano-build/Release/shaders.hlsl
+          if-no-files-found: error
