@@ -94,6 +94,14 @@ VSOut VSMain(uint id : SV_VertexID) {
 // ratio == 0 draws the real captured frame untouched.
 float4 PSMain(VSOut i) : SV_Target {
     float2 uv = i.uv;
-    if (ratio > 0) uv += flowTex.SampleLevel(linearClamp, uv, 0).xy;
+    if (ratio > 0) {
+        float2 d = 1.0 / float2(W,H);
+        float2 f = flowTex.SampleLevel(linearClamp, uv, 0).xy * 0.5;
+        f += 0.125 * (flowTex.SampleLevel(linearClamp, uv + float2(d.x,0), 0).xy +
+                      flowTex.SampleLevel(linearClamp, uv - float2(d.x,0), 0).xy +
+                      flowTex.SampleLevel(linearClamp, uv + float2(0,d.y), 0).xy +
+                      flowTex.SampleLevel(linearClamp, uv - float2(0,d.y), 0).xy);
+        uv += f * ratio * 0.4; // grid coordinates to UV, with conservative damping
+    }
     return float4(frameTex.SampleLevel(linearClamp, uv, 0).rgb, 1);
 }
