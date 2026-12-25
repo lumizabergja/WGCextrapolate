@@ -3,7 +3,7 @@
 
 namespace {
 enum { ID_LIST = 101, ID_REFRESH, ID_START, ID_STOP, ID_MULT };
-HWND ui, list, multBox, startBtn, stopBtn, status, overlay, target;
+HWND ui, list, multBox, startBtn, stopBtn, status, overlay, target, fpsBox;
 std::vector<HWND> games;
 Engine engine;
 
@@ -40,6 +40,7 @@ void SetRunning(bool running) {
     EnableWindow(stopBtn, running);
     EnableWindow(list, !running);
     EnableWindow(multBox, !running);
+    EnableWindow(fpsBox, !running);
 }
 
 void Stop(const wchar_t* message) {
@@ -74,13 +75,18 @@ void Start() {
     }
     target = games[i];
     int mult = (int)SendMessageW(multBox, CB_GETCURSEL, 0, 0) + 1;
+    if (mult == 7) mult = 0;
+    wchar_t fpsText[16]{};
+    GetWindowTextW(fpsBox, fpsText, 16);
+    int fps = _wtoi(fpsText);
+    if (fps < 30 || fps > 1000) fps = 320;
     overlay = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
         L"NanoOverlay", L"", WS_POPUP, 0, 0, 64, 64, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
     SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE);
     try {
-        engine.Start(target, overlay, mult);
+        engine.Start(target, overlay, mult, fps);
     } catch (winrt::hresult_error const& e) {
         std::wstring msg = e.message().c_str();
         Stop(L"Start failed.");
@@ -88,7 +94,7 @@ void Start() {
         return;
     }
     SetRunning(true);
-    SetWindowTextW(status, L"Running. Switch to the game. Ctrl+Alt+S stops.");
+    SetWindowTextW(status, L"Running. Switch to the game. F8 stops.");
     if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
     SetForegroundWindow(target);
 }
@@ -169,15 +175,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     make(L"BUTTON", L"Refresh", 0, 380, 31, 88, 28, ID_REFRESH);
     make(L"STATIC", L"Multiplier", 0, 12, 76, 70, 20, 0);
     multBox = make(L"COMBOBOX", L"", CBS_DROPDOWNLIST, 86, 72, 90, 200, ID_MULT);
-    for (auto s : {L"1x (off)", L"2x", L"3x", L"4x"}) SendMessageW(multBox, CB_ADDSTRING, 0, (LPARAM)s);
-    SendMessageW(multBox, CB_SETCURSEL, 1, 0);
+    for (auto s : {L"1x (off)", L"2x", L"3x", L"4x", L"5x", L"6x", L"Dynamic"}) SendMessageW(multBox, CB_ADDSTRING, 0, (LPARAM)s);
+    SendMessageW(multBox, CB_SETCURSEL, 6, 0);
+    make(L"STATIC", L"FPS", 0, 184, 76, 32, 20, 0);
+    fpsBox = make(L"EDIT", L"320", WS_BORDER | ES_NUMBER, 218, 72, 54, 26, 0);
     startBtn = make(L"BUTTON", L"Start", 0, 280, 71, 90, 30, ID_START);
     stopBtn = make(L"BUTTON", L"Stop", 0, 378, 71, 90, 30, ID_STOP);
     status = make(L"STATIC", L"Stopped.", 0, 12, 122, 456, 22, 0);
 
     SetRunning(false);
     Refresh();
-    RegisterHotKey(ui, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S');
+    RegisterHotKey(ui, 1, MOD_NOREPEAT, VK_F8);
     SetTimer(ui, 1, 100, nullptr);
     SetTimer(ui, 2, 1000, nullptr);
     ShowWindow(ui, show);
